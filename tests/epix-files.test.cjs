@@ -1,0 +1,728 @@
+"use strict";
+
+const { test } = require("node:test");
+const assert = require("node:assert/strict");
+const { createHash } = require("node:crypto");
+const { File } = require("node:buffer");
+const {
+  Library, commentsFor, contacts, parseCatalog, parseLink, COMMENT_ROOM, KEY_ROOM
+} = require("../library.js");
+const cipher = require("../vendor/crypto.js");
+const Access = require("../access.js");
+const template = require("../data-default/catalog.json");
+
+const epix = char => "epix1" + char.repeat(38);
+const [hub, parent, owner, reader, outsider] = [..."xaqnc"].map(epix);
+const catalogPath = "data/catalog.json";
+const chunk = 1024 * 1024;
+const video = new File([Buffer.alloc(chunk, 99), Buffer.from([1, 2, 3])], "clip.webm", { type: "video/webm" });
+const note = new File(["a private message"], "notes.txt", { type: "text/plain" });
+const noop = () => {};
+const password = "a test passphrase for local keys";
+const pathFor = (entry, index = 0) => "data/objects/" + (entry.object ?? entry.id) + "/" + index + ".bin";
+const declaration = bytes => ({
+  size: bytes.length, sha512: createHash("sha512").update(bytes).digest("hex").slice(0, 64)
+});
+
+// Keep accepted hashes separate from disk bytes. The stock node returns verified
+// local profile posts, and each profile has its own private user settings.
+function fixture() {
+  const files = new Map([[catalogPath, Buffer.from(JSON.stringify(template))]]);
+  const messages = [];
+  const root = { address: hub, files: {}, files_optional: {} };
+  // fileDelete edits the draft manifest on disk. optionalFileInfo still sees
+  // the last signed declaration until siteSign accepts a replacement.
+  const pendingDeletes = new Map();
+  function sign() {
+    pendingDeletes.clear();
+    for (const [path, bytes] of files) {
+      const entries = path === catalogPath ? root.files : root.files_optional;
+      entries[path] = declaration(bytes);
+    }
+  }
+  sign();
+
+  function client(author, granted = true) {
+    const own = author === owner;
+    const site = {
+      address: "alias.epix", content: { address: hub, cloned_from: parent },
+      settings: { own, permissions: granted ? ["LOCAL_PROFILE"] : [] }, privatekey: own
+    };
+    let settings = { theme: "dark" };
+    const calls = [];
+    const library = new Library(async (cmd, args) => {
+      calls.push([cmd, args]);
+      const path = args?.inner_path ?? args?.[0];
+      switch (cmd) {
+        case "siteInfo": return structuredClone(site);
+        case "siteClone": return { address: epix("m") };
+        case "fileNeed": return files.has(path) ? "ok" : null;
+        case "fileGet":
+          if (path === "content.json") return JSON.stringify(root);
+          return files.get(path)?.toString(args.format ?? "utf8");
+        case "optionalFileInfo": return structuredClone(root.files_optional[path] ?? pendingDeletes.get(path) ?? null);
+        case "fileWrite": files.set(path, Buffer.from(args[1], "base64")); return "ok";
+        case "fileDelete":
+          if (!files.has(path) && !root.files_optional[path]) throw new Error("Already deleted");
+          if (root.files_optional[path]) pendingDeletes.set(path, root.files_optional[path]);
+          files.delete(path);
+          delete root.files_optional[path];
+          return "ok";
+        case "siteSign": sign(); return "ok";
+        case "sitePublish": return "ok";
+        case "userGetSettings": return structuredClone(settings);
+        case "userSetSettings": settings = structuredClone(args.settings); return "ok";
+        case "localProfileList": return {
+          profiles: [owner, reader, outsider].map(id => ({ author: id, display_name: "Alex", own: id === author })),
+          public_messages: messages.map(post => ({ ...post, own: post.author === author }))
+        };
+        case "localProfilePublicPost":
+          messages.push({ ...args, author, display_name: "Alex", sent_at: Date.now(),
+            id: messages.length.toString(16).padStart(64, "0") });
+          return { publish: { status: "local_only" } };
+        default: throw new Error("Unexpected command " + cmd);
+      }
+    });
+    return { library, site, calls, get settings() { return settings; } };
+  }
+  return { files, root, messages, sign, client };
+}
+
+async function sharingFixture() {
+  const state = fixture();
+  const sender = state.client(owner);
+  const alice = state.client(reader).library;
+  const bob = state.client(outsider).library;
+  // Backup and passphrase handling have separate tests. Start with three
+  // unlocked profiles and announce real keys through the profile API.
+  for (const library of [alice, bob, sender.library]) {
+    await library.refresh();
+    library.seed = cipher.newSeed();
+    library.activeAuthor = library.profile.author;
+    await library.announceKey();
+  }
+  return { ...state, ...sender, alice, bob };
+}
+
+test("folder membership adds readers without copying chunks and only effective removal rotates keys", async () => {
+  const { library, alice, bob, files, root, calls } = await sharingFixture();
+  const team = Access.id(), folder = Access.id(), child = Access.id();
+  const policy = library.policy();
+  policy.groups.push({ id: team, name: "Review team", members: [reader] });
+  policy.folders.push(
+    { id: folder, name: "Private projects", parent: null, groups: [team], people: [] },
+    { id: child, name: "Draft cuts", parent: folder, groups: [], people: [] }
+  );
+  assert.deepEqual(library.policy(), Access.empty());
+  await library.applyAccess(library.previewAccess(policy), noop);
+  const contact = library.contacts.find(person => person.author === reader);
+  await library.upload(note, [contact], noop, { folder: child });
+  const [initial] = library.catalog.files;
+  const path = pathFor(initial);
+  const ciphertext = Buffer.from(files.get(path));
+  const id = initial.id;
+  assert.equal(initial.envelope.boxes.length, 2);
+  await alice.refresh();
+  assert.deepEqual(alice.details(alice.catalog.files[0]).path, Access.path(policy, child));
+  const originalKey = alice.fileKey(initial);
+  assert.throws(() => bob.details(initial), /not shared/);
+
+  // A reader may decrypt the path of a shared file, but not the owner's
+  // group membership, other file rules, or key pins.
+  const raw = files.get(catalogPath).toString();
+  for (const value of [reader, contact.fingerprint, team, folder, child, "Review team", "Draft cuts", note.name]) {
+    assert.ok(!raw.includes(value));
+  }
+  assert.throws(() => cipher.openAccess(alice.seed, library.scope, alice.catalog.access));
+
+  const add = library.policy();
+  add.groups[0].members.push(outsider);
+  const grant = library.previewAccess(add);
+  assert.deepEqual(grant.changes, [{ id, added: [outsider], removed: [], pathChanged: false, mode: "grant" }]);
+  calls.length = 0;
+  await library.applyAccess(grant, noop);
+  await bob.refresh();
+  assert.deepEqual(bob.fileKey(bob.catalog.files[0]), originalKey);
+  assert.equal(await (await bob.download(bob.catalog.files[0], noop)).text(), await note.text());
+
+  const rename = library.policy();
+  rename.folders[0].name = "New project name";
+  const renamed = library.previewAccess(rename);
+  assert.equal(renamed.changes[0].mode, "path");
+  await library.applyAccess(renamed, noop);
+  await bob.refresh();
+  assert.deepEqual(bob.details(bob.catalog.files[0]).path, Access.path(rename, child));
+
+  const overlap = library.policy();
+  overlap.groups[0].members = [outsider];
+  const unchanged = library.previewAccess(overlap);
+  assert.deepEqual(unchanged.changes, []);
+  await library.applyAccess(unchanged, noop);
+  assert.deepEqual(alice.fileKey(library.catalog.files[0]), originalKey);
+  assert.deepEqual(files.get(path), ciphertext);
+  assert.ok(!calls.some(([cmd, args]) => cmd === "fileDelete" || (cmd === "fileWrite" && args[0] !== catalogPath)));
+
+  const remove = library.policy();
+  remove.files[0].people = [];
+  const revoke = library.previewAccess(remove);
+  assert.deepEqual(revoke.changes, [{ id, added: [], removed: [reader], pathChanged: false, mode: "rotate" }]);
+  await library.applyAccess(revoke, noop);
+  const [rotated] = library.catalog.files;
+  assert.equal(rotated.id, id);
+  assert.notEqual(pathFor(rotated), path);
+  assert.ok(!files.has(path) && !root.files_optional[path]);
+  const replacement = files.get(pathFor(rotated));
+  assert.deepEqual(root.files_optional[pathFor(rotated)], declaration(replacement));
+  assert.throws(() => cipher.decrypt(rotated.envelope, originalKey, 0, replacement));
+  await alice.refresh();
+  await assert.rejects(alice.download(alice.catalog.files[0], noop), /not shared/);
+  await bob.refresh();
+  assert.equal(await (await bob.download(bob.catalog.files[0], noop)).text(), await note.text());
+});
+
+test("moving a public file into a group encrypts new bytes and retires the public object", async () => {
+  const { library, alice, bob, files, root } = await sharingFixture();
+  await library.upload(note, null, noop);
+  const [original] = library.catalog.files;
+  const team = Access.id();
+  const policy = library.policy();
+  policy.groups.push({ id: team, name: "Readers", members: [reader] });
+  policy.files.push({ id: original.id, folder: null, groups: [team], people: [] });
+  const plan = library.previewAccess(policy);
+  assert.equal(plan.changes[0].mode, "rotate");
+  await library.applyAccess(plan, noop);
+  const [entry] = library.catalog.files;
+  assert.equal(entry.id, original.id);
+  assert.equal(entry.envelope.kind, "file-v2");
+  assert.ok(!files.has(pathFor(original)) && !root.files_optional[pathFor(original)]);
+  assert.ok(!files.get(catalogPath).includes(note.name));
+  assert.equal(files.get(pathFor(entry)).length, note.size + cipher.OVERHEAD);
+  await alice.refresh();
+  assert.equal(await (await alice.download(alice.catalog.files[0], noop)).text(), await note.text());
+  assert.throws(() => bob.details(entry), /not shared/);
+  await assert.rejects(library.upload(note, null, noop, { groups: [team] }), /encrypted/);
+});
+
+test("a stale access preview or a replaced key announcement cannot grant access", async () => {
+  const { library, messages, calls, files } = await sharingFixture();
+  await library.upload(note, [], noop);
+  const draft = library.policy();
+  draft.files[0].people = [reader];
+  const old = library.previewAccess(draft);
+  await library.save({ ...library.catalog, name: "Updated title" });
+  calls.length = 0;
+  await assert.rejects(library.applyAccess(old, noop), /changed/);
+  const plan = library.previewAccess(draft);
+  messages.find(post => post.author === reader && post.room === KEY_ROOM).text = cipher.publicKey(cipher.newSeed());
+  await assert.rejects(library.applyAccess(plan, noop), /key|fingerprint/i);
+  // A refresh can change contact keys without changing the signed catalog.
+  // The grant must still match the fingerprint shown during review.
+  await library.refresh();
+  await assert.rejects(library.applyAccess(plan, noop), /key|fingerprint/i);
+  assert.equal(JSON.parse(files.get(catalogPath)).files[0].envelope.boxes.length, 1);
+  assert.ok(!calls.some(([cmd]) => ["fileWrite", "fileDelete", "siteSign", "sitePublish"].includes(cmd)));
+});
+
+test("failed rotation discards staged chunks and Publish resumes partial cleanup after signing", async () => {
+  const { library, alice, calls, files, root } = await sharingFixture();
+  const contact = library.contacts.find(person => person.author === reader);
+  await library.upload(video, [contact], noop);
+  const [original] = library.catalog.files;
+  const oldPaths = [pathFor(original), pathFor(original, 1)];
+  const policy = library.policy();
+  policy.files[0].people = [];
+  const plan = library.previewAccess(policy);
+  const send = library.cmd;
+  calls.length = 0;
+  library.cmd = async (cmd, args) => cmd === "fileWrite" && args[0].endsWith("/1.bin")
+    ? false : send(cmd, args);
+  await assert.rejects(library.applyAccess(plan, noop), /write failed/);
+  assert.deepEqual([...files.keys()], [catalogPath, ...oldPaths]);
+  assert.equal(files.get(catalogPath).toString(), plan.raw);
+  assert.ok(!calls.some(([cmd]) => cmd === "siteSign" || cmd === "sitePublish"));
+  assert.equal(alice.details(original).name, video.name);
+
+  calls.length = 0;
+  library.cmd = async (cmd, args) => cmd === "fileDelete" && args[0] === oldPaths[1]
+    ? false : send(cmd, args);
+  const progress = [];
+  await assert.rejects(library.applyAccess(plan, (...step) => progress.push(step)), /cleanup/i);
+  assert.deepEqual(progress, [[1, 2], [2, 2]]);
+  assert.deepEqual(calls.map(([cmd]) => cmd).filter(cmd => ["siteSign", "fileDelete", "sitePublish"].includes(cmd)),
+    ["siteSign", "fileDelete"]);
+  assert.ok(!files.has(oldPaths[0]) && files.has(oldPaths[1]));
+  assert.deepEqual(root.files[catalogPath], declaration(files.get(catalogPath)));
+  library.cmd = send;
+  await library.refresh();
+  assert.deepEqual(library.catalog.retired, [{ id: original.id, count: 2 }]);
+  await assert.rejects(library.upload(note, null, noop), /Publish again/);
+  const [replacement] = library.catalog.files;
+  assert.throws(() => alice.details(replacement), /not shared/);
+  assert.deepEqual(await (await library.download(replacement, noop)).arrayBuffer(), await video.arrayBuffer());
+
+  calls.length = 0;
+  await library.publish();
+  assert.deepEqual(calls.filter(([cmd]) => cmd === "fileDelete"), [["fileDelete", [oldPaths[1]]]]);
+  assert.deepEqual(calls.map(([cmd]) => cmd).filter(cmd => ["siteSign", "sitePublish"].includes(cmd)),
+    ["siteSign", "sitePublish"]);
+  assert.ok(!JSON.parse(files.get(catalogPath)).retired);
+  assert.deepEqual(Object.keys(root.files_optional), [pathFor(replacement), pathFor(replacement, 1)]);
+  assert.deepEqual([...files.keys()], [catalogPath, pathFor(replacement), pathFor(replacement, 1)]);
+});
+
+test("public video uploads in bounded chunks, opens in a separate client and can be removed", async () => {
+  const { client, files } = fixture();
+  const { library, calls } = client(owner, false);
+  await library.refresh();
+  const progress = [];
+  await library.upload(video, null, (...step) => progress.push(step));
+  const [entry] = library.catalog.files;
+  assert.deepEqual(progress, [[1, 2], [2, 2]]);
+  assert.equal(files.get(pathFor(entry)).length, chunk);
+  assert.equal(files.get(pathFor(entry, 1)).length, 3);
+  assert.deepEqual(calls.filter(([name]) => name === "siteSign"), [
+    ["siteSign", { inner_path: "content.json", privatekey: "stored", keep_missing: true }]
+  ]);
+  assert.deepEqual(calls.at(-1), ["sitePublish", { inner_path: "content.json", sign: false }]);
+  assert.ok(!calls.some(([cmd]) => cmd === "localProfileList" || cmd === "fileNeed"));
+
+  const guest = client(reader, false);
+  await guest.library.refresh();
+  const blob = await guest.library.download(guest.library.catalog.files[0], noop);
+  assert.equal(blob.type, video.type);
+  assert.deepEqual(await blob.arrayBuffer(), await video.arrayBuffer());
+  assert.deepEqual(guest.calls.filter(([cmd]) => cmd === "fileNeed"), [
+    ["fileNeed", [catalogPath]], ["fileNeed", { inner_path: pathFor(entry) }],
+    ["fileNeed", { inner_path: pathFor(entry, 1) }]
+  ]);
+  await library.save({ ...library.catalog, files: [] }, entry);
+  assert.deepEqual([...files.keys()], [catalogPath]);
+  await guest.library.refresh();
+  assert.deepEqual(guest.library.catalog.files, []);
+});
+
+test("only the selected reader and sender open encrypted video, including after a backup restore", async () => {
+  const { client, files, messages, sign } = fixture();
+  const sender = client(owner);
+  const recipient = client(reader);
+  const other = client(outsider);
+  for (const { library } of [recipient, other, sender]) {
+    await library.refresh();
+    assert.match(await library.createKey(password), /locally/);
+  }
+  const selected = sender.library.contacts.find(c => c.author === reader);
+  assert.equal(selected.fingerprint, recipient.settings.fileKey.fingerprint);
+  await sender.library.upload(video, [selected], noop);
+  const [entry] = sender.library.catalog.files;
+  assert.equal(entry.envelope.boxes.length, 2);
+  assert.equal(files.get(pathFor(entry)).length, chunk + cipher.OVERHEAD);
+  assert.equal(files.get(pathFor(entry, 1)).length, 3 + cipher.OVERHEAD);
+  const raw = files.get(catalogPath).toString();
+  for (const privateValue of [reader, selected.key, video.name, video.type, sender.library.seed]) {
+    assert.ok(!raw.includes(privateValue));
+  }
+  assert.ok(!files.get(pathFor(entry)).includes(Buffer.alloc(64, 99)));
+  assert.deepEqual(sender.library.details(entry), { name: video.name, type: video.type });
+  assert.throws(() => parseCatalog(raw, parent));
+
+  await other.library.refresh();
+  await assert.rejects(other.library.download(other.library.catalog.files[0], noop), /not shared/);
+  assert.ok(!other.calls.some(([cmd]) => cmd === "optionalFileInfo"));
+  const backup = structuredClone(recipient.settings.fileKey);
+  assert.equal(recipient.settings.theme, "dark");
+  for (const secret of [recipient.library.seed, password]) {
+    assert.ok(!JSON.stringify([recipient.settings, messages]).includes(secret));
+  }
+  recipient.library.lock();
+  assert.throws(() => recipient.library.details(entry), /Unlock/);
+  await assert.rejects(other.library.unlock(password, backup), /another hub or profile/);
+  await assert.rejects(recipient.library.unlock(password, { ...backup, scope: parent }), /another hub or profile/);
+  const restored = client(reader).library;
+  await restored.refresh();
+  await assert.rejects(restored.createKey(password), /Restore/);
+  await assert.rejects(restored.unlock("wrong password", backup), /passphrase/);
+  assert.equal(restored.seed, null);
+  await restored.unlock(password, backup);
+  const [received] = restored.catalog.files;
+  const blob = await restored.download(received, noop);
+  assert.equal(blob.type, video.type);
+  assert.deepEqual(await blob.arrayBuffer(), await video.arrayBuffer());
+
+  // Even a replacement ciphertext with an updated transport hash must fail.
+  files.get(pathFor(received))[0] ^= 1;
+  sign();
+  await assert.rejects(restored.download(received, noop));
+  await sender.library.upload(note, [], noop);
+  const [selfOnly] = sender.library.catalog.files;
+  assert.equal(selfOnly.envelope.boxes.length, 1);
+  assert.throws(() => restored.details(selfOnly), /not shared/);
+  assert.equal(await (await sender.library.download(selfOnly, noop)).text(), await note.text());
+});
+
+test("contacts require an unambiguous key announcement by the verified profile", () => {
+  const key = cipher.publicKey(cipher.newSeed());
+  const second = cipher.publicKey(cipher.newSeed());
+  const profiles = [owner, reader, outsider].map(author => ({ author, display_name: "Alex", own: author === owner }));
+  const announcement = { author: reader, text: key, room: KEY_ROOM };
+  const messages = [announcement, { ...announcement }, { ...announcement, author: owner },
+    { ...announcement, author: parent }, { ...announcement, room: COMMENT_ROOM, text: second },
+    { ...announcement, author: outsider, text: JSON.stringify({ author: reader, key }) }];
+  assert.deepEqual(contacts(profiles, messages), [
+    { author: reader, key, display_name: "Alex", fingerprint: cipher.fingerprint(key) }
+  ]);
+  assert.deepEqual(contacts(profiles, [...messages, { ...announcement, text: second }]), []);
+});
+
+test("locked, stale or fabricated recipient choices never fall back to a public upload", async () => {
+  const { client, messages } = fixture();
+  messages.push({ author: reader, room: KEY_ROOM, text: cipher.publicKey(cipher.newSeed()) });
+  const { library, calls, site } = client(owner);
+  await library.refresh();
+  await assert.rejects(library.upload(note, [], noop), /Unlock/);
+  await assert.rejects(library.createKey("short"), /passphrase/);
+  await library.createKey(password);
+  const [stale] = library.contacts;
+  await library.refresh();
+  const [contact] = library.contacts;
+  for (const recipients of [undefined, [stale], [{ ...contact }], [contact, contact], Array(8).fill(contact)]) {
+    await assert.rejects(library.upload(note, recipients, noop));
+  }
+  site.settings.permissions = [];
+  await library.refresh();
+  assert.equal(library.seed, null);
+  assert.deepEqual(library.contacts, []);
+  await assert.rejects(library.upload(note, [contact], noop), /Unlock/);
+  assert.ok(!calls.some(([cmd]) => cmd === "fileWrite" || cmd === "siteSign"));
+});
+
+test("a key is never announced until the saved backup can be read back", async () => {
+  const { client, messages } = fixture();
+  const { library } = client(reader);
+  await library.refresh();
+  const dispatch = library.cmd;
+  library.cmd = (cmd, args) => cmd === "userSetSettings" ? "ok" : dispatch(cmd, args);
+  await assert.rejects(library.createKey(password), /verify the saved key/);
+  assert.equal(library.seed, null);
+  assert.deepEqual(messages, []);
+});
+
+test("visitors can clone the canonical xite, and edits recheck ownership and the stored key", async () => {
+  const { client } = fixture();
+  const guest = client(reader);
+  await guest.library.refresh();
+  assert.equal(guest.library.parent, parent);
+  assert.equal(await guest.library.clone(), epix("m"));
+  assert.deepEqual(guest.calls.at(-1), ["siteClone", { address: hub }]);
+  const formerOwner = client(owner);
+  await formerOwner.library.refresh();
+  formerOwner.site.privatekey = false;
+  for (const { library, calls } of [guest, formerOwner]) {
+    await assert.rejects(library.save(template), /owner/);
+    await assert.rejects(library.upload(note, null, noop), /owner/);
+    await assert.rejects(library.publish(), /owner/);
+    assert.ok(!calls.some(([cmd]) => ["fileWrite", "siteSign", "sitePublish"].includes(cmd)));
+  }
+});
+
+test("unsigned catalog edits and newer signed edits prevent stale writes", async () => {
+  const { client, files, sign } = fixture();
+  const { library, calls } = client(owner);
+  await library.refresh();
+  files.set(catalogPath, Buffer.from(JSON.stringify({ ...template, name: "New title" })));
+  await assert.rejects(library.save(template), /differs/);
+  sign();
+  await assert.rejects(library.save(template), /changed/);
+  await assert.rejects(library.upload(note, null, noop), /changed/);
+  assert.ok(!calls.some(([cmd]) => cmd === "fileWrite"));
+});
+
+test("readers reject missing, oversized and changed chunks before returning data", async () => {
+  const { client, files, root, sign } = fixture();
+  const { library } = client(owner);
+  await library.refresh();
+  await library.upload(note, null, noop);
+  const guest = client(reader);
+  await guest.library.refresh();
+  const [entry] = guest.library.catalog.files;
+  const path = pathFor(entry);
+  delete root.files_optional[path];
+  await assert.rejects(guest.library.download(entry, noop), /declaration/);
+  sign();
+  root.files_optional[path].size++;
+  await assert.rejects(guest.library.download(entry, noop), /declaration/);
+  assert.ok(!guest.calls.some(([cmd, args]) => cmd === "fileNeed" && args.inner_path === path));
+  sign();
+  files.get(path)[0] ^= 1;
+  await assert.rejects(guest.library.download(entry, noop), /changed/);
+  files.delete(path);
+  await assert.rejects(guest.library.download(entry, noop), /unavailable/);
+});
+
+test("a failed chunk is cleaned up, failed signing stops publication and failed publish permits retry", async () => {
+  for (const failure of ["fileWrite", "siteSign", "sitePublish"]) {
+    const { client, files } = fixture();
+    const { library, calls } = client(owner);
+    await library.refresh();
+    const dispatch = library.cmd;
+    library.cmd = async (cmd, args) => {
+      if (cmd !== failure || (cmd === "fileWrite" && !args[0].endsWith("/1.bin"))) return dispatch(cmd, args);
+      if (cmd === "sitePublish") throw new Error("Offline");
+      return false;
+    };
+    if (failure === "sitePublish") {
+      assert.match(await library.upload(note, null, noop), /retry/);
+      library.cmd = dispatch;
+      await library.publish();
+      assert.equal(calls.filter(([cmd]) => cmd === "siteSign").length, 1);
+      assert.equal(calls.at(-1)[0], "sitePublish");
+    } else {
+      await assert.rejects(library.upload(video, null, noop), /failed/);
+      assert.deepEqual(library.catalog.files, []);
+      assert.ok(!calls.some(([cmd]) => cmd === "sitePublish"));
+      if (failure === "fileWrite") assert.deepEqual([...files.keys()], [catalogPath]);
+    }
+  }
+});
+
+test("catalog and links reject untrusted paths, duplicate IDs and invalid sizes", () => {
+  const entry = { id: "a".repeat(32), name: "photo.jpg", size: 32, created: 1 };
+  for (const files of [[{ ...entry, id: "../data" }], [entry, entry], [{ ...entry, name: "../bad" }],
+    [{ ...entry, size: 0 }], [{ ...entry, size: 256 * chunk + 1 }], [{ ...entry, sealed: "bad" }]]) {
+    assert.throws(() => parseCatalog(JSON.stringify({ ...template, files }), hub));
+  }
+  assert.equal(new Library(noop).details({ ...entry, type: "text/html" }).type, "application/octet-stream");
+  assert.deepEqual(parseLink(hub), { address: hub, file: null });
+  assert.deepEqual(parseLink("epix://" + hub + "/?file=" + entry.id), { address: hub, file: entry.id });
+  for (const url of ["https://" + hub, "epix://" + hub + "/data", "epix://" + hub + "/?file=../bad"]) {
+    assert.throws(() => parseLink(url));
+  }
+});
+
+test("approval binds the full verified comment and ignores private files, other hubs and blocked authors", () => {
+  const file = "a".repeat(32);
+  const privateId = "b".repeat(32);
+  const body = { hub, file, text: "Nice clip" };
+  const post = { id: "c".repeat(64), author: reader, room: COMMENT_ROOM, display_name: "Alex",
+    sent_at: 123, text: JSON.stringify(body) };
+  const catalog = { ...template, files: [{ id: file }, { id: privateId, envelope: {} }] };
+  const source = { own: true, address: hub, catalog };
+  const messages = [post, { ...post, text: JSON.stringify({ ...body, file: privateId }) },
+    { ...post, text: JSON.stringify({ ...body, hub: parent }) }, { ...post, text: "bad json" }];
+  const { pending, visible } = commentsFor(source, messages);
+  assert.deepEqual(visible, []);
+  assert.equal(pending.length, 1);
+  const { digest } = pending[0];
+  catalog.approved = [digest];
+  const reused = [{ ...post, author: outsider }, { ...post, sent_at: 456 },
+    { ...post, display_name: "New name" }, { ...post, text: JSON.stringify({ ...body, text: "Changed" }) }];
+  assert.equal(commentsFor(source, reused).pending.length, reused.length);
+  source.own = false;
+  assert.deepEqual(commentsFor(source, [...messages, ...reused]), { visible: pending, pending: [] });
+  for (const change of [{ blocked: [reader] }, { dismissed: [digest] }, { comments: false }]) {
+    assert.deepEqual(commentsFor({ ...source, catalog: { ...catalog, ...change } }, messages).visible, []);
+  }
+});
+
+test("failed catalog writes and concurrent edits clean up only the current upload", async () => {
+  for (const conflict of [true, false]) {
+    const { client, files, sign } = fixture();
+    const { library, calls } = client(owner);
+    await library.refresh();
+    const send = library.cmd;
+    const newer = Buffer.from(JSON.stringify({ ...template, name: "Updated by another tab" }));
+    library.cmd = async (cmd, args) => {
+      if (cmd === "fileWrite" && args[0] === catalogPath) return "error";
+      return send(cmd, args);
+    };
+    const initial = files.get(catalogPath);
+    await assert.rejects(library.upload(note, null, () => {
+      if (conflict) {
+        files.set(catalogPath, newer);
+        sign();
+      }
+    }), conflict ? /changed/ : /Catalog write failed/);
+    assert.deepEqual([...files.keys()], [catalogPath]);
+    assert.deepEqual(files.get(catalogPath), conflict ? newer : initial);
+    assert.ok(!calls.some(([cmd]) => cmd === "siteSign" || cmd === "sitePublish"));
+  }
+});
+
+test("a changed key cannot block removing overlapping grants or silently replace the pinned key", async () => {
+  const { library, alice, messages } = await sharingFixture();
+  const contact = library.contacts.find(person => person.author === reader);
+  const group = { id: Access.id(), name: "Members", members: [reader] };
+  const draft = library.policy();
+  draft.groups.push(group);
+  await library.applyAccess(library.previewAccess(draft));
+  await library.upload(note, [contact], noop, { groups: [group.id] });
+  const [entry] = library.catalog.files;
+  messages.find(post => post.author === reader && post.room === KEY_ROOM).text = cipher.publicKey(cipher.newSeed());
+  await library.refresh();
+  const changed = library.contacts.find(person => person.author === reader);
+  assert.notEqual(changed.fingerprint, contact.fingerprint);
+  await assert.rejects(library.upload(note, [changed], noop), /changed|fingerprint/);
+  await assert.rejects(library.upload(note, [], noop, { groups: [group.id] }), /changed|fingerprint/);
+  await library.upload(note, [], noop);
+  const removeFirst = library.policy();
+  removeFirst.groups[0].members = [];
+  const first = library.previewAccess(removeFirst);
+  assert.deepEqual(first.changes, []);
+  await library.applyAccess(first);
+  assert.equal(library.policy().pins[reader], contact.fingerprint);
+  const removeLast = library.policy();
+  removeLast.files.find(rule => rule.id === entry.id).people = [];
+  const last = library.previewAccess(removeLast);
+  assert.equal(last.changes[0].mode, "rotate");
+  await library.applyAccess(last);
+  assert.equal(library.policy().pins[reader], undefined);
+  assert.throws(() => alice.details(library.catalog.files.find(f => f.id === entry.id)), /not shared/);
+});
+
+test("an edit updates every descendant file and preserves independent grants and links", async () => {
+  const { library, alice, bob, files } = await sharingFixture();
+  const team = Access.id(), parent = Access.id(), child = Access.id();
+  const draft = library.policy();
+  draft.groups.push({ id: team, name: "Coaches", members: [reader] });
+  draft.folders.push({ id: parent, name: "Workshop", parent: null, groups: [team], people: [] },
+    { id: child, name: "Day one", parent, groups: [], people: [] });
+  await library.applyAccess(library.previewAccess(draft));
+  await library.upload(note, [], noop, { folder: parent });
+  await library.upload(note, [], noop, { folder: child });
+  await library.upload(note, [library.contacts.find(c => c.author === reader)], noop, { folder: child });
+  await library.upload(note, [], noop, { groups: [team] });
+  const original = library.catalog.files;
+  const direct = original[1];
+  const changed = library.policy();
+  changed.groups[0].members = [outsider];
+  const plan = library.previewAccess(changed);
+  assert.equal(plan.changes.length, 4);
+  assert.equal(plan.changes.filter(f => f.mode === "rotate").length, 3);
+  await library.applyAccess(plan);
+  for (const [index, current] of library.catalog.files.entries()) {
+    assert.equal(current.id, original[index].id);
+    assert.equal(files.has(pathFor(original[index])), current.id === direct.id);
+    if (current.id === direct.id) assert.equal(alice.details(current).name, note.name);
+    else assert.throws(() => alice.details(current), /not shared/);
+    assert.equal(await (await bob.download(current, noop)).text(), await note.text());
+  }
+  const move = library.policy();
+  move.folders.find(folder => folder.id === child).parent = null;
+  const detach = library.previewAccess(move);
+  assert.equal(detach.changes.length, 2);
+  assert.ok(detach.changes.every(change => change.pathChanged && change.mode === "rotate"));
+  await library.applyAccess(detach);
+  const moved = library.catalog.files[1];
+  assert.throws(() => bob.details(moved), /not shared/);
+  assert.deepEqual(alice.details(moved).path, [{ id: child, name: "Day one" }]);
+});
+
+test("a legacy reader list is replaced with explicit folder grants on first edit", async () => {
+  const { library, alice, bob, files, sign } = await sharingFixture();
+  const header = { id: Access.id(), hub, size: note.size, author: owner };
+  const { envelope, key } = cipher.seal(header, [
+    { author: owner, key: cipher.publicKey(library.seed) },
+    { author: reader, key: cipher.publicKey(alice.seed) }
+  ]);
+  const bytes = Buffer.from(await note.arrayBuffer());
+  const meta = Buffer.from(JSON.stringify({ name: note.name, type: note.type }));
+  const original = { id: header.id, size: note.size, created: Date.now(), envelope,
+    sealed: Buffer.from(cipher.encrypt(envelope, key, -1, meta)).toString("base64") };
+  files.set(pathFor(original), Buffer.from(cipher.encrypt(envelope, key, 0, bytes)));
+  files.set(catalogPath, Buffer.from(JSON.stringify({ ...template, files: [original] })));
+  sign();
+  await library.refresh();
+  assert.equal(alice.details(original).name, note.name);
+  const policy = library.policy();
+  const folder = Access.id();
+  policy.folders.push({ id: folder, name: "Editors", parent: null, groups: [], people: [outsider] });
+  policy.files.push({ id: original.id, folder, groups: [], people: [] });
+  const plan = library.previewAccess(policy);
+  assert.equal(plan.changes[0].mode, "rotate");
+  await library.applyAccess(plan);
+  const [updated] = library.catalog.files;
+  assert.equal(updated.envelope.kind, "file-v2");
+  assert.equal(updated.id, original.id);
+  assert.notDeepEqual(library.fileKey(updated), key);
+  assert.throws(() => alice.details(updated), /not shared/);
+  assert.equal(await (await bob.download(updated, noop)).text(), await note.text());
+});
+
+test("non-owners and locked owners cannot edit grants, and locked removals leave no active rule", async () => {
+  const { library, alice } = await sharingFixture();
+  await library.upload(note, [library.contacts.find(c => c.author === reader)], noop);
+  const [file] = library.catalog.files;
+  const plan = library.previewAccess(library.policy());
+  await alice.refresh();
+  assert.throws(() => alice.policy(), /owner/);
+  await assert.rejects(alice.applyAccess(plan), /owner/);
+  const seed = library.seed;
+  library.lock();
+  assert.throws(() => library.policy(), /Unlock/);
+  await assert.rejects(library.applyAccess(plan), /Unlock/);
+  await library.save({ ...library.catalog, files: [] }, file);
+  library.seed = seed;
+  library.activeAuthor = owner;
+  assert.deepEqual(library.policy(), Access.empty());
+  await library.upload(note, [], noop);
+  assert.equal(library.policy().files.length, 1);
+  assert.deepEqual(library.policy().pins, {});
+});
+
+test("a paused batch can cancel mid-rotation without changing any current file or permission", async () => {
+  const { library, alice, files, calls } = await sharingFixture();
+  const user = library.contacts.find(person => person.author === reader);
+  await library.upload(video, [user], noop);
+  const [original] = library.catalog.files;
+  const draft = library.policy();
+  draft.files[0].people = [];
+  const plan = library.previewAccess(draft);
+  assert.equal(plan.bytes, video.size);
+  assert.equal(plan.units, 2);
+  const before = structuredClone([...files.keys()]);
+  const pause = Promise.withResolvers(), resume = Promise.withResolvers();
+  const events = [];
+  calls.length = 0;
+  const work = library.applyAccess(plan, noop, async state => {
+    events.push(state);
+    if (state.phase === "working" && state.done === 1) {
+      pause.resolve();
+      await resume.promise;
+      throw new DOMException("Cancelled", "AbortError");
+    }
+  });
+  await Promise.race([work, pause.promise]);
+  assert.equal(files.size, before.length + 1);
+  assert.equal(files.get(catalogPath).toString(), plan.raw);
+  assert.deepEqual(events.at(-1), { phase: "working", mode: "rotate", name: video.name,
+    current: 1, files: 1, done: 1, total: 2, bytes: video.size, processed: chunk });
+  resume.resolve();
+  await assert.rejects(work, { name: "AbortError" });
+  assert.equal(events.at(-1).phase, "rollback");
+  assert.deepEqual([...files.keys()], before);
+  assert.equal(library.raw, plan.raw);
+  assert.deepEqual(library.policy().files[0].people, [reader]);
+  assert.deepEqual(await (await alice.download(original, noop)).arrayBuffer(), await video.arrayBuffer());
+  assert.ok(!calls.some(([command]) => ["siteSign", "sitePublish", "optionalFileInfo"].includes(command)));
+
+  const retry = [];
+  await library.applyAccess(plan, noop, event => retry.push(event));
+  assert.equal(retry.find(e => e.phase === "working" && e.done === 2).processed, video.size);
+  assert.deepEqual(retry.map(event => event.phase), ["checking", "working", "working", "working",
+    "verifying", "saving", "signing", "cleanup", "cleanup", "signing", "publishing"]);
+  assert.throws(() => alice.details(library.catalog.files[0]), /not shared/);
+});
+
+test("cancelling after the last key update still prevents saving the catalog", async () => {
+  const { library, files, calls } = await sharingFixture();
+  await library.upload(note, [], noop);
+  const next = library.policy();
+  next.files[0].people.push(reader);
+  const plan = library.previewAccess(next);
+  assert.equal(plan.bytes, 0);
+  calls.length = 0;
+  await assert.rejects(library.applyAccess(plan, noop, event => {
+    if (event.phase === "working" && event.done === event.total) throw new DOMException("Cancelled", "AbortError");
+  }), { name: "AbortError" });
+  assert.equal(files.get(catalogPath).toString(), plan.raw);
+  assert.ok(!calls.some(([command]) => ["fileWrite", "fileDelete", "siteSign", "sitePublish"].includes(command)));
+});

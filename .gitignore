@@ -1,0 +1,6 @@
+/node_modules/
+/dist/
+/data/
+/.sign-cache.json
+*.log
+__pycache__/

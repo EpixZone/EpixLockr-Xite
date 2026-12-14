@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Epix Files</title>
+  <link rel="stylesheet" href="style.css">
+  <script defer src="frame.js"></script>
+  <script defer src="vendor/crypto.js"></script>
+  <script defer src="access.js"></script>
+  <script defer src="library.js"></script>
+  <script defer src="app.js"></script>
+</head>
+<body>
+  <div id="shell">
+    <aside>
+      <div class="brand">
+        <svg viewBox="0 0 40 40" aria-hidden="true"><path fill="#c7f170" d="M2 9a4 4 0 0 1 4-4h10l5 5h12a4 4 0 0 1 4 4v5H2z"/><path fill="#f7fff3" d="M2 15h36l-3 16a5 5 0 0 1-5 4H7a5 5 0 0 1-5-5z"/><path fill="none" stroke="#174a42" stroke-width="3" d="M11 22h17m-17 6h10"/></svg>
+        Epix Files
+      </div>
+      <nav id="navigation" aria-label="Library"></nav>
+      <div id="account"></div>
+    </aside>
+    <main>
+      <header id="toolbar" hidden>
+        <label class="search">
+          <svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
+          <input type="search" id="query" placeholder="Search files and hubs" aria-label="Search files and hubs" maxlength="150">
+        </label>
+        <button id="refresh">Refresh</button>
+        <button id="upload" class="primary">Upload</button>
+      </header>
+      <div id="content">
+        <section id="welcome">
+          <svg viewBox="0 0 350 214" class="art" aria-hidden="true">
+            <ellipse cx="175" cy="185" rx="122" ry="11" fill="#dce8de"/>
+            <g transform="rotate(-6 172 113)">
+              <path fill="#226355" d="M78 168V61q0-10 10-10h55l24 22h96q12 0 12 12v82q0 14-14 14H92q-14 0-14-13"/>
+              <rect x="109" y="32" width="105" height="126" rx="9" fill="#fff" stroke="#aec4bc" transform="rotate(-9 109 32)"/>
+              <path d="m118 53 53-8m-51 19 35-5" stroke="#a7c9b9" stroke-width="4" stroke-linecap="round"/>
+              <g transform="rotate(15 212 78)">
+                <rect x="152" y="39" width="111" height="85" rx="9" fill="#184d45" stroke="#fff" stroke-width="5"/>
+                <path d="m200 63 23 14-23 14z" fill="#d1f686"/>
+              </g>
+              <path fill="#b6df6b" d="M79 102q-1-8 8-8h172q14 0 11 14l-12 65q-2 10-14 10H92q-12 0-13-12z"/>
+              <path d="M102 158h49m-49 10h29" stroke="#679147" stroke-linecap="round" stroke-width="5"/>
+            </g>
+            <g fill="#f7bd73" stroke="#f7bd73" stroke-width="3"><circle cx="44" cy="75" r="7"/><path d="M296 27v20m-10-10h20M39 132v15m-7-8h15"/></g>
+            <circle cx="278" cy="152" r="32" fill="#fff" stroke="#e0e7de" stroke-width="2"/>
+            <g stroke="#21594e" stroke-width="4"><rect x="265" y="149" width="26" height="18" rx="3" fill="#21594e"/><path d="M270 149v-6a8 8 0 0 1 16 0v6" fill="none"/></g>
+            <circle cx="278" cy="157" r="2.5" fill="#fff"/>
+          </svg>
+          <h1>Opening hub</h1>
+          <small id="hint">Waiting for your local node</small>
+          <button id="connect" class="primary" hidden>Try again</button>
+        </section>
+        <section id="library" hidden>
+          <div class="heading"><h1 id="title"></h1><div class="actions" id="actions"></div></div>
+          <div id="body"></div>
+        </section>
+      </div>
+    </main>
+  </div>
+  <template id="activity">
+    <div class="job">
+      <div class="stages" aria-hidden="true">
+        <span class="stage">Files</span><span class="stage">Save</span><span class="stage">Publish</span>
+      </div>
+      <div class="job-line"><strong class="phase" role="status"></strong><strong class="percent"></strong></div>
+      <progress aria-label="Progress for the current step"></progress>
+      <div class="job-line timing"><small class="elapsed"></small><small class="eta"></small></div>
+      <div class="job-file">
+        <div class="file-count label"></div>
+        <strong class="filename"></strong>
+        <small class="volume"></small>
+      </div>
+      <p class="job-info"></p>
+      <small class="advice"></small>
+      <div class="actions job-actions">
+        <button type="button" class="pause">Pause</button>
+        <button type="button" class="danger cancel">Cancel update</button>
+      </div>
+    </div>
+  </template>
+  <dialog id="panel" aria-labelledby="panel-title">
+    <div class="heading"><h2 id="panel-title"></h2><button id="close" aria-label="Close">×</button></div>
+    <div id="panel-body"></div>
+  </dialog>
+  <div id="notice" role="status" hidden></div>
+</body>
+</html>

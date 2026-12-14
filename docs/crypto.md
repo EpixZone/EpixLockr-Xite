@@ -1,0 +1,79 @@
+# Encrypted files
+
+Encryption runs inside the xite. A reader needs the correct local profile and its separate file key. The xite publisher controls the JavaScript that receives plaintext and unlocked keys. Only unlock a key on a trusted copy. Use a different passphrase for each xite.
+
+The app reads signed local-profile announcements from the hub's `epix-files/1/x-wing` room. Each post contains the base64 public key. The node supplies the verified author's address. Repeated announcements of one key are allowed. Profiles with conflicting keys are excluded. Match the full profile address and compare the key fingerprint over a separate trusted channel before sharing. A display name is insufficient. The fingerprint is the first 16 bytes of SHA-256 of the binary X-Wing public key, shown in lowercase hex.
+
+## What is protected
+
+A file has a random 32-byte content key. The author gets a copy and may include up to seven other profiles. The xite uses the [X-Wing hybrid KEM](https://datatracker.ietf.org/doc/draft-connolly-cfrg-xwing-kem/) from [noble-post-quantum](https://github.com/paulmillr/noble-post-quantum) to wrap each copy independently. It combines ML-KEM-768 with X25519. An invalid public key aborts sharing.
+
+The file name, media type and file bytes are encrypted. The hub address, author, file ID, byte length, number of key copies and publication timing remain visible. A key announcement itself is public. The envelope omits recipient names and addresses.
+
+Existing EpixNet signatures are classical. This protocol has no forward secrecy. Disclosure of a seed exposes retained files shared with its owner. Anyone who can read a file can keep its contents. Removing a listing cannot invalidate downloaded copies. When a reader loses their last grant, the xite encrypts a new copy with a fresh file key for the remaining recipients.
+
+This implementation has not had an independent security review. JavaScript cannot guarantee constant-time execution or zeroization of strings and temporary values.
+
+## Encrypted file formats
+
+The envelope has exactly six fields.
+
+| Field | Meaning |
+| --- | --- |
+| `kind` | `file-v1` or `file-v2` |
+| `hub` | Canonical hub address |
+| `id` | File ID as 32 lowercase hex digits |
+| `size` | Original size from 1 byte through 256 MiB |
+| `author` | Author's local profile address |
+| `boxes` | Ordered array of one to eight base64 strings, author first |
+
+Base64 uses the standard alphabet and padding. The header is the array `[kind,hub,id,size,author]`. Associated data uses UTF-8 bytes of the indicated arrays serialized with `JSON.stringify` and no whitespace. Field order in the envelope object is immaterial.
+
+Every encrypted value uses XChaCha20-Poly1305 and a fresh 24-byte nonce. The binary form is nonce, ciphertext, then 16-byte authentication tag.
+
+1. Each box begins with a fresh 1120-byte X-Wing encapsulation. The 32-byte shared secret encrypts the file key. Append its 72-byte encrypted form and base64 the result. The associated data is `["epix-files/1","box",header,boxCount,slot,recipientAuthor,publicKey,encapsulation]`. Slots start at zero. The public key and encapsulation are base64 strings.
+2. The file key encrypts the metadata at index -1 and the file at indexes starting at zero. Metadata holds 1 to 4096 bytes. Each data chunk holds 1 MiB except for a possibly shorter final chunk. A missing, swapped or modified chunk must stop the download.
+3. The signed catalog binds the envelope and ciphertext to the publisher. X-Wing alone does not establish the sender's identity. Each recipient knows the content key and could create new ciphertext, so check the publisher's file hashes too.
+
+| Version | Associated data for metadata and chunks |
+| --- | --- |
+| v1 | `["epix-files/1","chunk",header,boxes,index,plaintextLength]` |
+| v2 | `["epix-files/1","chunk",header,index,plaintextLength]` |
+
+## Changing access
+
+For v2, the signed catalog authenticates the ordered box list. The owner can add readers by wrapping the existing file key again for the full expanded list. The encrypted file bytes and unchanged metadata remain valid. Every new box uses a fresh X-Wing encapsulation and nonce.
+
+Only reuse a file key when every previous recipient address and public key remains in the list. The caller checks this against the owner policy. The boxes hide identities, so `rewrap` can only enforce a larger number of boxes and the owner in the first slot. An unchanged reader set needs no new boxes.
+
+For a removal, a key replacement or any v1 membership change, encrypt the file and metadata again with a fresh key. An old reader may still have the old key, file and metadata.
+
+## Private folder and group policy
+
+The catalog stores the owner's policy as `access`, a JSON object with `v` equal to 1 and `data` containing base64 ciphertext. The policy can hold up to 512 KiB of UTF-8 JSON. Its encrypted size is visible. The encrypted file metadata can include the file's folder path for its readers.
+
+The owner derives a separate 32-byte policy key using HKDF-SHA-256, the owner's X-Wing seed as input, the default zero salt and `["epix-files/1","access-key",scope]` as the information bytes. The policy uses XChaCha20-Poly1305 with a fresh nonce and `["epix-files/1","access",scope]` as associated data. Both arrays use the same UTF-8 JSON serialization and scope as the backup. A recipient's file key cannot open the owner policy.
+
+## Backup and restore
+
+The 32-byte X-Wing seed comes from `crypto.getRandomValues`. An encrypted backup is a JSON object with `v` equal to 1, `salt` containing 16 random bytes in base64 and `data` containing the encrypted seed in base64. Scrypt derives a 32-byte key from the UTF-8 passphrase and salt with N = 131072, r = 8 and p = 1. This takes about 128 MiB of working memory. The associated data is `["epix-files/1","backup",scope]`, where `scope` is the exact string produced by `JSON.stringify(["epix-files/1", hubAddress, profileAuthor])` on this hub. The app keeps this encrypted object in the `locked` field of a backup with its scope and fingerprint.
+
+Retain both the encrypted backup and its passphrase separately from the original device. Restoring an EpixNet identity alone cannot regenerate a random file seed.
+
+## Rebuild and test
+
+The checked-in `vendor/crypto.js` works offline. It exports `FileCrypto` in the browser and via CommonJS in Node. Run the tests against the shipped bundle with Node 22.13 or newer.
+
+```sh
+node --test tests/crypto.test.cjs
+```
+
+To rebuild from `src/crypto.js` with the locked dependencies, run these commands in the repository root.
+
+```sh
+npm ci --ignore-scripts
+npm run build
+node --test tests/crypto.test.cjs
+```
+
+Keep `vendor/NOTICE.txt` with the bundle. It contains the included libraries' licenses.

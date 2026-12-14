@@ -1,0 +1,15 @@
+{
+  "files": {},
+  "user_contents": {
+    "cert_signers": {},
+    "permissions": {},
+    "permission_rules": {
+      ".*": {
+        "files_allowed": "data\\.json",
+        "max_size": 1048576,
+        "files_allowed_optional": "^$",
+        "max_size_optional": 0
+      }
+    }
+  }
+}

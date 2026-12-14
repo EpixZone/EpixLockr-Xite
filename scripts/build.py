@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+"""Build and verify a fresh, offline Epix Files xite with stock epix-server."""
+
+import argparse
+import json
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+import zipfile
+
+
+ROOT = Path(__file__).resolve().parents[1]
+CHILD = "data/users/content.json"
+
+
+def public_sources():
+    """Map public output names to sources. Only the two public trees recurse."""
+    sources = {}
+    for name in ("index.html", "app.js", "access.js", "library.js", "frame.js", "style.css", "content.json"):
+        sources[name] = ROOT / name
+    for folder in ("vendor", "data-default"):
+        base = ROOT / folder
+        if base.is_symlink():
+            raise ValueError(f"Refusing symlink {base}")
+        for src in sorted(base.rglob("*")):
+            if src.is_symlink() or src.name.startswith("."):
+                raise ValueError(f"Unexpected public asset {src}")
+            if src.is_dir():
+                continue
+            sources[src.relative_to(ROOT).as_posix()] = src
+            if folder == "data-default":
+                name = "/".join(part.removesuffix("-default") for part in src.relative_to(ROOT).parts)
+                if name in sources or any(part in ("", ".", "..") for part in name.split("/")):
+                    raise ValueError(f"Invalid default destination {name}")
+                sources[name] = src
+    if "vendor/crypto.js" not in sources:
+        raise ValueError("Missing vendor/crypto.js. Run npm ci and npm run build first.")
+    if CHILD not in sources:
+        raise ValueError("Missing data-default/users/content.json-default")
+    for src in sources.values():
+        if src.is_symlink() or not src.is_file():
+            raise ValueError(f"Missing or invalid public asset {src}")
+    return sources
+
+
+def command(server, profile, action, *args):
+    result = subprocess.run(
+        [server, "--data-dir", profile, action, *args], stdin=subprocess.DEVNULL,
+        capture_output=True, text=True, check=False,
+    )
+    # siteCreate prints the private key on stdout. Never forward that output.
+    if result.returncode:
+        raise RuntimeError(f"{action} failed ({result.returncode})\n{result.stderr.strip()}")
+    return result.stdout.strip()
+
+
+def sign(server, profile, sources):
+    def run(action, *args):
+        return command(server, profile, action, *args)
+
+    created = run("siteCreate")
+    match = re.search(r"^Xite address:\s+(epix1[a-z0-9]+)$", created, re.MULTILINE)
+    if not match:
+        raise RuntimeError("Could not read the new xite address from siteCreate")
+    address = match.group(1)
+    xite = profile / "data" / address
+    generated = json.loads((xite / "content.json").read_bytes())
+    if generated["address"] != address:
+        raise RuntimeError("Unexpected address in generated manifest")
+
+    # Offline siteSign needs an explicit private key for a child. Instead sign
+    # the canonical EpixNet payload with the stored key, keeping it off argv.
+    child = json.loads(sources[CHILD].read_bytes())
+    child.pop("sign", None)
+    child.pop("signs", None)
+    child.update(address=address, inner_path=CHILD, modified=int(time.time()), files={})
+    payload = json.dumps(child, sort_keys=True)
+    signature = run("siteSignMessage", address, payload)
+    if run("cryptVerify", payload, signature, address) != "true":
+        raise RuntimeError("Invalid user directory signature")
+    child["signs"] = {address: signature}
+
+    manifest = json.loads(sources["content.json"].read_bytes())
+    manifest.pop("sign", None)
+    manifest.update(address=address, address_index=generated["address_index"],
+                    inner_path="content.json", files={}, signs={})
+    for name, src in sources.items():
+        dest = xite / name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if name in ("content.json", CHILD):
+            data = child if name == CHILD else manifest
+            dest.write_text(json.dumps(data, indent=1) + "\n", encoding="utf-8")
+        else:
+            shutil.copyfile(src, dest)
+    run("siteSign", address, "--full")
+    run("siteVerify", address)
+    signed = json.loads((xite / "content.json").read_bytes())
+    declared = set(signed["files"]) | set(signed.get("files_optional", {}))
+    expected = set(sources) - {"content.json", CHILD}
+    if declared != expected or CHILD not in signed.get("includes", {}):
+        raise RuntimeError(f"Check manifest includes and signed files: {sorted(declared ^ expected)}")
+    return xite
+
+
+def package(server, xite, sources, output, work):
+    address = xite.name
+    archive = work / f"{address}.zip"
+    with zipfile.ZipFile(archive, "x", zipfile.ZIP_DEFLATED) as bundle:
+        for name in sorted(sources):
+            bundle.write(xite / name, f"{address}/{name}")
+
+    # Importing to a second profile checks the public archive without the
+    # author's private state. importBundle can exit successfully on zero imports.
+    fresh = work / "verify"
+    imported = command(server, fresh, "importBundle", archive)
+    if f"Imported {address}" not in imported.splitlines():
+        raise RuntimeError("The node did not import the signed bundle")
+    command(server, fresh, "siteVerify", address)
+    output.mkdir(parents=True, exist_ok=True)
+    public = output / address
+    public.mkdir()
+    with (output / archive.name).open("xb") as target, archive.open("rb") as src:
+        shutil.copyfileobj(src, target)
+    for name in sources:
+        dest = public / name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(xite / name, dest)
+    print(public)
+    print(output / archive.name)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--server", default="epix-server", help="Path to the epix-server binary")
+    parser.add_argument("--data-dir", type=Path, help="New private authoring directory to retain the signing key. By default the key is discarded.")
+    parser.add_argument("--output-dir", type=Path, default=ROOT / "dist", help="Public output (default dist/)")
+    args = parser.parse_args()
+    server = shutil.which(args.server)
+    if not server:
+        parser.error("Cannot find epix-server. Supply --server /path/to/epix-server")
+    output = args.output_dir.resolve()
+    try:
+        sources = public_sources()
+        with tempfile.TemporaryDirectory(prefix="epix-files-") as scratch:
+            work = Path(scratch)
+            profile = args.data_dir.resolve() if args.data_dir else work / "author"
+            if profile == output or output in profile.parents or profile in output.parents:
+                raise ValueError("Keep the private authoring directory separate from public output")
+            if profile.is_relative_to(ROOT):
+                raise ValueError("Choose a private authoring directory outside the source tree")
+            profile.mkdir(mode=0o700, parents=True, exist_ok=False)
+            xite = sign(server, profile, sources)
+            package(server, xite, sources, output, work)
+    except (OSError, ValueError, RuntimeError, KeyError) as error:
+        parser.error(str(error))
+
+
+if __name__ == "__main__":
+    main()

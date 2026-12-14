@@ -1,0 +1,17 @@
+{
+  "name": "epix-files-xite",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "build": "esbuild src/crypto.js --bundle --format=iife --global-name=FileCrypto --platform=browser --target=es2022 --minify --legal-comments=inline --footer:js=\"if (typeof module !== 'undefined' && module.exports) module.exports = FileCrypto;\" --outfile=vendor/crypto.js",
+    "test": "node --test tests/*.test.cjs"
+  },
+  "dependencies": {
+    "@noble/ciphers": "2.5.0",
+    "@noble/hashes": "2.5.0",
+    "@noble/post-quantum": "0.8.0"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
+}

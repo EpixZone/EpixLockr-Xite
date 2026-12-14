@@ -1,0 +1,16 @@
+{
+  "title": "Epix Files",
+  "description": "A personal file and video hub. Clone this xite to create your own.",
+  "cloneable": true,
+  "postmessage_nonce_security": true,
+  "autodownloadoptional_default": false,
+  "includes": {
+    "data/users/content.json": { "signers_required": 1 }
+  },
+  "ignore": "^(data/users/.*|tests/.*|scripts/.*|docs/.*|src/.*|node_modules/.*|dist/.*|package.*\\.json|README\\.md)$",
+  "optional": "^data/objects/(version\\.bin|[0-9a-f]{32}/[0-9]+\\.bin)$",
+  "distribution": {
+    "paths": { "data/objects/": { "unit": "file-refs", "retention": "partial" } }
+  },
+  "files": {}
+}
