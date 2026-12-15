@@ -19,7 +19,8 @@ CHILD = "data/users/content.json"
 def public_sources():
     """Map public output names to sources. Only the two public trees recurse."""
     sources = {}
-    for name in ("index.html", "app.js", "access.js", "library.js", "frame.js", "style.css", "content.json"):
+    for name in ("index.html", "app.js", "access.js", "library.js", "frame.js", "style.css",
+                 "preview.js", "preview-worker.js", "pdf-viewer.js", "content.json"):
         sources[name] = ROOT / name
     for folder in ("vendor", "data-default"):
         base = ROOT / folder
@@ -36,8 +37,9 @@ def public_sources():
                 if name in sources or any(part in ("", ".", "..") for part in name.split("/")):
                     raise ValueError(f"Invalid default destination {name}")
                 sources[name] = src
-    if "vendor/crypto.js" not in sources:
-        raise ValueError("Missing vendor/crypto.js. Run npm ci and npm run build first.")
+    for asset in ("crypto.js", "pdf.js", "pdf-worker.js", "pdf-LICENSE.txt"):
+        if "vendor/" + asset not in sources:
+            raise ValueError(f"Missing vendor/{asset}. Run npm ci and npm run build first.")
     if CHILD not in sources:
         raise ValueError("Missing data-default/users/content.json-default")
     for src in sources.values():

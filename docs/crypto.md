@@ -40,6 +40,31 @@ Every encrypted value uses XChaCha20-Poly1305 and a fresh 24-byte nonce. The bin
 | v1 | `["epix-files/1","chunk",header,boxes,index,plaintextLength]` |
 | v2 | `["epix-files/1","chunk",header,index,plaintextLength]` |
 
+## Previewing encrypted files
+
+The range reader checks that the catalog entry is current and that the
+profile can open its metadata. Each cache miss uses the existing optional
+file declaration, byte length, signed hash and authenticated chunk index.
+A read returns only the requested span. The reader clears each temporary
+file key after decryption and wipes cached chunks on eviction or closure.
+Locking, changing profiles, replacing the catalog and closing the preview
+invalidate the reader. The node may finish an in-flight request. Its result
+is discarded if the reader has closed.
+
+For audio, video and images, a same-origin service worker handles only a
+random per-preview path. It serves browser media and image requests and
+supports single byte ranges. The worker asks the initiating browser tab
+for slices of up to 128 KiB. The tab must still have the matching live
+preview. Responses use `Cache-Control: private, no-store`. The worker never
+receives the file key, stores no file registry and uses no persistent cache.
+Worker code can remain installed on this hub's content origin.
+
+For PDFs, the local renderer asks the reader for document ranges directly.
+The PDF parser runs in a separate worker. It renders a single selected page
+to a canvas. Closing the preview terminates the worker. The viewer can
+hold decrypted ranges for the lifetime of the document. Browser-managed
+media, image and PDF buffers cannot be reliably erased by JavaScript.
+
 ## Changing access
 
 For v2, the signed catalog authenticates the ordered box list. The owner can add readers by wrapping the existing file key again for the full expanded list. The encrypted file bytes and unchanged metadata remain valid. Every new box uses a fresh X-Wing encapsulation and nonce.

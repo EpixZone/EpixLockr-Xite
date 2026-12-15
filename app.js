@@ -5,7 +5,7 @@
   const panel = $("panel");
   const notice = $("notice");
   const query = new URLSearchParams(location.search);
-  const views = { all: "All files", folder: "Folders", video: "Videos", image: "Images", encrypted: "Encrypted", hubs: "Discover hubs" };
+  const views = { all: "All files", folder: "Folders", audio: "Audio", video: "Videos", image: "Images", pdf: "PDFs", encrypted: "Encrypted", hubs: "Discover hubs" };
   let library, cmd, busy = false, view = "all", timer, preview, linked = query.get("file");
   let folderId = null, unlocked = new WeakMap(), scanTimer, activity;
   let filePage = 0;
@@ -14,6 +14,8 @@
     groups: "M6 7a3 3 0 1 0 6 0 3 3 0 1 0-6 0M2 20a7 6 0 0 1 14 0M16 4a3 3 0 0 1 0 6M18 14q4 1 4 6",
     all: "M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z",
     file: "M5 3h9l5 5v13H5zM13 3v6h6M9 13h6M9 17h4",
+    audio: "M9 17V5l11-2v12M9 9l11-2M9 17a3 3 0 1 1-6 0 3 3 0 1 1 6 0M20 15a3 3 0 1 1-6 0 3 3 0 1 1 6 0",
+    pdf: "M5 3h9l5 5v13H5zM14 3v6h5M8 13h8M8 17h5",
     video: "M3 5h18v14H3zM10 9l5 3-5 3z",
     image: "M3 3h18v18H3zM3 17l6-6 4 4 3-3 5 5M15 8h1",
     encrypted: "M5 10h14v11H5zM8 10V7a4 4 0 0 1 8 0v3M12 14v3",
@@ -79,6 +81,7 @@
     panel.scrollTop = 0;
   }
   function discardPreview() {
+    FilePreview.close();
     if (preview) URL.revokeObjectURL(preview);
     preview = null;
   }
@@ -227,16 +230,22 @@
     body.append(group("owner", node("span", hub.own ? "Your hub" : "Hub address", "tag"), node("code", hub.address)));
     const items = [];
     for (const entry of hub.catalog.files) {
-      const type = entry.envelope ? "encrypted" : Files.media(entry.type).split("/")[0];
-      const kind = icons[type] ? type : "file";
-      if (view !== "all" && view !== kind) continue;
-      const label = entry.envelope ? detailsFor(entry)?.name || "Encrypted file · " + entry.id.slice(0, 6) : entry.name;
+      const details = detailsFor(entry);
+      const type = entry.envelope ? details?.type : Files.media(entry.type, entry.name);
+      const category = type === "application/pdf" ? "pdf" : type?.split("/")[0];
+      const kind = entry.envelope ? "encrypted" : icons[category] ? category : "file";
+      if (view !== "all" && view !== kind && view !== category) continue;
+      const label = entry.envelope ? details?.name || "Encrypted file · " + entry.id.slice(0, 6) : entry.name;
       if (label.toLowerCase().includes(text)) items.push({ entry, label, kind });
     }
-    const scanning = ["all", "encrypted"].includes(view) && scanNames(body, hub.catalog.files,
+    const scanning = scanNames(body, hub.catalog.files,
       items.slice(filePage * pageSize, (filePage + 1) * pageSize).map(item => item.entry));
     if (!items.length) {
       if (scanning) return;
+      if (!hub.seed && ["audio", "video", "pdf", "image"].includes(view) && hub.catalog.files.some(f => f.envelope)) {
+        return empty(body, "No matching public files", "Unlock your key to include encrypted files shared with you.",
+          hub.backup ? "Unlock key" : "Set up encryption", () => unlockKey(render));
+      }
       if (text || view !== "all") return empty(body, "No matching files", "Try another name or filter.", "All files", () => select("all"));
       if (hub.own) return empty(body, "Your hub is ready", "Name your hub in Manage hub, then upload files or videos.",
         "Upload a file", upload);
@@ -870,7 +879,7 @@
     let picker;
     const note = node("small");
     const enable = button(hub.backup ? "Unlock key" : "Set up encryption", () => unlockKey(upload), "primary");
-    const fileField = field("File or video · up to 256 MiB", file);
+    const fileField = field("File · up to 256 MiB", file);
     const editor = form("Upload file", async () => {
       const options = access.value === "shared" ? picker.value() : { folder: null, groups: [], people: [] };
       if (access.value === "shared" && !options.folder && !options.groups.length && !options.people.length) {
@@ -922,29 +931,29 @@
     const title = details.name;
     const actions = group("actions");
     const content = group("preview");
-    const video = details.type.startsWith("video/");
-    const image = details.type.startsWith("image/");
-    async function load() {
-      if (!preview) preview = URL.createObjectURL(await library.download(entry, progress));
-      return preview;
+    const category = details.type.split("/")[0];
+    const action = details.type === "application/pdf" ? "Read PDF" :
+      { audio: "Play audio", video: "Play video", image: "View image" }[category];
+    if (action) {
+      let opened;
+      const toggle = button(action, () => {
+        if (opened && !opened.aborted) return FilePreview.close();
+        opened = FilePreview.open(hub, entry, details, content);
+        toggle.textContent = "Close preview";
+        opened.addEventListener("abort", () => { toggle.textContent = action; }, { once: true });
+      }, "primary");
+      actions.append(toggle);
     }
-    if (video || image) actions.append(button(video ? "Play video" : "View image", async () => {
-      const player = node(video ? "video" : "img");
-      player.alt = title;
-      player.controls = true;
-      player.autoplay = true;
-      player.onerror = () => status("This format cannot be previewed here. Try downloading the file.", true);
-      player.src = await load();
-      content.replaceChildren(player);
-    }, "primary"));
+    // Only an explicit download assembles a complete plaintext Blob.
     actions.append(button("Download", async () => {
       const anchor = node("a");
       anchor.download = title;
-      anchor.href = await load();
+      if (!preview) preview = URL.createObjectURL(await hub.download(entry, progress));
+      anchor.href = preview;
       document.body.append(anchor);
       anchor.click();
       anchor.remove();
-    }, video || image ? "" : "primary"), button("Share", () => share(hub, entry)));
+    }, action ? "" : "primary"), button("Share", () => share(hub, entry)));
     if (hub.own) {
       const edit = () => editFile(entry);
       actions.append(button(entry.envelope ? "Manage access" : "Encrypt file", () => hub.seed ? edit() : unlockKey(edit)),

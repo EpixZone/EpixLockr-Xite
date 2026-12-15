@@ -184,3 +184,15 @@ progress[value]::-moz-progress-bar { background: var(--green); border-radius: 99
   .timing small { font-size: 12px }
   .phase { font-size: 15px }
 }
+
+.tile.audio { background: #e3f3f1; color: #1c746b }
+.tile.pdf { background: #ffebe4; color: #a3402c }
+.preview audio { width: 100%; display: block }
+.preview > small { margin-top: 8px }
+dialog:has(.pdf-controls), dialog:has(video) { width: min(840px, 94vw) }
+.pdf-controls { justify-content: space-between; margin-bottom: 12px }
+.pdf-canvas { display: block; max-width: 100%; height: auto; margin: 0 auto; border: 1px solid var(--line) }
+@media (max-width: 550px) {
+  .pdf-controls { gap: 6px }
+  .pdf-controls button { font-size: 12px; padding-inline: 6px }
+}

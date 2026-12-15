@@ -5,7 +5,7 @@ const assert = require("node:assert/strict");
 const { createHash } = require("node:crypto");
 const { File } = require("node:buffer");
 const {
-  Library, commentsFor, contacts, parseCatalog, parseLink, COMMENT_ROOM, KEY_ROOM
+  Library, commentsFor, contacts, media, parseCatalog, parseLink, COMMENT_ROOM, KEY_ROOM
 } = require("../library.js");
 const cipher = require("../vendor/crypto.js");
 const Access = require("../access.js");
@@ -456,6 +456,181 @@ test("readers reject missing, oversized and changed chunks before returning data
   await assert.rejects(guest.library.download(entry, noop), /changed/);
   files.delete(path);
   await assert.rejects(guest.library.download(entry, noop), /unavailable/);
+});
+
+test("range reads fetch only requested chunks, reuse overlaps and wipe the bounded cache", async () => {
+  const { client } = fixture();
+  const sender = client(owner).library;
+  await sender.refresh();
+  const file = new File([Buffer.alloc(chunk, 1), Buffer.alloc(chunk, 2), Buffer.from([3, 4, 5])], "mix.mp3");
+  await sender.upload(file, null, noop);
+  const { library, calls } = client(reader, false);
+  await library.refresh();
+  const [entry] = library.catalog.files;
+  const load = library.readChunk.bind(library);
+  const cached = [];
+  library.readChunk = async (...args) => {
+    const bytes = await load(...args);
+    cached.push(bytes);
+    return bytes;
+  };
+  const handle = library.openReader(entry);
+  assert.equal(handle.size, file.size);
+  await library.refresh();
+  assert.equal(handle.signal.aborted, false, "a public reader survives an unchanged refresh without a profile");
+  calls.length = 0;
+  for (const range of [[-1, 1], [0, 0], [1, 0], [0.5, 1], [0, NaN], [0, chunk + 1], [file.size - 1, file.size + 1]]) {
+    await assert.rejects(handle.read(...range), /range/);
+  }
+  assert.equal(calls.length, 0);
+  const tail = await handle.read(2 * chunk, file.size);
+  assert.deepEqual(tail, Uint8Array.of(3, 4, 5));
+  tail.fill(0);
+  assert.equal(cached.length, 1);
+  const [crossing, overlap] = await Promise.all([
+    handle.read(2 * chunk - 2, file.size), handle.read(2 * chunk - 1, file.size)
+  ]);
+  assert.deepEqual(crossing, Uint8Array.of(2, 2, 3, 4, 5));
+  assert.deepEqual(overlap, Uint8Array.of(2, 3, 4, 5));
+  assert.deepEqual(calls.filter(([cmd]) => cmd === "fileNeed").map(([, args]) => args.inner_path),
+    [pathFor(entry, 2), pathFor(entry, 1)]);
+  const first = await handle.read(0, chunk);
+  assert.equal(first.length, chunk);
+  assert.ok(first.every(value => value === 1));
+  assert.ok(cached[1].every(value => value === 0), "least recently used chunk was wiped");
+  assert.equal(cached[0][0], 3);
+  handle.close();
+  assert.ok(cached.every(bytes => bytes.every(value => value === 0)));
+  assert.deepEqual(crossing, Uint8Array.of(2, 2, 3, 4, 5));
+  await assert.rejects(handle.read(0, 1), { name: "AbortError" });
+});
+
+test("encrypted range reads authenticate both chunks, wipe keys and reject non-readers", async () => {
+  const { library, alice, bob, files, sign } = await sharingFixture();
+  await library.upload(video, [library.contacts.find(contact => contact.author === reader)], noop);
+  await alice.refresh();
+  await bob.refresh();
+  const [entry] = alice.catalog.files;
+  assert.throws(() => alice.openReader({ ...entry }), /listing changed/);
+  assert.throws(() => bob.openReader(bob.catalog.files[0]), /not shared/);
+  const keys = [];
+  const unwrap = alice.fileKey.bind(alice);
+  alice.fileKey = file => {
+    const key = unwrap(file);
+    keys.push(key);
+    return key;
+  };
+  const handle = alice.openReader(entry);
+  assert.deepEqual(await handle.read(chunk - 1, video.size), Uint8Array.of(99, 1, 2, 3));
+  assert.deepEqual(await handle.read(0, 1), Uint8Array.of(99));
+  assert.equal(keys.length, 3, "one metadata key and one key per new chunk");
+  assert.ok(keys.every(bytes => bytes.every(value => value === 0)));
+  handle.close();
+  files.get(pathFor(entry, 1))[0] ^= 1;
+  const tampered = alice.openReader(entry);
+  await assert.rejects(tampered.read(chunk - 1, video.size), /changed chunk/);
+  sign();
+  await assert.rejects(tampered.read(chunk - 1, video.size));
+  assert.ok(keys.every(bytes => bytes.every(value => value === 0)));
+  tampered.close();
+});
+
+test("locking aborts pending and queued reads before a delayed wrapper can issue another command", async () => {
+  const { library, calls } = await sharingFixture();
+  await library.upload(note, [], noop);
+  const handle = library.openReader(library.catalog.files[0]);
+  const started = Promise.withResolvers(), response = Promise.withResolvers();
+  const send = library.cmd;
+  calls.length = 0;
+  library.cmd = (name, args) => {
+    if (name === "fileNeed") {
+      started.resolve();
+      return response.promise;
+    }
+    return send(name, args);
+  };
+  const first = handle.read(0, 2);
+  const second = handle.read(2, 4);
+  await started.promise;
+  library.lock();
+  assert.equal(handle.signal.aborted, true);
+  await assert.rejects(first, { name: "AbortError" });
+  await assert.rejects(second, { name: "AbortError" });
+  response.resolve("ok");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls.map(([name]) => name), ["optionalFileInfo"]);
+});
+
+test("signing and refreshing a revoked grant invalidate open ranges, including cached bytes", async () => {
+  const { library, alice } = await sharingFixture();
+  await library.upload(note, [library.contacts.find(contact => contact.author === reader)], noop);
+  await alice.refresh();
+  const ownerHandle = library.openReader(library.catalog.files[0]);
+  const [original] = alice.catalog.files;
+  const guest = alice.openReader(original);
+  await guest.read(0, 1);
+  await alice.refresh();
+  assert.equal(guest.signal.aborted, false);
+  const policy = library.policy();
+  policy.files[0].people = [];
+  await library.applyAccess(library.previewAccess(policy));
+  assert.equal(ownerHandle.signal.aborted, true);
+  await alice.refresh();
+  assert.equal(guest.signal.aborted, true);
+  await assert.rejects(guest.read(0, 1), { name: "AbortError" });
+  assert.throws(() => alice.openReader(original), /listing changed/);
+  assert.throws(() => alice.openReader(alice.catalog.files[0]), /not shared/);
+});
+
+test("changing the active profile closes an encrypted reader even when the catalog is unchanged", async () => {
+  const { library, alice, client } = await sharingFixture();
+  await library.upload(note, [library.contacts.find(contact => contact.author === reader)], noop);
+  await alice.refresh();
+  const [entry] = alice.catalog.files;
+  const handle = alice.openReader(entry);
+  await handle.read(0, 1);
+  alice.cmd = client(outsider).library.cmd;
+  await alice.refresh();
+  assert.equal(alice.catalog.files[0], entry);
+  assert.equal(alice.profile.author, outsider);
+  assert.equal(alice.seed, null);
+  assert.equal(handle.signal.aborted, true);
+  await assert.rejects(handle.read(0, 1), { name: "AbortError" });
+});
+
+test("legacy generic audio and PDF metadata use safe extensions and never infer active formats", async () => {
+  const generic = "application/octet-stream";
+  for (const [extension, type] of Object.entries({
+    MP3: "audio/mpeg", m4a: "audio/mp4", ogg: "audio/ogg", wav: "audio/wav",
+    flac: "audio/flac", weba: "audio/webm", aac: "audio/aac", PDF: "application/pdf",
+    mp4: "video/mp4", jpg: "image/jpeg"
+  })) {
+    assert.equal(media(type), type);
+    assert.equal(media(generic, "file." + extension), type);
+  }
+  assert.equal(media("audio/x-wav"), "audio/wav");
+  assert.equal(media("audio/webm", "song.webm"), "audio/webm");
+  assert.equal(media("image/svg+xml", "script.jpg"), generic);
+  assert.equal(media("text/html", "page.pdf"), generic);
+  for (const name of ["page.html", "image.svg", "x.pdf.js", "x.constructor", "mp3"]) {
+    assert.equal(media(generic, name), generic);
+  }
+  const { library, files, sign } = await sharingFixture();
+  const header = { id: Access.id(), hub, size: note.size, author: owner };
+  const { envelope, key } = cipher.seal(header, [{ author: owner, key: cipher.publicKey(library.seed) }]);
+  const meta = Buffer.from(JSON.stringify({ name: "recording.mp3", type: generic }));
+  const legacy = { id: header.id, size: note.size, created: 1, envelope,
+    sealed: Buffer.from(cipher.encrypt(envelope, key, -1, meta)).toString("base64") };
+  files.set(pathFor(legacy), Buffer.from(cipher.encrypt(envelope, key, 0, new Uint8Array(await note.arrayBuffer()))));
+  key.fill(0);
+  files.set(catalogPath, Buffer.from(JSON.stringify({ ...template, files: [legacy] })));
+  sign();
+  await library.refresh();
+  const [entry] = library.catalog.files;
+  assert.equal(library.details(entry).type, "audio/mpeg");
+  const handle = library.openReader(entry);
+  assert.equal(new TextDecoder().decode(await handle.read(0, 1)), "a");
+  handle.close();
 });
 
 test("a failed chunk is cleaned up, failed signing stops publication and failed publish permits retry", async () => {

@@ -17,9 +17,23 @@ const Files = (() => {
   const messageId = /^[a-f0-9]{64}$/;
   const encoder = new TextEncoder();
   const decoder = new TextDecoder("utf-8", { fatal: true });
-  const mediaTypes = new Set(["video/webm", "video/mp4", "video/ogg", "video/quicktime",
-    "image/webp", "image/jpeg", "image/png", "image/gif", "image/avif"]);
-  const media = type => mediaTypes.has(type) ? type : "application/octet-stream";
+  const extensions = {
+    webm: "video/webm", mp4: "video/mp4", ogv: "video/ogg", mov: "video/quicktime",
+    webp: "image/webp", jpg: "image/jpeg", jpeg: "image/jpeg", png: "image/png", gif: "image/gif", avif: "image/avif",
+    mp3: "audio/mpeg", m4a: "audio/mp4", ogg: "audio/ogg", oga: "audio/ogg", opus: "audio/ogg",
+    wav: "audio/wav", flac: "audio/flac", weba: "audio/webm", aac: "audio/aac", pdf: "application/pdf"
+  };
+  const mediaTypes = new Set(Object.values(extensions));
+  const aliases = new Map([["audio/mp3", "audio/mpeg"], ["audio/x-m4a", "audio/mp4"],
+    ["audio/x-wav", "audio/wav"], ["audio/x-flac", "audio/flac"], ["audio/x-aac", "audio/aac"]]);
+  function media(type, name = "") {
+    // Older catalogs saved unsupported audio and documents as generic bytes.
+    if (!type || type === "application/octet-stream") {
+      const suffix = /\.([a-z0-9]+)$/i.exec(name)?.[1].toLowerCase();
+      if (Object.hasOwn(extensions, suffix)) return extensions[suffix];
+    }
+    return mediaTypes.has(type) ? type : aliases.get(type) || "application/octet-stream";
+  }
   const matches = (pattern, value) => typeof value === "string" && pattern.test(value);
   const validText = (value, limit) => typeof value === "string" && value.trim().length > 0 &&
     value.length <= limit && !/[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/u.test(value);
@@ -41,7 +55,7 @@ const Files = (() => {
   }
   function metadata(value) {
     check(validText(value?.name, 255) && !/[\\/]/u.test(value.name), "Invalid file name.");
-    return { name: value.name, type: media(value.type) };
+    return { name: value.name, type: media(value.type, value.name) };
   }
 
   // Never accept a path or an active content type from a peer. The signed
@@ -144,6 +158,12 @@ const Files = (() => {
   }
 
   class Library {
+    #readers = new Set();
+
+    #closeReaders() {
+      for (const close of [...this.#readers]) close();
+    }
+
     constructor(cmd) {
       this.cmd = cmd;
       this.lock();
@@ -157,15 +177,20 @@ const Files = (() => {
       this.parent = matches(address, site.content?.cloned_from) ? site.content.cloned_from : null;
       this.own = site.settings?.own === true && site.privatekey === true;
       this.granted = site.settings?.permissions?.includes("LOCAL_PROFILE") === true;
+      if (!this.granted && this.seed) this.lock();
       const raw = await this.readCatalog();
-      if (raw !== this.raw) this.catalog = parseCatalog(raw, canonical);
+      if (raw !== this.raw) {
+        this.catalog = parseCatalog(raw, canonical);
+        this.#closeReaders();
+      }
       this.raw = raw;
       const view = this.granted ? await this.cmd("localProfileList") : null;
+      const previousAuthor = this.profile?.author;
       this.profile = view?.profiles.find(person => person.own);
+      if (previousAuthor !== this.profile?.author || (this.seed && this.activeAuthor !== this.profile?.author)) this.lock();
       this.messages = view?.public_messages || [];
       this.truncated = view?.truncated;
       this.contacts = contacts(view?.profiles || [], this.messages);
-      if (!this.profile || this.activeAuthor !== this.profile.author) this.lock();
       const settings = this.profile ? await this.cmd("userGetSettings") : null;
       this.backup = settings?.fileKey || null;
       this.announcements = this.messages.filter(post => post.room === KEY_ROOM && post.author === this.profile?.author);
@@ -199,6 +224,7 @@ const Files = (() => {
     lock() {
       this.seed = null;
       this.activeAuthor = null;
+      this.#closeReaders();
     }
 
     async saveKey(locked, seed) {
@@ -292,6 +318,7 @@ const Files = (() => {
       }) === "ok", "Signing failed. Check the drafts in your hub.");
       this.catalog = catalog;
       this.raw = JSON.stringify(catalog);
+      this.#closeReaders();
       if (publish) return this.publish();
     }
 
@@ -581,16 +608,101 @@ const Files = (() => {
       }
     }
 
-    async readChunk(entry, index, declarations) {
+    async readChunk(entry, index, declarations, active = () => {}) {
       const inner_path = chunkPath(entry.object ?? entry.id, index);
       const length = Math.min(CHUNK, entry.size - index * CHUNK);
       const limit = length + (entry.envelope ? cipher.OVERHEAD : 0);
       const info = declarations ? declarations[inner_path] : await this.cmd("optionalFileInfo", { inner_path });
+      active();
       check(info?.size === limit && matches(messageId, info.sha512), "Incorrect or missing chunk declaration.");
-      check(await this.cmd("fileNeed", { inner_path }) === "ok", "File unavailable.");
-      const data = decode(await this.cmd("fileGet", { inner_path, format: "base64", required: false }));
+      const available = await this.cmd("fileNeed", { inner_path });
+      active();
+      check(available === "ok", "File unavailable.");
+      const raw = await this.cmd("fileGet", { inner_path, format: "base64", required: false });
+      active();
+      const data = decode(raw);
       check(data.length === limit && cipher.sha512(data) === info.sha512, "Incomplete or changed chunk.");
       return data;
+    }
+
+    openReader(entry) {
+      const { catalog, activeAuthor } = this;
+      check(catalog?.files.includes(entry), "This listing changed. Reopen the file.");
+      check(!entry.envelope || this.granted, "Enable profile access on this hub first.");
+      // Authenticate the metadata and reject non-readers before any chunk requests.
+      this.details(entry);
+      const { size } = entry;
+      const controller = new AbortController();
+      const { signal } = controller;
+      const cache = new Map();
+      const close = () => {
+        this.#readers.delete(close);
+        for (const bytes of cache.values()) bytes.fill(0);
+        cache.clear();
+        controller.abort();
+      };
+      const active = () => {
+        if (this.catalog !== catalog || !catalog.files.includes(entry) ||
+            (entry.envelope && (!this.granted || !this.seed || this.activeAuthor !== activeAuthor ||
+              this.profile?.author !== activeAuthor))) close();
+        signal.throwIfAborted();
+      };
+      active();
+      this.#readers.add(close);
+
+      const part = async index => {
+        active();
+        let bytes = cache.get(index);
+        if (bytes) {
+          cache.delete(index);
+        } else {
+          // The wrapper cannot cancel a command already sent. Reject immediately
+          // and check active() after each reply to prevent any follow-up work.
+          const data = await new Promise((resolve, reject) => {
+            const stop = () => reject(signal.reason);
+            signal.addEventListener("abort", stop, { once: true });
+            this.readChunk(entry, index, undefined, active).then(resolve, reject)
+              .finally(() => signal.removeEventListener("abort", stop));
+          });
+          active();
+          if (cache.size === 2) {
+            const oldest = cache.keys().next().value;
+            cache.get(oldest).fill(0);
+            cache.delete(oldest);
+          }
+          const key = this.fileKey(entry);
+          try {
+            bytes = key ? cipher.decrypt(entry.envelope, key, index, data) : data;
+          } finally {
+            key?.fill(0);
+          }
+        }
+        cache.set(index, bytes);
+        return bytes;
+      };
+
+      // Serialize overlapping requests. Each caller gets an independent buffer
+      // that can be wiped or transferred without affecting cached chunks.
+      let pending = Promise.resolve();
+      const read = (start, end) => {
+        const result = pending.then(async () => {
+          active();
+          check(Number.isSafeInteger(start) && Number.isSafeInteger(end) && start >= 0 &&
+            start < end && end <= size && end - start <= CHUNK, "Invalid file range.");
+          const index = Math.floor(start / CHUNK);
+          const first = await part(index);
+          const split = (index + 1) * CHUNK;
+          const second = end > split ? await part(index + 1) : null;
+          active();
+          const bytes = new Uint8Array(end - start);
+          bytes.set(first.subarray(start % CHUNK, end - index * CHUNK));
+          if (second) bytes.set(second.subarray(0, end - split), split - start);
+          return bytes;
+        });
+        pending = result.then(() => {}, () => {});
+        return result;
+      };
+      return { size, read, close, signal };
     }
 
     async download(entry, progress) {

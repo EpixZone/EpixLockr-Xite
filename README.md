@@ -20,12 +20,12 @@ With your node stopped, run these commands from this project using the
 same data directory as your normal node.
 
 ```sh
-epix-server importBundle dist/epix1yl066advcxrhdcspkpgf4e8xj2zq5vwaznxgu3.zip
-epix-server siteVerify epix1yl066advcxrhdcspkpgf4e8xj2zq5vwaznxgu3
+epix-server importBundle dist/epix1x8g58j92atv2qt8g3akakh6vufu95ps2v9vvfs.zip
+epix-server siteVerify epix1x8g58j92atv2qt8g3akakh6vufu95ps2v9vvfs
 ```
 
 If your node uses a custom data directory, add `--data-dir /path/to/profile`
-before each action. Restart the node, open the [local starter](http://127.0.0.1:42222/epix1yl066advcxrhdcspkpgf4e8xj2zq5vwaznxgu3/)
+before each action. Restart the node, open the [local starter](http://127.0.0.1:42222/epix1x8g58j92atv2qt8g3akakh6vufu95ps2v9vvfs/)
 or select **Epix Files** on the dashboard. Adjust the port if needed.
 Choose **Clone to get started**. The ZIP contains only public files.
 The starter's signing key was discarded. Your node keeps the signing key
@@ -45,15 +45,42 @@ for your clone. Back up your private node profile securely.
   publishing notification for peer delivery. Use **Manage hub** and
   **Publish again** to retry. Keep a node with all file chunks online.
   A signed catalog alone cannot supply missing files.
-- **Open** or **Unlock** offers downloads and previews for supported
-  images and videos. The node may ask for optional download permission.
-  Grant it and retry. Files can be 1 byte to 256 MiB. Playback starts after
-  the browser has loaded the whole file. Large files can exhaust memory.
+- **Open** or **Unlock** offers previews and downloads. The node may ask
+  for optional file permission. Grant it and retry. Files can be 1 byte to
+  256 MiB. Only **Download** assembles a complete file for saving.
 - **Moderation** lets the owner approve, dismiss or hide comments, block
   authors and unblock them. Only public files accept comments. A signed
   comment is public immediately, even while waiting for approval. Moderation
   controls how the hub displays it. An approval binds the comment text,
   author, display name, timestamp, hub, room and message ID.
+
+## Play or preview a file
+
+Open a file and choose **Play audio**, **Play video**, **View image** or
+**Read PDF**. Use **Close preview** to stop. After unlocking, the Audio,
+Videos, Images and PDFs filters include files shared with your key.
+Existing encrypted files can use these previews without a new upload.
+
+| Format | What the preview reads |
+| --- | --- |
+| MP3, M4A, AAC, Ogg, Opus, WebM audio, WAV, FLAC | The player requests audio as it plays. Seeking can skip chunks. |
+| MP4, WebM, Ogg video, QuickTime | The browser requests playback data and may need an index near the end first. |
+| JPEG, PNG, GIF, WebP, AVIF | Images load progressively when the encoding and browser allow it. A complete image generally needs all chunks. |
+| PDF | The local viewer requests byte ranges for the selected page. Document structure can require chunks throughout the file. |
+
+Audio, video and images use the browser's built-in decoders. They require
+service workers on the hub's isolated, secure content origin. Use the local
+EpixNet node if the browser blocks streaming. Codec support varies. PDF
+pages render locally with PDF.js. Scripts, interactive forms and links are
+disabled. Some specialized scans and fonts may require a separate viewer.
+Unsupported files still have **Download**.
+
+The xite verifies and decrypts 1 MiB chunks on demand. It holds up to two
+decrypted chunks in the reader cache per open preview. Each preview uses
+the existing permissions. The xite writes no separate plaintext file.
+EpixNet may keep encrypted chunks on disk. Browser playback buffers,
+decoded images and PDF.js use additional memory. PDF.js can reserve memory
+for the whole document. A file smaller than one chunk decrypts in full.
 
 ## Share an encrypted file
 
@@ -191,8 +218,9 @@ signing failure can leave unsigned drafts. Inspect the files before
 signing or reverting them in EpixNet. Keep backups.
 
 To update an existing Epix Files clone, back it up first. Copy the new
-`index.html`, `app.js`, `access.js`, `library.js`, `frame.js`, `style.css`
-and `vendor/` from this project to that xite, then sign and publish it.
+`index.html`, `app.js`, `access.js`, `library.js`, `frame.js`, `style.css`,
+`preview.js`, `preview-worker.js`, `pdf-viewer.js` and `vendor/` from this
+project to that xite, then sign and publish it.
 Keep its own `content.json`, `data/`, profile and keys. A new clone starts
 empty and cannot read another hub's encrypted catalog.
 
@@ -210,8 +238,9 @@ folder outside this project. Never distribute this private directory.
 Share the signed ZIP or seed the public xite from a node. Cloned owners
 can also edit the app assets in their own xite and sign the changes.
 
-The bundled crypto works offline. Rebuild it only if changing dependencies
-or `src/crypto.js`. Use Node.js 22.13 or later.
+The bundled cryptography and PDF viewer work offline. Use Node.js 22.13
+or later to rebuild the vendor files and run the tests. The PDF.js package
+and its license are pinned in the project.
 
 ```sh
 npm ci --ignore-scripts
@@ -232,5 +261,5 @@ stock EpixNet checkout with its build dependencies cached. This test runs
 locally with temporary profiles and no network peers.
 
 ```sh
-python3 tests/clone.native.py dist/epix1yl066advcxrhdcspkpgf4e8xj2zq5vwaznxgu3.zip --epixnet ../EpixNet
+python3 tests/clone.native.py dist/epix1x8g58j92atv2qt8g3akakh6vufu95ps2v9vvfs.zip --epixnet ../EpixNet
 ```
