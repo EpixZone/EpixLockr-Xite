@@ -59,6 +59,17 @@ def command(server, profile, action, *args):
     return result.stdout.strip()
 
 
+def stage_files(xite, sources, manifests):
+    """Replace the two template manifests while staging public assets."""
+    for name, src in sources.items():
+        dest = xite / name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if name in manifests:
+            dest.write_text(json.dumps(manifests[name], indent=1) + "\n", encoding="utf-8")
+        else:
+            shutil.copyfile(src, dest)
+
+
 def sign(server, profile, sources):
     def run(action, *args):
         return command(server, profile, action, *args)
@@ -93,14 +104,7 @@ def sign(server, profile, sources):
     if hybrid:
         manifest["epix_publisher"] = generated["epix_publisher"]
         manifest["includes"][CHILD]["hybrid_owner"] = True
-    for name, src in sources.items():
-        dest = xite / name
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        if name in ("content.json", CHILD):
-            data = child if name == CHILD else manifest
-            dest.write_text(json.dumps(data, indent=1) + "\n", encoding="utf-8")
-        else:
-            shutil.copyfile(src, dest)
+    stage_files(xite, sources, {"content.json": manifest, CHILD: child})
     run("siteSign", address, "--full")
     if hybrid:
         # The signed parent authorizes this include. Let EpixNet sign the
