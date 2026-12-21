@@ -8,7 +8,7 @@ const vm = require("node:vm");
 const FileCrypto = require("../vendor/crypto.js");
 
 const epix = char => "epix1" + char.repeat(38);
-const hub = epix("x");
+const { legacy: hub, hybrid } = require("./hubs.cjs");
 const author = epix("q");
 const header = { hub, author, id: "ab".repeat(16), size: 4 };
 const chunk = 1024 * 1024;
@@ -98,7 +98,7 @@ test("slot order, envelope fields, ciphertext and nonce are authenticated", () =
   assert.notDeepEqual(ciphertext, FileCrypto.encrypt(envelope, key, 0, bytes));
   assert.notDeepEqual(key, FileCrypto.seal(header, [alice.contact, bob.contact]).key);
   for (const edit of [
-    { hub: epix("a") }, { id: "cd".repeat(16) }, { size: 5 }, { author: epix("f") },
+    { hub: hybrid }, { id: "cd".repeat(16) }, { size: 5 }, { author: epix("f") },
     { boxes: [...envelope.boxes].reverse() }, { boxes: [envelope.boxes[0]] },
     { boxes: [flip(envelope.boxes[0], 1170), envelope.boxes[1]] }
   ]) {
@@ -144,7 +144,8 @@ test("self-only encrypted metadata, full-sized chunks and a short final chunk", 
 });
 
 test("v1 envelopes and chunks match the pre-v2 wire format", () => {
-  // Reproduce a fixed fixture from the original bundle in an isolated realm.
+  // The original bundle at a65ae6b produced these bytes for the legacy Files
+  // starter. The hub itself is authenticated, so the test needs a real address.
   const source = readFileSync(require.resolve("../vendor/crypto.js"), "utf8");
   let next = 0;
   const frame = { btoa, atob, TextEncoder, crypto: { getRandomValues(data) {
@@ -157,10 +158,26 @@ test("v1 envelopes and chunks match the pre-v2 wire format", () => {
   const sent = original.seal(header, [{ author, key: original.publicKey(seed) }]);
   assert.equal(sent.envelope.kind, "file-v1");
   assert.equal(original.digest(JSON.stringify(sent.envelope)),
-    "2f0ecebec44c16b1c60454783ff48e030982e515e833d9e46981c0628c396e79");
-  const existing = Buffer.from("2Nna29zd3t/g4eLj5OXm5+jp6uvs7e7vKuwLm8VRheTJ2MF3LP3GYSuiXH4=", "base64");
+    "fd5d864ab8cb326695eadaf82c1706bc023e5c1194d77d4c612f3f6327a3b023");
+  const existing = Buffer.from("2Nna29zd3t/g4eLj5OXm5+jp6uvs7e7vKuwLmxJAAwsJCtQ4sabJbFDmLiI=", "base64");
   const key = FileCrypto.recover(sent.envelope, author, seed);
   assert.deepEqual(FileCrypto.decrypt(sent.envelope, key, 0, existing), bytes);
+});
+
+test("both envelope versions bind the complete hybrid hub and retain profile-only author and recipient fields", () => {
+  const alice = person("q"), bob = person("r");
+  for (const seal of [FileCrypto.seal, FileCrypto.sealV2]) {
+    const { envelope, key } = seal({ ...header, hub: hybrid }, [alice.contact, bob.contact]);
+    assert.equal(envelope.hub, hybrid);
+    const data = FileCrypto.encrypt(envelope, key, 0, bytes);
+    const reader = FileCrypto.recover(envelope, bob.contact.author, bob.seed);
+    assert.deepEqual(FileCrypto.decrypt(envelope, reader, 0, data), bytes);
+    const moved = { ...envelope, hub };
+    assert.throws(() => FileCrypto.recover(moved, author, alice.seed));
+    assert.throws(() => FileCrypto.decrypt(moved, reader, 0, data));
+    assert.throws(() => FileCrypto.validateEnvelope({ ...envelope, author: hybrid }));
+    assert.throws(() => seal(header, [alice.contact, { ...bob.contact, author: hybrid }]));
+  }
 });
 
 test("v2 adds a recipient without touching metadata, chunks or the previous envelope", () => {
@@ -187,7 +204,7 @@ test("v2 adds a recipient without touching metadata, chunks or the previous enve
   assert.throws(() => FileCrypto.recover(updated, outsider.contact.author, outsider.seed));
   const moved = { ...updated, boxes: [...updated.boxes].reverse() };
   assert.throws(() => FileCrypto.recover(moved, author, alice.seed));
-  for (const change of [{ kind: "file-v1" }, { id: "78".repeat(16) }, { author: epix("r") }, { hub: epix("y") }]) {
+  for (const change of [{ kind: "file-v1" }, { id: "78".repeat(16) }, { author: epix("r") }, { hub: hybrid }]) {
     const tampered = { ...updated, ...change };
     assert.throws(() => FileCrypto.recover(tampered, author, alice.seed));
     assert.throws(() => FileCrypto.decrypt(tampered, ownerKey, 0, data));

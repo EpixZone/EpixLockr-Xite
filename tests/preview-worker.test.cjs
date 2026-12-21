@@ -5,6 +5,40 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const vm = require("node:vm");
 const { byteRange } = require("../preview-worker.js");
+const { legacy, hybrid } = require("./hubs.cjs");
+
+async function previewRegistration(hostname, opaque = false) {
+  const location = new URL("http://" + hostname + ":42222/");
+  const registrations = [];
+  const serviceWorker = {
+    addEventListener() {},
+    async register(script) {
+      registrations.push(script.href);
+      this.controller = { scriptURL: script.href };
+    }
+  };
+  const reader = { signal: new AbortController().signal, close() {} };
+  const context = {
+    URL, location, isSecureContext: true, self: { origin: opaque ? "null" : location.origin },
+    FileCrypto: require("../vendor/crypto.js"), Access: require("../access.js"),
+    navigator: { serviceWorker }, document: { createElement: () => ({ setAttribute() {} }) }
+  };
+  const preview = vm.runInNewContext(fs.readFileSync(require.resolve("../preview.js"), "utf8") + "\nFilePreview", context);
+  preview.open({ openReader: () => reader }, {}, { type: "image/png" }, { replaceChildren() {} });
+  await new Promise(resolve => setImmediate(resolve));
+  return registrations;
+}
+
+test("preview workers start only on isolated origins for both hub formats", async () => {
+  for (const host of ["epix-" + legacy + ".localhost", hybrid + ".localhost", "files.content.epix"]) {
+    assert.deepEqual(await previewRegistration(host), ["http://" + host + ":42222/preview-worker.js"]);
+  }
+  for (const host of ["localhost", "127.0.0.1", "shared.example", legacy + ".localhost",
+    "epix-" + hybrid + ".localhost", hybrid.slice(0, -1) + "q.localhost", hybrid + ".localhost.example"]) {
+    assert.deepEqual(await previewRegistration(host), [], host);
+  }
+  assert.deepEqual(await previewRegistration(hybrid + ".localhost", true), []);
+});
 
 test("native preview ranges use an exclusive end and reject invalid or multipart requests", () => {
   assert.deepEqual(byteRange(null, 123), { start: 0, end: 123 });

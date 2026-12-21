@@ -1,5 +1,6 @@
 //! Run via clone.native.py. No network runtime, peers, or publisher are attached.
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+use epix_content::publisher;
 use epix_core::Address;
 use epix_ui::{command::WRAPPER_ID_BASE, state::AppState, CommandRegistry, WsSession};
 use epix_xite::{Xite, XiteStorage};
@@ -35,6 +36,7 @@ async fn check_blank(state: &AppState, address: &str, template: &Value) {
     assert!(root["signs"][address].is_string());
     assert_eq!(root["cloneable"], true);
     assert_eq!(root["includes"][USERS]["signers_required"], 1);
+    assert_eq!(root["includes"][USERS], template["includes"][USERS]);
     assert!(state.xite_permissions(address).await.is_empty());
     for field in [
         "optional",
@@ -56,7 +58,14 @@ async fn check_blank(state: &AppState, address: &str, template: &Value) {
     let users = read_json(&storage, USERS);
     assert_eq!(users["address"], address);
     assert_eq!(users["inner_path"], USERS);
-    assert!(users["signs"][address].is_string());
+    if publisher::requires_owner(&root, USERS) {
+        assert_eq!(users["epix_publisher"], root["epix_publisher"]);
+        assert!(users["signs"][address].is_string());
+    } else {
+        // A clone of a legacy starter retains its ordinary include policy.
+        let account = publisher::classical_owner(&root).unwrap();
+        assert!(users["signs"][&account].is_string());
+    }
     let rules = read_json(&storage, "data-default/users/content.json-default");
     assert_eq!(users["user_contents"], rules["user_contents"]);
     let catalog = read_json(&storage, CATALOG);
@@ -96,6 +105,7 @@ async fn clone_hub(state: &Arc<AppState>, source: &str) -> String {
         .unwrap();
     let address = result["address"].as_str().unwrap();
     assert_ne!(address, source);
+    assert!(!Address::parse(address).unwrap().is_account());
     assert!(state.xite_owned(address).await);
     assert!(state.xite_privatekey(address).await.is_some());
     assert_eq!(state.content(address).await.unwrap()["cloned_from"], source);

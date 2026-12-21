@@ -5,6 +5,10 @@ Every hub is a complete xite. Its owner can change the code, publish files,
 curate links and moderate comments. Cloning a hub creates an independent
 address, signing key and empty library. The original hub can go offline.
 
+Epix Files supports both 43-character legacy Xite addresses (Bech32)
+and 63-character hybrid Xite addresses (Bech32m). Use the complete address
+in hub links. Local profile and recipient addresses stay 43 characters.
+
 ## Get your own hub
 
 If someone already hosts the xite, open its address in EpixNet. Choose
@@ -184,7 +188,8 @@ Group and folder settings are encrypted separately for the owner.
 
 [X-Wing](https://datatracker.ietf.org/doc/draft-connolly-cfrg-xwing-kem/)
 combines ML-KEM-768 and X25519 for file key exchange. The app uses
-XChaCha20-Poly1305 for authenticated encryption. Signatures are classical.
+XChaCha20-Poly1305 for authenticated encryption. A new hybrid hub requires
+both secp256k1 and ML-DSA-65 signatures on its root.
 This implementation has no independent security audit or forward secrecy.
 See the [file format and security notes](docs/crypto.md).
 
@@ -192,8 +197,9 @@ See the [file format and security notes](docs/crypto.md).
 
 The HTML, CSS, frame bridge, library and vendored cryptography run locally.
 No external scripts, plugins, client patches or special server flags are
-required. Tested with EpixNet `40651089`. Profiles need a node with the
-existing local profile commands. They are unavailable on public gateways.
+required. Hybrid hubs need a node with native Xite address support.
+Profiles need a node with the existing local profile commands.
+They are unavailable on public gateways.
 
 The root manifest template is `content.json`. The stock `siteClone` command
 copies `data-default/` to `data/`, generates and signs the live user rules
@@ -227,6 +233,9 @@ empty and cannot read another hub's encrypted catalog.
 To build a new signed starter, use Python 3.9+ and a stock server binary.
 The command creates a fresh address, signs the xite, imports the public ZIP
 into a second temporary profile and checks it. Output goes to `dist/`.
+On a node that creates hybrid addresses, the build also requires both
+owner signatures on `data/users/content.json`, the hub's user directory
+rules. Clones inherit those rules. Existing hubs keep their signing policy.
 
 ```sh
 python3 scripts/build.py --server /path/to/epix-server

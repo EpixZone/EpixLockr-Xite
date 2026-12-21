@@ -6,6 +6,7 @@ import { hkdf } from "@noble/hashes/hkdf.js";
 import { scryptAsync } from "@noble/hashes/scrypt.js";
 import { sha256, sha512 as hash512 } from "@noble/hashes/sha2.js";
 import { bytesToHex, concatBytes, isBytes, randomBytes, utf8ToBytes } from "@noble/hashes/utils.js";
+import { bech32, bech32m } from "@scure/base";
 
 const V1 = "file-v1";
 const V2 = "file-v2";
@@ -16,7 +17,21 @@ const KEY = 32;
 const NONCE = aead.nonceLength;
 export const OVERHEAD = NONCE + aead.tagLength;
 const BOX = xwing.lengths.cipherText + KEY + OVERHEAD;
-const address = value => typeof value === "string" && /^epix1[023456789acdefghjklmnpqrstuvwxyz]{38}$/.test(value);
+const profileAddress = value => typeof value === "string" && /^epix1[023456789acdefghjklmnpqrstuvwxyz]{38}$/.test(value);
+
+// Hub addresses are canonical signed fields. Keep the original spelling in
+// links, catalogs and authenticated headers. Local profiles stay 20 bytes.
+export function isHubAddress(value) {
+  if (typeof value !== "string" || (value.length !== 43 && value.length !== 63) ||
+      !value.startsWith("epix1") || value !== value.toLowerCase()) return false;
+  const legacy = value.length === 43;
+  try {
+    const { prefix, bytes } = (legacy ? bech32 : bech32m).decodeToBytes(value);
+    return prefix === "epix" && bytes.length === (legacy ? 20 : 32);
+  } catch {
+    return false;
+  }
+}
 
 function check(ok, message = "Invalid encrypted file.") {
   if (!ok) throw new Error(message);
@@ -163,7 +178,7 @@ export function openAccess(seed, scope, sealed) {
 }
 
 function header({ kind, hub, id, size, author }) {
-  check((kind === V1 || kind === V2) && address(hub) && address(author));
+  check((kind === V1 || kind === V2) && isHubAddress(hub) && profileAddress(author));
   check(typeof id === "string" && /^[0-9a-f]{32}$/.test(id));
   check(Number.isSafeInteger(size) && size > 0 && size <= MAX_SIZE);
   return [kind, hub, id, size, author];
@@ -193,7 +208,7 @@ function wrap(kind, { hub, id, size, author }, key, recipients) {
   const authors = new Set();
   const keys = new Set();
   for (const [slot, person] of recipients.entries()) {
-    check(address(person?.author) && !authors.has(person.author) && !keys.has(person.key),
+    check(profileAddress(person?.author) && !authors.has(person.author) && !keys.has(person.key),
       "Invalid or duplicate recipient.");
     authors.add(person.author);
     keys.add(person.key);
@@ -236,7 +251,7 @@ export function rewrap(envelope, key, recipients) {
 
 export function recover(envelope, author, seed) {
   validateEnvelope(envelope);
-  check(address(author), "Invalid local profile.");
+  check(profileAddress(author), "Invalid local profile.");
   const secret = decode(seed, xwing.lengths.seed);
   try {
     const pk = encode(xwing.getPublicKey(secret));

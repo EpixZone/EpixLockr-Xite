@@ -12,7 +12,9 @@ const Access = require("../access.js");
 const template = require("../data-default/catalog.json");
 
 const epix = char => "epix1" + char.repeat(38);
-const [hub, parent, owner, reader, outsider] = [..."xaqnc"].map(epix);
+const { legacy: hub, hybrid } = require("./hubs.cjs");
+const parent = "epix1dashanwfts3qcflekhmkvcz66ss4kxz2tr2k6g";
+const [owner, reader, outsider] = [..."qnc"].map(epix);
 const catalogPath = "data/catalog.json";
 const chunk = 1024 * 1024;
 const video = new File([Buffer.alloc(chunk, 99), Buffer.from([1, 2, 3])], "clip.webm", { type: "video/webm" });
@@ -26,10 +28,10 @@ const declaration = bytes => ({
 
 // Keep accepted hashes separate from disk bytes. The stock node returns verified
 // local profile posts, and each profile has its own private user settings.
-function fixture() {
+function fixture(address = hub, source = parent) {
   const files = new Map([[catalogPath, Buffer.from(JSON.stringify(template))]]);
   const messages = [];
-  const root = { address: hub, files: {}, files_optional: {} };
+  const root = { address, files: {}, files_optional: {} };
   // fileDelete edits the draft manifest on disk. optionalFileInfo still sees
   // the last signed declaration until siteSign accepts a replacement.
   const pendingDeletes = new Map();
@@ -45,7 +47,7 @@ function fixture() {
   function client(author, granted = true) {
     const own = author === owner;
     const site = {
-      address: "alias.epix", content: { address: hub, cloned_from: parent },
+      address: "alias.epix", content: { address, cloned_from: source },
       settings: { own, permissions: granted ? ["LOCAL_PROFILE"] : [] }, privatekey: own
     };
     let settings = { theme: "dark" };
@@ -55,7 +57,7 @@ function fixture() {
       const path = args?.inner_path ?? args?.[0];
       switch (cmd) {
         case "siteInfo": return structuredClone(site);
-        case "siteClone": return { address: epix("m") };
+        case "siteClone": return { address: address === hybrid ? hub : hybrid };
         case "fileNeed": return files.has(path) ? "ok" : null;
         case "fileGet":
           if (path === "content.json") return JSON.stringify(root);
@@ -411,7 +413,7 @@ test("visitors can clone the canonical xite, and edits recheck ownership and the
   const guest = client(reader);
   await guest.library.refresh();
   assert.equal(guest.library.parent, parent);
-  assert.equal(await guest.library.clone(), epix("m"));
+  assert.equal(await guest.library.clone(), hybrid);
   assert.deepEqual(guest.calls.at(-1), ["siteClone", { address: hub }]);
   const formerOwner = client(owner);
   await formerOwner.library.refresh();
@@ -659,6 +661,41 @@ test("a failed chunk is cleaned up, failed signing stops publication and failed 
   }
 });
 
+test("legacy and hybrid hubs preserve links, clone destinations and source addresses", async () => {
+  for (const [address, other] of [[hub, hybrid], [hybrid, hub]]) {
+    const { client } = fixture(address, other);
+    const { library, calls } = client(owner);
+    await library.refresh();
+    assert.equal(library.address, address);
+    assert.equal(library.parent, other);
+    const links = [{ name: "Another hub", address: other }];
+    await library.save({ ...template, links });
+    await library.refresh();
+    assert.deepEqual(library.catalog.links, links);
+    const file = "ab".repeat(16);
+    assert.deepEqual(parseLink(address), { address, file: null });
+    assert.deepEqual(parseLink("epix://" + address + "/?file=" + file), { address, file });
+    assert.equal(await library.clone(), other);
+    assert.deepEqual(calls.at(-1), ["siteClone", { address }]);
+  }
+});
+
+test("links, catalogs and clone results reject invalid checksums, encodings and padding", async () => {
+  for (const value of [
+    hub.slice(0, -1) + "q", hybrid.slice(0, -1) + "q", hybrid.toUpperCase(), hybrid.slice(0, -1),
+    "epix1x8g58j92atv2qt8g3akakh6vufu95ps2eeuqvj", // 20 bytes, Bech32m
+    "epix18c9p9yndy6yrnjweq98t7yv7629xvauesc08vg9uykh7eye4adzs95ph33", // 32 bytes, Bech32
+    "epix18c9p9yndy6yrnjweq98t7yv7629xvauesc08vg9uykh7eye4adz3d79wfp", // nonzero padding
+    "test18c9p9yndy6yrnjweq98t7yv7629xvauesc08vg9uykh7eye4adzsmur2uy" // different prefix
+  ]) {
+    assert.throws(() => parseLink(value));
+    assert.throws(() => parseLink("epix://" + value + "/"));
+    assert.throws(() => parseCatalog(JSON.stringify({ ...template, links: [{ name: "Hub", address: value }] }), hub));
+    await assert.rejects(new Library(async () => ({ address: value })).clone(), /cancelled/);
+  }
+  assert.throws(() => parseCatalog(JSON.stringify({ ...template, blocked: [hybrid] }), hub));
+});
+
 test("catalog and links reject untrusted paths, duplicate IDs and invalid sizes", () => {
   const entry = { id: "a".repeat(32), name: "photo.jpg", size: 32, created: 1 };
   for (const files of [[{ ...entry, id: "../data" }], [entry, entry], [{ ...entry, name: "../bad" }],
@@ -666,8 +703,6 @@ test("catalog and links reject untrusted paths, duplicate IDs and invalid sizes"
     assert.throws(() => parseCatalog(JSON.stringify({ ...template, files }), hub));
   }
   assert.equal(new Library(noop).details({ ...entry, type: "text/html" }).type, "application/octet-stream");
-  assert.deepEqual(parseLink(hub), { address: hub, file: null });
-  assert.deepEqual(parseLink("epix://" + hub + "/?file=" + entry.id), { address: hub, file: entry.id });
   for (const url of ["https://" + hub, "epix://" + hub + "/data", "epix://" + hub + "/?file=../bad"]) {
     assert.throws(() => parseLink(url));
   }

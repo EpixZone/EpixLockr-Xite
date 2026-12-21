@@ -70,25 +70,29 @@ def sign(server, profile, sources):
     address = match.group(1)
     xite = profile / "data" / address
     generated = json.loads((xite / "content.json").read_bytes())
-    if generated["address"] != address:
+    if generated["address"] != address or len(address) not in (43, 63):
         raise RuntimeError("Unexpected address in generated manifest")
+    hybrid = len(address) == 63
 
-    # Offline siteSign needs an explicit private key for a child. Instead sign
-    # the canonical EpixNet payload with the stored key, keeping it off argv.
     child = json.loads(sources[CHILD].read_bytes())
     child.pop("sign", None)
     child.pop("signs", None)
     child.update(address=address, inner_path=CHILD, modified=int(time.time()), files={})
-    payload = json.dumps(child, sort_keys=True)
-    signature = run("siteSignMessage", address, payload)
-    if run("cryptVerify", payload, signature, address) != "true":
-        raise RuntimeError("Invalid user directory signature")
-    child["signs"] = {address: signature}
+    if not hybrid:
+        # Legacy offline nodes cannot use a stored key for a child siteSign.
+        payload = json.dumps(child, sort_keys=True)
+        signature = run("siteSignMessage", address, payload)
+        if run("cryptVerify", payload, signature, address) != "true":
+            raise RuntimeError("Invalid user directory signature")
+        child["signs"] = {address: signature}
 
     manifest = json.loads(sources["content.json"].read_bytes())
     manifest.pop("sign", None)
     manifest.update(address=address, address_index=generated["address_index"],
                     inner_path="content.json", files={}, signs={})
+    if hybrid:
+        manifest["epix_publisher"] = generated["epix_publisher"]
+        manifest["includes"][CHILD]["hybrid_owner"] = True
     for name, src in sources.items():
         dest = xite / name
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -98,6 +102,10 @@ def sign(server, profile, sources):
         else:
             shutil.copyfile(src, dest)
     run("siteSign", address, "--full")
+    if hybrid:
+        # The signed parent authorizes this include. Let EpixNet sign the
+        # child with both stored owner keys, as it does during siteClone.
+        run("siteSign", address, "stored", CHILD)
     run("siteVerify", address)
     signed = json.loads((xite / "content.json").read_bytes())
     declared = set(signed["files"]) | set(signed.get("files_optional", {}))

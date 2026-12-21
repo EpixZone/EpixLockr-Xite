@@ -12,6 +12,8 @@ const Files = (() => {
   const CATALOG = "data/catalog.json";
   const KEY_ROOM = "epix-files/1/x-wing";
   const COMMENT_ROOM = "epix-files/1/comment";
+  // Local profile authors and block lists use accounts. Hub addresses are
+  // checked separately by the same decoder used for encrypted headers.
   const address = /^epix1[023456789acdefghjklmnpqrstuvwxyz]{38}$/;
   const fileId = /^[a-f0-9]{32}$/;
   const messageId = /^[a-f0-9]{64}$/;
@@ -67,7 +69,7 @@ const Files = (() => {
     check(Array.isArray(catalog.files) && catalog.files.length <= MAX_FILES, capacityError);
     check(catalog.name === "" || validText(catalog.name, 60));
     check(Array.isArray(catalog.links) && catalog.links.length <= 64 &&
-      catalog.links.every(item => matches(address, item?.address) && validText(item.name, 60)));
+      catalog.links.every(item => cipher.isHubAddress(item?.address) && validText(item.name, 60)));
     for (const key of ["approved", "dismissed", "blocked"]) {
       const ids = catalog[key];
       check(Array.isArray(ids) && ids.length <= 1024 &&
@@ -132,10 +134,10 @@ const Files = (() => {
   }
 
   function parseLink(value) {
-    if (matches(address, value)) return { address: value, file: null };
+    if (cipher.isHubAddress(value)) return { address: value, file: null };
     const url = new URL(value);
     const file = url.searchParams.get("file");
-    check(url.protocol === "epix:" && matches(address, url.host) && (!file || matches(fileId, file)) &&
+    check(url.protocol === "epix:" && cipher.isHubAddress(url.host) && (!file || matches(fileId, file)) &&
       !url.username && !url.password && ["", "/"].includes(url.pathname), "Enter a hub address or Epix Files link.");
     return { address: url.host, file };
   }
@@ -172,9 +174,9 @@ const Files = (() => {
     async refresh() {
       const site = await this.cmd("siteInfo");
       const canonical = site.content?.address || site.address;
-      check(matches(address, canonical) && (!this.address || this.address === canonical), "Reopen this hub.");
+      check(cipher.isHubAddress(canonical) && (!this.address || this.address === canonical), "Reopen this hub.");
       this.address = canonical;
-      this.parent = matches(address, site.content?.cloned_from) ? site.content.cloned_from : null;
+      this.parent = cipher.isHubAddress(site.content?.cloned_from) ? site.content.cloned_from : null;
       this.own = site.settings?.own === true && site.privatekey === true;
       this.granted = site.settings?.permissions?.includes("LOCAL_PROFILE") === true;
       if (!this.granted && this.seed) this.lock();
@@ -212,7 +214,7 @@ const Files = (() => {
 
     async clone() {
       const result = await this.cmd("siteClone", { address: this.address });
-      check(matches(address, result?.address), "Clone cancelled.");
+      check(cipher.isHubAddress(result?.address), "Clone cancelled.");
       return result.address;
     }
 
