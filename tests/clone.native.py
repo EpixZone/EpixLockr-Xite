@@ -16,23 +16,28 @@ def compile_test(repo, binary):
     # Use Cargo's actual artifacts. Matching filenames by glob can silently link
     # against another checkout or older build with different features.
     build = subprocess.run(
-        ["cargo", "build", "--locked", "--offline", "-p", "epix-server",
+        ["cargo", "build", "--locked", "--offline", "-p", "epix-ui",
          "--no-default-features", "--message-format=json-render-diagnostics"],
         cwd=repo, env=dict(os.environ, CARGO_PROFILE_DEV_DEBUG="0"),
         check=True, stdout=subprocess.PIPE,
     )
     libraries = {}
+    dependencies = set()
     for line in build.stdout.splitlines():
         message = json.loads(line)
         if message["reason"] == "compiler-artifact":
             for path in message["filenames"]:
+                # Cargo may put each library in a separate artifact directory.
+                dependencies.add(Path(path).parent)
                 if path.endswith(".rlib"):
                     libraries[message["target"]["name"]] = Path(path)
     command = [
         "rustc", "--edition=2021", "--crate-name", "clone_native", HERE / "clone.native.rs",
-        "-L", f"dependency={libraries['epix_ui'].parent}", "-o", binary,
+        "-o", binary,
     ]
-    for name in ("epix_ui", "epix_core", "epix_xite", "base64", "serde_json", "tokio"):
+    for path in sorted(dependencies):
+        command.extend(["-L", f"dependency={path}"])
+    for name in ("epix_ui", "epix_core", "epix_content", "epix_xite", "base64", "serde_json", "tokio"):
         command.extend(["--extern", f"{name}={libraries[name]}"])
     subprocess.run(command, cwd=repo, check=True)
 

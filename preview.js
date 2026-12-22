@@ -7,7 +7,10 @@ const FilePreview = (() => {
 
   async function controlPage() {
     // Never install a worker on a shared gateway or on wrapper chrome.
-    const isolated = /^epix-epix1[a-z0-9]{38}\.localhost$/.test(location.hostname) ||
+    // A hybrid address fills the entire DNS label. Only legacy content
+    // hosts carry the node's "epix-" prefix.
+    const local = /^(?:epix-(epix1[a-z0-9]{38})|(epix1[a-z0-9]{58}))\.localhost$/.exec(location.hostname);
+    const isolated = (local && FileCrypto.isHubAddress(local[1] || local[2])) ||
       /^[a-z0-9-]+\.content\.epix$/.test(location.hostname);
     if (!isolated || !isSecureContext || self.origin !== location.origin || !navigator.serviceWorker) {
       throw new Error("Streaming needs an isolated EpixNet browser tab. Open this hub on your local node.");

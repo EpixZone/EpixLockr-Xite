@@ -10,7 +10,8 @@ const template = require("../data-default/catalog.json");
 
 const count = 2000;
 const catalogPath = "data/catalog.json";
-const [hub, owner, reader] = [..."xqn"].map(letter => "epix1" + letter.repeat(38));
+const { hybrid: hub } = require("./hubs.cjs");
+const [owner, reader] = [..."qn"].map(letter => "epix1" + letter.repeat(38));
 const ownerSeed = cipher.newSeed(), readerSeed = cipher.newSeed();
 const pathFor = id => "data/objects/" + id + "/0.bin";
 const nameFor = id => "private-note-" + id + ".txt";

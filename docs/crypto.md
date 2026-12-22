@@ -10,7 +10,7 @@ A file has a random 32-byte content key. The author gets a copy and may include 
 
 The file name, media type and file bytes are encrypted. The hub address, author, file ID, byte length, number of key copies and publication timing remain visible. A key announcement itself is public. The envelope omits recipient names and addresses.
 
-Existing EpixNet signatures are classical. This protocol has no forward secrecy. Disclosure of a seed exposes retained files shared with its owner. Anyone who can read a file can keep its contents. Removing a listing cannot invalidate downloaded copies. When a reader loses their last grant, the xite encrypts a new copy with a fresh file key for the remaining recipients.
+A native hybrid hub requires secp256k1 and ML-DSA-65 signatures on its root. The address and signing policy of the hub are independent of each reader's local profile. This protocol has no forward secrecy. Disclosure of a seed exposes retained files shared with its owner. Anyone who can read a file can keep its contents. Removing a listing cannot invalidate downloaded copies. When a reader loses their last grant, the xite encrypts a new copy with a fresh file key for the remaining recipients.
 
 This implementation has not had an independent security review. JavaScript cannot guarantee constant-time execution or zeroization of strings and temporary values.
 
@@ -21,10 +21,10 @@ The envelope has exactly six fields.
 | Field | Meaning |
 | --- | --- |
 | `kind` | `file-v1` or `file-v2` |
-| `hub` | Canonical hub address |
+| `hub` | Full lowercase `epix1…` Xite address, either 43 characters (20-byte Bech32) or 63 characters (32-byte Bech32m) |
 | `id` | File ID as 32 lowercase hex digits |
 | `size` | Original size from 1 byte through 256 MiB |
-| `author` | Author's local profile address |
+| `author` | Author's 43-character local profile address |
 | `boxes` | Ordered array of one to eight base64 strings, author first |
 
 Base64 uses the standard alphabet and padding. The header is the array `[kind,hub,id,size,author]`. Associated data uses UTF-8 bytes of the indicated arrays serialized with `JSON.stringify` and no whitespace. Field order in the envelope object is immaterial.
