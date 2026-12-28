@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="48" height="48">
+  <title>Epix Lockr</title>
+  <path d="M7 41h6v6H7zm22 0h6v6h-6z" fill="#f6fff2"/>
+  <rect x="4" y="1" width="34" height="43" rx="5" fill="#91c8ae"/>
+  <rect x="5" y="2" width="27" height="41" rx="4" fill="#c7f170" stroke="#f6fff2" stroke-width="2"/>
+  <g stroke="#143d37" stroke-linecap="round">
+    <path d="M12 10h12M12 16h12M12 34h9" stroke-width="3.5"/>
+    <path d="M29 24v-3a5 5 0 0 1 10 0v3" fill="none" stroke-width="3.5"/>
+    <rect x="25" y="23" width="18" height="14" rx="4" fill="#ffbf68" stroke-width="2.5"/>
+    <path d="M34 29v2" stroke-width="3.5"/>
+  </g>
+</svg>
