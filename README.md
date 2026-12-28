@@ -10,6 +10,12 @@ Epix Lockr supports both 43-character legacy Xite addresses (Bech32)
 and 63-character hybrid Xite addresses (Bech32m). Use the complete address
 in Lockr links. Local profile and recipient addresses stay 43 characters.
 
+## Use a photo across Xites
+
+Open your name in xID and choose **Add photo**. The [xID photo Lockr](docs/xid.md)
+holds one public picture per name. It is deployed separately from personal
+Lockrs. You can replace your picture from the same screen.
+
 ## Create your Lockr
 
 Open an existing Lockr in EpixNet. Choose **Clone** or **Clone to get
