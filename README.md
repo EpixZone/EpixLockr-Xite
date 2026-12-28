@@ -183,6 +183,7 @@ Only unlock keys on a hub you trust. The hub's JavaScript handles the
 passphrase, unlocked keys and plaintext. The app stores a passphrase-encrypted
 key in the node's private per-xite user settings. The xite publishes the
 public key, ciphertext, sender, exact size and number of key copies.
+The length of the encrypted name and folder path is visible as well.
 The file name, media type, folder path and contents are encrypted.
 Group and folder settings are encrypted separately for the owner.
 
