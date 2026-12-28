@@ -49,7 +49,7 @@ test("preview workers start only on isolated origins for both Lockr address form
 
 // Simulate a paused player with a full buffer. Advance the polling timer by
 // hand to exercise cancellation and seeks without a real-time delay.
-async function bufferedPreview() {
+async function bufferedPreview(playError) {
   const location = new URL("https://lockr.content.epix/");
   const serviceWorker = {
     addEventListener(event, listener) { this[event] = listener; },
@@ -64,11 +64,12 @@ async function bufferedPreview() {
     buffered = { length: 1, start: () => 0, end: () => 30 };
     setAttribute() {}
     removeAttribute() {}
-    play() { return Promise.resolve(); }
+    play() { return playError ? Promise.reject(playError) : Promise.resolve(); }
     pause() {}
     load() {}
   }
   const player = new Media();
+  const info = { setAttribute() {} };
   const stop = new AbortController();
   const reads = [], replies = [], ticks = [];
   let now = 0;
@@ -83,7 +84,7 @@ async function bufferedPreview() {
   const preview = loadPreview({
     URL, location, self: { origin: location.origin }, isSecureContext: true,
     Access: { id: () => token }, navigator: { serviceWorker }, HTMLMediaElement: Media,
-    document: { createElement: tag => tag === "audio" ? player : { setAttribute() {} } },
+    document: { createElement: tag => tag === "audio" ? player : info },
     performance: { now: () => now }, setTimeout: callback => ticks.push(callback)
   });
   preview.open({ openReader: () => reader }, {}, { type: "audio/mpeg" }, { replaceChildren() {} });
@@ -98,8 +99,21 @@ async function bufferedPreview() {
     assert.equal(ticks.length, 1);
     ticks.shift()();
   }
-  return { preview, player, request, reads, replies, port, tick };
+  return { preview, player, info, signal: stop.signal, request, reads, replies, port, tick };
 }
+
+test("blocked autoplay leaves the preview ready for manual playback", async () => {
+  const { info, signal, preview } = await bufferedPreview(new DOMException("Blocked", "NotAllowedError"));
+  assert.equal(info.textContent, "Press play to start.");
+  assert.equal(signal.aborted, false);
+  preview.close();
+});
+
+test("playback failures close the reader and explain the error", async () => {
+  const { info, signal } = await bufferedPreview(new Error("Unsupported format"));
+  assert.equal(signal.aborted, true);
+  assert.equal(info.textContent, "Unsupported format");
+});
 
 test("paused previews keep a live request open and stop reads on cancellation or close", async () => {
   for (const end of ["cancel", "close"]) {

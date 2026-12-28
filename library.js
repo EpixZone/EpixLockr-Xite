@@ -48,6 +48,27 @@ const Files = (() => {
   const displayName = value => validLabel(value, 80) ? value : "Unnamed profile";
   const chunkPath = (id, index) => "data/objects/" + id + "/" + index + ".bin";
   const chunks = size => Math.ceil(size / CHUNK);
+  const skipReport = () => Promise.resolve();
+
+  // Changes share one draft. Finish each write and progress callback before
+  // asking for the next item so pause and cancel also stop reads.
+  async function forEachInOrder(items, visit) {
+    let index = 0;
+    for await (const item of items) await visit(item, index++);
+  }
+
+  function* chunkPaths(objects) {
+    for (const { id, count } of objects) {
+      for (let index = 0; index < count; index++) yield chunkPath(id, index);
+    }
+  }
+
+  async function* fileChunks(file) {
+    for (let offset = 0; offset < file.size; offset += CHUNK) {
+      yield file.slice(offset, offset + CHUNK).arrayBuffer();
+    }
+  }
+
   function check(ok, error = "Invalid Lockr data.") {
     if (!ok) throw new Error(error);
   }
@@ -191,7 +212,9 @@ const Files = (() => {
     #readers = new Set();
 
     #closeReaders() {
-      for (const close of [...this.#readers]) close();
+      // An abort handler can open a new reader. Only close the original set.
+      const openReaders = [...this.#readers];
+      for (const close of openReaders) close();
     }
 
     constructor(cmd) {
@@ -284,7 +307,7 @@ const Files = (() => {
     }
 
     async unlock(password, backup = this.backup) {
-      check(backup && backup.scope === this.scope, "This key belongs to another Lockr or profile.");
+      check(backup?.scope === this.scope, "This key belongs to another Lockr or profile.");
       const seed = await cipher.unlock(backup.locked, password, this.scope);
       check(cipher.fingerprint(cipher.publicKey(seed)) === backup.fingerprint, "Invalid key backup.");
       if (!this.backup) return this.saveKey(backup.locked, seed);
@@ -307,7 +330,7 @@ const Files = (() => {
         (site.content?.address || site.address) === this.address, "Lockr owner required.");
     }
 
-    async publish(report = () => {}) {
+    async publish(report = skipReport) {
       await this.owner();
       if (this.catalog.retired) return this.finishCleanup(report);
       await report({ phase: "publishing" });
@@ -319,7 +342,7 @@ const Files = (() => {
       }
     }
 
-    async writeCatalog(catalog, beforeWrite = () => {}) {
+    async writeCatalog(catalog, beforeWrite = skipReport) {
       await this.owner();
       const raw = JSON.stringify(catalog);
       parseCatalog(raw, this.address);
@@ -337,9 +360,10 @@ const Files = (() => {
       }
       await this.writeCatalog(catalog);
       if (remove) {
-        for (let i = 0; i < chunks(remove.size); i++) {
-          check(await this.cmd("fileDelete", [chunkPath(remove.object ?? remove.id, i)]) === "ok", "Check unfinished chunk removal.");
-        }
+        const paths = chunkPaths([{ id: remove.object ?? remove.id, count: chunks(remove.size) }]);
+        await forEachInOrder(paths, async path => {
+          check(await this.cmd("fileDelete", [path]) === "ok", "Check unfinished chunk removal.");
+        });
       }
       return this.sign(catalog);
     }
@@ -461,15 +485,14 @@ const Files = (() => {
           const readers = this.recipients(policy, rule, fresh, view);
           ({ envelope, key } = cipher.sealV2({ hub: this.address, id, size, author: this.activeAuthor }, readers));
           object = acl.id();
-          for (let index = 0; index < chunks(size); index++) {
-            const bytes = await this.readChunk(entry, index, batch.chunks);
+          await forEachInOrder(this.readChunks(entry, batch.chunks), async (bytes, index) => {
             const plain = oldKey ? cipher.decrypt(entry.envelope, oldKey, index, bytes) : bytes;
             const data = cipher.encrypt(envelope, key, index, plain);
             const path = chunkPath(object, index);
             check(await this.cmd("fileWrite", [path, encode(data)]) === "ok", "Replacement write failed.");
             staged.push(path);
             await step(details.name, plain.length);
-          }
+          });
         } else {
           if (mode === "grant") envelope = cipher.rewrap(envelope, key, this.recipients(policy, rule, fresh, view));
           await step(details.name, 0);
@@ -482,7 +505,7 @@ const Files = (() => {
       }
     }
 
-    async applyAccess(plan, progress = () => {}, report = () => {}) {
+    async applyAccess(plan, progress = () => {}, report = skipReport) {
       await report({ phase: "checking" });
       await this.owner();
       // Use one verified manifest for the whole batch. optionalFileInfo
@@ -503,7 +526,7 @@ const Files = (() => {
       const batch = { policy, view: acl.resolve(policy), fresh, staged, chunks: snapshot.chunks };
       let done = 0, processed = 0;
       try {
-        for (const [position, { id, mode }] of changes.entries()) {
+        await forEachInOrder(changes, async ({ id, mode }, position) => {
           const index = byId.get(id);
           const entry = catalog.files[index];
           catalog.files[index] = await this.updateEntry(entry, mode, rules.get(id), batch, async (name, length) => {
@@ -515,17 +538,17 @@ const Files = (() => {
               done, total: units, bytes, processed });
           });
           if (mode === "rotate") retired.push({ id: entry.object ?? id, count: chunks(entry.size) });
-        }
+        });
         if (retired.length) catalog.retired = retired;
         await report({ phase: "verifying" });
         await this.writeCatalog(catalog, () => report({ phase: "saving" }));
       } catch (error) {
         let failed = false;
-        for (const [index, path] of staged.entries()) {
+        await forEachInOrder(staged, async (path, index) => {
           await report({ phase: "rollback", done: index, total: staged.length });
           const result = await this.cmd("fileDelete", [path]).catch(() => null);
           if (result !== "ok") failed = true;
-        }
+        });
         check(!failed, "Some temporary chunks remain. Inspect unsigned changes before signing.");
         throw error;
       }
@@ -544,17 +567,13 @@ const Files = (() => {
       const draft = JSON.parse(await this.cmd("fileGet", ["content.json", false]));
       check(draft.files_optional, "Missing draft chunk declarations.");
       const total = retired.reduce((n, item) => n + item.count, 0);
-      let done = 0;
-      for (const item of retired) {
-        for (let index = 0; index < item.count; index++) {
-          await report({ phase: "cleanup", done: done++, total });
-          const path = chunkPath(item.id, index);
-          if (Object.hasOwn(draft.files_optional, path)) {
-            check(await this.cmd("fileDelete", [path]) === "ok",
-              "Cleanup incomplete. Use Publish again in Manage Lockr.");
-          }
+      await forEachInOrder(chunkPaths(retired), async (path, done) => {
+        await report({ phase: "cleanup", done, total });
+        if (Object.hasOwn(draft.files_optional, path)) {
+          check(await this.cmd("fileDelete", [path]) === "ok",
+            "Cleanup incomplete. Use Publish again in Manage Lockr.");
         }
-      }
+      });
       await report({ phase: "signing" });
       await this.writeCatalog(clean);
       await this.sign(clean, false);
@@ -596,17 +615,16 @@ const Files = (() => {
           entry.sealed = encode(cipher.encrypt(entry.envelope, key, -1, encoder.encode(JSON.stringify(details))));
         }
         parseCatalog(JSON.stringify(catalog), this.address);
-        for (let index = 0; index < chunks(file.size); index++) {
-          const bytes = new Uint8Array(await file.slice(index * CHUNK, (index + 1) * CHUNK).arrayBuffer());
+        await forEachInOrder(fileChunks(file), async (buffer, index) => {
+          const bytes = new Uint8Array(buffer);
           const data = entry.envelope ? cipher.encrypt(entry.envelope, key, index, bytes) : bytes;
           check(await this.cmd("fileWrite", [chunkPath(id, index), encode(data)]) === "ok", "File write failed.");
           progress(++written, chunks(file.size));
-        }
+        });
         await this.writeCatalog(catalog);
       } catch (error) {
-        for (let index = 0; index < written; index++) {
-          await this.cmd("fileDelete", [chunkPath(id, index)]).catch(() => {});
-        }
+        await forEachInOrder(chunkPaths([{ id, count: written }]), path =>
+          this.cmd("fileDelete", [path]).catch(() => {}));
         throw error;
       } finally {
         key?.fill(0);
@@ -740,16 +758,21 @@ const Files = (() => {
       return { size, read, close, signal };
     }
 
+    async *readChunks(entry, declarations) {
+      for (let index = 0; index < chunks(entry.size); index++) {
+        yield this.readChunk(entry, index, declarations);
+      }
+    }
+
     async download(entry, progress) {
       const details = this.details(entry);
       const key = this.fileKey(entry);
       const parts = [];
       try {
-        for (let index = 0; index < chunks(entry.size); index++) {
-          const data = await this.readChunk(entry, index);
+        await forEachInOrder(this.readChunks(entry), (data, index) => {
           parts.push(key ? cipher.decrypt(entry.envelope, key, index, data) : data);
           progress(index + 1, chunks(entry.size));
-        }
+        });
         return new Blob(parts, { type: details.type });
       } finally {
         key?.fill(0);

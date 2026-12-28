@@ -372,10 +372,14 @@
       node("small", entry?.envelope ? "Only authorized readers can decrypt this file. Sharing a link does not grant access." :
         "Anyone can read public files in this Lockr."),
       button("Copy link", async () => {
-        value.select();
-        try { await navigator.clipboard.writeText(link); }
-        catch { if (!document.execCommand("copy")) return "Select and copy the link above."; }
-        return "Link copied.";
+        try {
+          await navigator.clipboard.writeText(link);
+          return "Link copied.";
+        } catch {
+          value.focus();
+          value.select();
+          return "Use Copy or press Ctrl+C or ⌘C to copy the selected link.";
+        }
       }, "primary"));
     value.select();
   }
@@ -697,6 +701,11 @@
     return "Updating encrypted metadata";
   }
 
+  function warnBeforeLeaving(event) {
+    event.preventDefault();
+    event.returnValue = "";
+  }
+
   // These controls stay responsive while run() holds the editing lock. The
   // library awaits report() at every chunk and before committing a new catalog.
   function startActivity(plan) {
@@ -788,8 +797,7 @@
       unpause();
       paint();
     };
-    function warn(event) { event.preventDefault(); event.returnValue = ""; }
-    addEventListener("beforeunload", warn);
+    addEventListener("beforeunload", warnBeforeLeaving);
     const timer = setInterval(paint, 1000);
     $("close").hidden = true;
     status("");
@@ -812,7 +820,7 @@
       },
       finish() {
         clearInterval(timer);
-        removeEventListener("beforeunload", warn);
+        removeEventListener("beforeunload", warnBeforeLeaving);
         $("close").hidden = false;
       }
     };

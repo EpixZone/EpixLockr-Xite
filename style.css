@@ -9,7 +9,6 @@
   --dark: #143d37;
 }
 body, h1, h2, h3, p { margin: 0 }
-[hidden] { display: none !important }
 #shell { min-height: 100dvh; display: grid; grid-template-columns: 230px minmax(0, 1fr) }
 aside { display: flex; flex-direction: column; padding: 26px 18px; color: white; background: var(--dark) }
 .brand, .heading, header, .actions, .search, button, .row, .choice, .row-title, .owner {
@@ -99,6 +98,7 @@ input[type=checkbox] { width: 18px; height: 18px; flex: none; accent-color: var(
 #notice { position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%); padding: 13px 18px; border-radius: 10px; background: #143d37; color: white; z-index: 5; width: max-content; max-width: 90vw; overflow-wrap: anywhere; box-shadow: 0 4px 16px #081d1920 }
 #notice.error { background: #892f29 }
 dialog #notice { position: static; transform: none; width: 100%; margin-top: 16px }
+#notice:not([hidden]) { display: block }
 video, dialog img { display: block; width: 100%; max-height: 50vh; background: #111; border-radius: 10px; object-fit: contain }
 .preview:not(:empty) ~ div h3 { margin-top: 2px }
 @media (max-width: 820px) {
@@ -163,7 +163,7 @@ summary { cursor: pointer; font-weight: 600 }
 .stage:not(:last-child)::after { content: ""; height: 1px; margin: 0 12px 0 5px; flex: 1; background: var(--line) }
 .job-line, .pager { display: flex; align-items: center; justify-content: space-between; gap: 8px }
 .job-line { flex-wrap: wrap }
-.phase { font-size: 17px }
+.phase { font-size: 17px; font-weight: bold }
 .percent { font-size: 19px }
 progress { display: block; accent-color: var(--green); width: 100%; height: 12px; overflow: hidden; border: none; border-radius: 99px; margin: 10px 0 }
 progress[value] { appearance: none; background: #e2ede6 }
@@ -198,3 +198,6 @@ dialog:has(.pdf-controls), dialog:has(video) { width: min(840px, 94vw) }
   .pdf-controls { gap: 6px }
   .pdf-controls button { font-size: 12px; padding-inline: 6px }
 }
+
+/* Keep hidden controls out of the layout even when they normally use flex or grid. */
+[hidden], #welcome[hidden] { display: none }
