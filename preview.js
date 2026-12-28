@@ -128,7 +128,7 @@ const FilePreview = (() => {
         .then(() => info.remove()).catch(fail);
       return reader.signal;
     }
-    controlPage().then(() => {
+    controlPage().then(async () => {
       if (current !== active) return;
       const url = new URL(".epix-preview/" + active.token, location.href);
       player.onerror = () => fail(new Error("Cannot preview this file. Check its format and that the chunks are available."));
@@ -146,10 +146,12 @@ const FilePreview = (() => {
       player.onplaying = () => { info.textContent = entry.envelope ? "Streaming encrypted media" : "Streaming"; };
       player.onpause = () => { info.textContent = player.ended ? "Playback finished" : "Paused"; };
       player.src = url.href;
-      player.play().catch(error => {
+      try {
+        await player.play();
+      } catch (error) {
         if (error.name === "NotAllowedError") info.textContent = "Press play to start.";
-        else if (error.name !== "AbortError") fail(error);
-      });
+        else if (error.name !== "AbortError") throw error;
+      }
     }).catch(fail);
     return reader.signal;
   }

@@ -13,30 +13,30 @@ import zipfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
+MANIFEST = "content.json"
 CHILD = "data/users/content.json"
 
 
-def public_sources():
-    """Map public output names to sources. Only the two public trees recurse."""
-    sources = {}
-    for name in ("index.html", "app.js", "access.js", "library.js", "frame.js", "style.css",
-                 "preview.js", "preview-worker.js", "pdf-viewer.js", "content.json"):
-        sources[name] = ROOT / name
-    for folder in ("vendor", "data-default"):
-        base = ROOT / folder
-        if base.is_symlink():
-            raise ValueError(f"Refusing symlink {base}")
-        for src in sorted(base.rglob("*")):
-            if src.is_symlink() or src.name.startswith("."):
-                raise ValueError(f"Unexpected public asset {src}")
-            if src.is_dir():
-                continue
-            sources[src.relative_to(ROOT).as_posix()] = src
-            if folder == "data-default":
-                name = "/".join(part.removesuffix("-default") for part in src.relative_to(ROOT).parts)
-                if name in sources or any(part in ("", ".", "..") for part in name.split("/")):
-                    raise ValueError(f"Invalid default destination {name}")
-                sources[name] = src
+def public_assets(base):
+    if base.is_symlink():
+        raise ValueError(f"Refusing symlink {base}")
+    for src in sorted(base.rglob("*")):
+        if src.is_symlink() or src.name.startswith("."):
+            raise ValueError(f"Unexpected public asset {src}")
+        if not src.is_dir():
+            yield src
+
+
+def default_destination(relative, sources):
+    """Check the destination before Path can normalize empty or relative segments."""
+    parts = [part.removesuffix("-default") for part in relative.parts]
+    name = "/".join(parts)
+    if name in sources or any(part in ("", ".", "..") for part in parts):
+        raise ValueError(f"Invalid default destination {name}")
+    return name
+
+
+def validate_sources(sources):
     for asset in ("crypto.js", "pdf.js", "pdf-worker.js", "pdf-LICENSE.txt"):
         if "vendor/" + asset not in sources:
             raise ValueError(f"Missing vendor/{asset}. Run npm ci and npm run build first.")
@@ -45,6 +45,22 @@ def public_sources():
     for src in sources.values():
         if src.is_symlink() or not src.is_file():
             raise ValueError(f"Missing or invalid public asset {src}")
+
+
+def public_sources():
+    """Map public output names to sources. Only the two public trees recurse."""
+    root_files = (
+        "index.html", "app.js", "access.js", "library.js", "frame.js", "style.css",
+        "preview.js", "preview-worker.js", "pdf-viewer.js", MANIFEST,
+    )
+    sources = {name: ROOT / name for name in root_files}
+    for folder in ("vendor", "data-default"):
+        for src in public_assets(ROOT / folder):
+            relative = src.relative_to(ROOT)
+            sources[relative.as_posix()] = src
+            if folder == "data-default":
+                sources[default_destination(relative, sources)] = src
+    validate_sources(sources)
     return sources
 
 
@@ -80,7 +96,7 @@ def sign(server, profile, sources):
         raise RuntimeError("Could not read the new xite address from siteCreate")
     address = match.group(1)
     xite = profile / "data" / address
-    generated = json.loads((xite / "content.json").read_bytes())
+    generated = json.loads((xite / MANIFEST).read_bytes())
     if generated["address"] != address or len(address) not in (43, 63):
         raise RuntimeError("Unexpected address in generated manifest")
     hybrid = len(address) == 63
@@ -97,23 +113,23 @@ def sign(server, profile, sources):
             raise RuntimeError("Invalid user directory signature")
         child["signs"] = {address: signature}
 
-    manifest = json.loads(sources["content.json"].read_bytes())
+    manifest = json.loads(sources[MANIFEST].read_bytes())
     manifest.pop("sign", None)
     manifest.update(address=address, address_index=generated["address_index"],
-                    inner_path="content.json", files={}, signs={})
+                    inner_path=MANIFEST, files={}, signs={})
     if hybrid:
         manifest["epix_publisher"] = generated["epix_publisher"]
         manifest["includes"][CHILD]["hybrid_owner"] = True
-    stage_files(xite, sources, {"content.json": manifest, CHILD: child})
+    stage_files(xite, sources, {MANIFEST: manifest, CHILD: child})
     run("siteSign", address, "--full")
     if hybrid:
         # The signed parent authorizes this include. Let EpixNet sign the
         # child with both stored owner keys, as it does during siteClone.
         run("siteSign", address, "stored", CHILD)
     run("siteVerify", address)
-    signed = json.loads((xite / "content.json").read_bytes())
+    signed = json.loads((xite / MANIFEST).read_bytes())
     declared = set(signed["files"]) | set(signed.get("files_optional", {}))
-    expected = set(sources) - {"content.json", CHILD}
+    expected = set(sources) - {MANIFEST, CHILD}
     if declared != expected or CHILD not in signed.get("includes", {}):
         raise RuntimeError(f"Check manifest includes and signed files: {sorted(declared ^ expected)}")
     return xite

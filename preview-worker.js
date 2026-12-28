@@ -57,10 +57,10 @@ async function respond(event, token) {
   if (!clientId || !["audio", "video", "image"].includes(request.destination) ||
       !["GET", "HEAD"].includes(request.method)) return reply(404);
   const client = await self.clients.get(clientId);
-  if (!client || client.type !== "window") return reply(404);
+  if (client?.type !== "window") return reply(404);
   const stop = new AbortController();
   const info = await ask(client, token, stop.signal).catch(() => null);
-  if (!info || !info.type.startsWith(request.destination + "/")) return reply(404);
+  if (!info?.type?.startsWith(request.destination + "/")) return reply(404);
   const header = request.headers.get("Range");
   const range = byteRange(header, info.size);
   if (!range) {
