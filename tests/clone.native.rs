@@ -35,6 +35,10 @@ async fn check_blank(state: &AppState, address: &str, template: &Value) {
     assert_eq!(root["address"], address);
     assert!(root["signs"][address].is_string());
     assert_eq!(root["cloneable"], true);
+    if let Some(icon) = template["favicon"].as_str() {
+        assert_eq!(root["favicon"], icon);
+        assert!(root["files"][icon]["sha512"].is_string());
+    }
     assert_eq!(root["includes"][USERS]["signers_required"], 1);
     assert_eq!(root["includes"][USERS], template["includes"][USERS]);
     assert!(state.xite_permissions(address).await.is_empty());

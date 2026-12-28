@@ -1,5 +1,6 @@
 {
   "title": "Epix Lockr",
+  "favicon": "favicon.svg",
   "description": "Clone this xite to create your own Lockr. Store files, share them publicly or with selected readers, and moderate comments.",
   "cloneable": true,
   "postmessage_nonce_security": true,
