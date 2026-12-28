@@ -8,7 +8,7 @@ The app reads signed local-profile announcements from the hub's `epix-files/1/x-
 
 A file has a random 32-byte content key. The author gets a copy and may include up to seven other profiles. The xite uses the [X-Wing hybrid KEM](https://datatracker.ietf.org/doc/draft-connolly-cfrg-xwing-kem/) from [noble-post-quantum](https://github.com/paulmillr/noble-post-quantum) to wrap each copy independently. It combines ML-KEM-768 with X25519. An invalid public key aborts sharing.
 
-The file name, media type and file bytes are encrypted. The hub address, author, file ID, byte length, number of key copies and publication timing remain visible. A key announcement itself is public. The envelope omits recipient names and addresses.
+The file name, media type and file bytes are encrypted. The hub address, author, file ID, byte length, number of key copies and publication timing remain visible. The encrypted metadata is not padded, so the combined length of the name, media type and folder path is visible too. A key announcement itself is public. The envelope omits recipient names and addresses.
 
 A native hybrid hub requires secp256k1 and ML-DSA-65 signatures on its root. The address and signing policy of the hub are independent of each reader's local profile. This protocol has no forward secrecy. Disclosure of a seed exposes retained files shared with its owner. Anyone who can read a file can keep its contents. Removing a listing cannot invalidate downloaded copies. When a reader loses their last grant, the xite encrypts a new copy with a fresh file key for the remaining recipients.
 

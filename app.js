@@ -462,7 +462,8 @@
 
   function readerName(author) {
     const user = library.contacts.find(c => c.author === author);
-    return user ? user.display_name + " (" + author.slice(-7) + ")" : author;
+    // Isolate the name so its text direction cannot reorder the address suffix.
+    return user ? "\u2068" + user.display_name + "\u2069 (" + author.slice(-7) + ")" : author;
   }
 
   function grantSummary(policy, rule, resolved) {
@@ -988,14 +989,12 @@
   }
 
   function comment(hub, item, approved) {
-    const card = group("comment", node("strong", item.display_name), node("code", " " + item.author), node("p", item.text));
+    const card = group("comment", node("strong", item.display_name), node("code", item.author), node("p", item.text));
     if (hub.own) {
       const catalog = hub.catalog;
       const controls = group("actions");
       if (!approved) controls.append(button("Approve", () => update(hub, { approved: [...catalog.approved, item.digest] }), "primary"));
-      controls.append(button(approved ? "Hide" : "Dismiss", () => update(hub, {
-        approved: catalog.approved.filter(id => id !== item.digest), dismissed: [...catalog.dismissed, item.digest]
-      })));
+      controls.append(button(approved ? "Hide" : "Dismiss", () => update(hub, Files.dismiss(catalog, item.digest))));
       if (!item.own) controls.append(button("Block author", () => update(hub, {
         blocked: [...catalog.blocked, item.author]
       }), "danger"));

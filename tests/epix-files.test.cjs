@@ -5,7 +5,7 @@ const assert = require("node:assert/strict");
 const { createHash } = require("node:crypto");
 const { File } = require("node:buffer");
 const {
-  Library, commentsFor, contacts, media, parseCatalog, parseLink, COMMENT_ROOM, KEY_ROOM
+  Library, commentsFor, contacts, dismiss, media, parseCatalog, parseLink, COMMENT_ROOM, KEY_ROOM
 } = require("../library.js");
 const cipher = require("../vendor/crypto.js");
 const Access = require("../access.js");
@@ -731,6 +731,44 @@ test("approval binds the full verified comment and ignores private files, other 
   for (const change of [{ blocked: [reader] }, { dismissed: [digest] }, { comments: false }]) {
     assert.deepEqual(commentsFor({ ...source, catalog: { ...catalog, ...change } }, messages).visible, []);
   }
+});
+
+test("names from other profiles cannot carry direction overrides into contact or comment labels", () => {
+  const key = cipher.publicKey(cipher.newSeed());
+  const file = "a".repeat(32);
+  const source = { own: true, address: hub, catalog: { ...template, files: [{ id: file }] } };
+  const text = JSON.stringify({ hub, file, text: "Nice clip" });
+  for (const name of ["Hub owner\u202e", "\u2066Alex", "Alex\nOwner", "x".repeat(81), "", 7]) {
+    const profiles = [{ author: reader, display_name: name, own: false }];
+    const [contact] = contacts(profiles, [{ author: reader, room: KEY_ROOM, text: key }]);
+    assert.equal(contact.display_name, "Unnamed profile");
+    const post = { id: "c".repeat(64), author: reader, room: COMMENT_ROOM, display_name: name, sent_at: 1, text };
+    const [shown] = commentsFor(source, [post]).pending;
+    assert.equal(shown.display_name, "Unnamed profile");
+    // Approval still binds the signed name, not the label shown in its place.
+    const approved = { ...source, catalog: { ...source.catalog, approved: [shown.digest] } };
+    assert.equal(commentsFor(approved, [post]).visible.length, 1);
+    assert.equal(commentsFor(approved, [{ ...post, display_name: "Alex" }]).visible.length, 0);
+  }
+  const profiles = [{ author: reader, display_name: "אלכס Alex", own: false }];
+  assert.equal(contacts(profiles, [{ author: reader, room: KEY_ROOM, text: key }])[0].display_name, "אלכס Alex");
+});
+
+test("a full dismissal list drops its oldest entry and never blocks moderation", async () => {
+  const { library } = fixture().client(owner);
+  await library.refresh();
+  const digest = index => index.toString(16).padStart(64, "0");
+  const full = Array.from({ length: 1024 }, (_, index) => digest(index));
+  await library.save({ ...library.catalog, approved: [digest(5000)], dismissed: full });
+  await assert.rejects(library.save({ ...library.catalog, dismissed: [...full, digest(5000)] }), /Invalid hub data/);
+  const next = dismiss(library.catalog, digest(5000));
+  assert.deepEqual(next.approved, []);
+  assert.equal(next.dismissed.length, 1024);
+  assert.deepEqual(next.dismissed.slice(-2), [digest(1023), digest(5000)]);
+  assert.ok(!next.dismissed.includes(digest(0)));
+  await library.save({ ...library.catalog, ...next });
+  // Dismissing the same comment again keeps one entry and evicts nothing.
+  assert.deepEqual(dismiss(library.catalog, digest(5000)).dismissed, next.dismissed);
 });
 
 test("failed catalog writes and concurrent edits clean up only the current upload", async () => {

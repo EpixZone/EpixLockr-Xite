@@ -6,6 +6,7 @@ const Files = (() => {
   // fileWrite carries base64 in a single wrapper request.
   const CATALOG_LIMIT = 8 * CHUNK;
   const MAX_FILES = 4096;
+  const MODERATION_LIMIT = 1024;
   const capacityError = "This update exceeds the 8 MiB catalog or 4,096 files. Split the library across hubs or reduce sharing.";
   const cipher = typeof FileCrypto !== "undefined" ? FileCrypto : require("./vendor/crypto.js");
   const acl = typeof Access !== "undefined" ? Access : require("./access.js");
@@ -39,6 +40,9 @@ const Files = (() => {
   const matches = (pattern, value) => typeof value === "string" && pattern.test(value);
   const validText = (value, limit) => typeof value === "string" && value.trim().length > 0 &&
     value.length <= limit && !/[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/u.test(value);
+  // The node only rejects control characters in a profile name. Hold names
+  // from other profiles to the rule for every other label shown here.
+  const displayName = value => validText(value, 80) ? value : "Unnamed profile";
   const chunkPath = (id, index) => "data/objects/" + id + "/" + index + ".bin";
   const chunks = size => Math.ceil(size / CHUNK);
   function check(ok, error = "Invalid hub data.") {
@@ -72,7 +76,7 @@ const Files = (() => {
       catalog.links.every(item => cipher.isHubAddress(item?.address) && validText(item.name, 60)));
     for (const key of ["approved", "dismissed", "blocked"]) {
       const ids = catalog[key];
-      check(Array.isArray(ids) && ids.length <= 1024 &&
+      check(Array.isArray(ids) && ids.length <= MODERATION_LIMIT &&
         ids.every(id => matches(key === "blocked" ? address : messageId, id)));
     }
     if (Object.hasOwn(catalog, "access")) {
@@ -126,11 +130,22 @@ const Files = (() => {
       let comment;
       try { comment = JSON.parse(post.text); } catch { continue; }
       if (comment?.hub !== hub.address || !publicFiles.has(comment.file) || !validText(comment.text, 500)) continue;
-      const item = { ...post, digest, text: comment.text, file: comment.file };
+      const item = { ...post, display_name: displayName(post.display_name), digest,
+        text: comment.text, file: comment.file };
       if (comments && approved.includes(digest)) visible.push(item);
       else if (hub.own && !approved.includes(digest)) pending.push(item);
     }
     return { visible, pending };
+  }
+
+  // Dismissals accumulate for the life of the hub. Keep the newest, so a
+  // flood of comments cannot end moderation. A dropped one only returns to
+  // the owner's review list.
+  function dismiss(catalog, digest) {
+    return {
+      approved: catalog.approved.filter(id => id !== digest),
+      dismissed: [...catalog.dismissed.filter(id => id !== digest), digest].slice(-MODERATION_LIMIT)
+    };
   }
 
   function parseLink(value) {
@@ -155,7 +170,8 @@ const Files = (() => {
       const keys = byAuthor.get(author);
       if (own || keys?.size !== 1) return [];
       const [key] = keys;
-      return cipher.validPublicKey(key) ? [{ author, display_name, key, fingerprint: cipher.fingerprint(key) }] : [];
+      return cipher.validPublicKey(key) ?
+        [{ author, display_name: displayName(display_name), key, fingerprint: cipher.fingerprint(key) }] : [];
     });
   }
 
@@ -723,7 +739,7 @@ const Files = (() => {
       }
     }
   }
-  return { Library, commentsFor, parseCatalog, parseLink, contacts, address, fileId, media, COMMENT_ROOM, KEY_ROOM };
+  return { Library, commentsFor, dismiss, parseCatalog, parseLink, contacts, address, fileId, media, COMMENT_ROOM, KEY_ROOM };
 })();
 
 if (typeof module !== "undefined") module.exports = Files;

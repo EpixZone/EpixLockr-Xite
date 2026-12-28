@@ -90,7 +90,7 @@ input, select { font-weight: 400; min-width: 0 }
 input[type=checkbox] { width: 18px; height: 18px; flex: none; accent-color: var(--green) }
 .choice { padding: 6px 0; overflow-wrap: anywhere }
 .choice label { cursor: pointer }
-.choice code { display: block }
+.choice code, .comment code { display: block }
 .choices { overflow-y: auto; max-height: 190px; margin-top: 6px }
 .note, .comment { padding: 14px; border-radius: 9px; background: #edf4ee; overflow-wrap: anywhere; font-size: 14px }
 .comment { margin: 12px 0; background: white; border: 1px solid var(--line) }
