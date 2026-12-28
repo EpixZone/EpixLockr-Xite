@@ -21,6 +21,7 @@
     encrypted: "M5 10h14v11H5zM8 10V7a4 4 0 0 1 8 0v3M12 14v3",
     lockrs: "M10 4a2 2 0 1 0 4 0 2 2 0 1 0-4 0M2 18a2 2 0 1 0 4 0 2 2 0 1 0-4 0M18 18a2 2 0 1 0 4 0 2 2 0 1 0-4 0M11 6 5 16M13 6l6 10M6 18h12",
     folder: "M2 6h8l2 2h10v12H2zM2 11h20",
+    lockr: "M18 13V4a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h5M9 6h5M9 9h5M8 18h2M13 16h9v6h-9zM15 16v-2a2.5 2.5 0 0 1 5 0v2",
     profile: "M8 8a4 4 0 1 0 8 0 4 4 0 1 0-8 0M4 21a8 7 0 0 1 16 0",
     moderation: "M12 2l8 3v6q0 7-8 11-8-4-8-11V5zM9 12l2 2 4-5",
     upload: "M12 3v13M6 9l6-6 6 6M4 15v6h16v-6",
@@ -204,7 +205,7 @@
     for (const [key, title] of Object.entries(views)) nav.append(tab(key, title, key));
     if (lockr.own) {
       nav.append(node("div", "Lockr", "label"));
-      nav.append(tab("groups", "Groups", "groups"), button("Manage Lockr", () => manage(lockr), "", "folder"), tab("moderate", "Moderation", "moderation"));
+      nav.append(tab("groups", "Groups", "groups"), button("Manage Lockr", () => manage(lockr), "", "lockr"), tab("moderate", "Moderation", "moderation"));
     }
     $("account").replaceChildren(button(lockr.profile?.display_name || "Create profile", profile, "", "profile"));
   }

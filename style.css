@@ -15,7 +15,7 @@ aside { display: flex; flex-direction: column; padding: 26px 18px; color: white;
   display: flex; align-items: center; gap: 10px;
 }
 .brand { font-size: 22px; font-weight: 700; letter-spacing: -.7px; margin: 0 9px 34px }
-.brand svg { width: 34px }
+.brand img { flex: none; height: auto }
 button, input, select { font: inherit; color: inherit }
 button, .button {
   font-weight: 600; border: 1px solid var(--line); background: white; border-radius: 9px;
@@ -105,7 +105,7 @@ video, dialog img { display: block; width: 100%; max-height: 50vh; background: #
   #shell { display: block }
   aside { padding: 13px 16px 8px; display: grid; grid-template-columns: auto minmax(0, 1fr) }
   .brand { margin: 0; font-size: 19px }
-  .brand svg { width: 27px }
+  .brand img { width: 27px }
   #account { padding: 0 74px 0 0; border: 0; grid-area: 1 / 2 }
   #account button { justify-content: end; padding-right: 0 }
   nav { grid-column: span 2; display: flex; flex-wrap: wrap; margin-top: 8px }
