@@ -2,19 +2,24 @@
 
 Encryption runs inside the xite. A reader needs the correct local profile and its separate file key. The xite publisher controls the JavaScript that receives plaintext and unlocked keys. Only unlock a key on a trusted copy. Use a different passphrase for each xite.
 
-The app reads signed local-profile announcements from the hub's `epix-files/1/x-wing` room. Each post contains the base64 public key. The node supplies the verified author's address. Repeated announcements of one key are allowed. Profiles with conflicting keys are excluded. Match the full profile address and compare the key fingerprint over a separate trusted channel before sharing. A display name is insufficient. The fingerprint is the first 16 bytes of SHA-256 of the binary X-Wing public key, shown in lowercase hex.
+The app reads signed local-profile announcements from the Lockr's `epix-files/1/x-wing` room. Each post contains the base64 public key. The node supplies the verified author's address. Repeated announcements of one key are allowed. Profiles with conflicting keys are excluded. Match the full profile address and compare the key fingerprint over a separate trusted channel before sharing. A display name is insufficient. The fingerprint is the first 16 bytes of SHA-256 of the binary X-Wing public key, shown in lowercase hex.
 
 ## What is protected
 
 A file has a random 32-byte content key. The author gets a copy and may include up to seven other profiles. The xite uses the [X-Wing hybrid KEM](https://datatracker.ietf.org/doc/draft-connolly-cfrg-xwing-kem/) from [noble-post-quantum](https://github.com/paulmillr/noble-post-quantum) to wrap each copy independently. It combines ML-KEM-768 with X25519. An invalid public key aborts sharing.
 
-The file name, media type and file bytes are encrypted. The hub address, author, file ID, byte length, number of key copies and publication timing remain visible. The encrypted metadata is not padded, so the combined length of the name, media type and folder path is visible too. A key announcement itself is public. The envelope omits recipient names and addresses.
+The file name, media type and file bytes are encrypted. The Lockr address, author, file ID, byte length, number of key copies and publication timing remain visible. The encrypted metadata is not padded, so the combined length of the name, media type and folder path is visible too. A key announcement itself is public. The envelope omits recipient names and addresses.
 
-A native hybrid hub requires secp256k1 and ML-DSA-65 signatures on its root. The address and signing policy of the hub are independent of each reader's local profile. This protocol has no forward secrecy. Disclosure of a seed exposes retained files shared with its owner. Anyone who can read a file can keep its contents. Removing a listing cannot invalidate downloaded copies. When a reader loses their last grant, the xite encrypts a new copy with a fresh file key for the remaining recipients.
+A native hybrid Lockr requires secp256k1 and ML-DSA-65 signatures on its root. The address and signing policy of the Lockr are independent of each reader's local profile. This protocol has no forward secrecy. Disclosure of a seed exposes retained files shared with its owner. Anyone who can read a file can keep its contents. Removing a listing cannot invalidate downloaded copies. When a reader loses their last grant, the xite encrypts a new copy with a fresh file key for the remaining recipients.
 
 This implementation has not had an independent security review. JavaScript cannot guarantee constant-time execution or zeroization of strings and temporary values.
 
 ## Encrypted file formats
+
+Epix Lockr keeps the original `hub` field for the Lockr address in file
+envelopes and signed comments. It also keeps the `epix-files/1` prefix in
+room names, associated data and key derivation. This lets existing Lockrs
+read earlier files, comments, key announcements, access policies and backups.
 
 The envelope has exactly six fields.
 
@@ -57,7 +62,7 @@ supports single byte ranges. The worker asks the initiating browser tab
 for slices of up to 128 KiB. The tab must still have the matching live
 preview. Responses use `Cache-Control: private, no-store`. The worker never
 receives the file key, stores no file registry and uses no persistent cache.
-Worker code can remain installed on this hub's content origin.
+Worker code can remain installed on this Lockr's content origin.
 
 For PDFs, the local renderer asks the reader for document ranges directly.
 The PDF parser runs in a separate worker. It renders a single selected page
@@ -81,7 +86,7 @@ The owner derives a separate 32-byte policy key using HKDF-SHA-256, the owner's 
 
 ## Backup and restore
 
-The 32-byte X-Wing seed comes from `crypto.getRandomValues`. An encrypted backup is a JSON object with `v` equal to 1, `salt` containing 16 random bytes in base64 and `data` containing the encrypted seed in base64. Scrypt derives a 32-byte key from the UTF-8 passphrase and salt with N = 131072, r = 8 and p = 1. This takes about 128 MiB of working memory. The associated data is `["epix-files/1","backup",scope]`, where `scope` is the exact string produced by `JSON.stringify(["epix-files/1", hubAddress, profileAuthor])` on this hub. The app keeps this encrypted object in the `locked` field of a backup with its scope and fingerprint.
+The 32-byte X-Wing seed comes from `crypto.getRandomValues`. An encrypted backup is a JSON object with `v` equal to 1, `salt` containing 16 random bytes in base64 and `data` containing the encrypted seed in base64. Scrypt derives a 32-byte key from the UTF-8 passphrase and salt with N = 131072, r = 8 and p = 1. This takes about 128 MiB of working memory. The associated data is `["epix-files/1","backup",scope]`, where `scope` is the exact string produced by `JSON.stringify(["epix-files/1", lockrAddress, profileAuthor])` on this Lockr. The app keeps this encrypted object in the `locked` field of a backup with its scope and fingerprint.
 
 Retain both the encrypted backup and its passphrase separately from the original device. Restoring an EpixNet identity alone cannot regenerate a random file seed.
 

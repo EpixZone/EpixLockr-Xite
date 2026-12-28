@@ -52,7 +52,7 @@ def main():
         parser.error("Supply one signed public xite ZIP")
     if not (args.epixnet / "crates/epix-ui").is_dir():
         parser.error("Pass --epixnet /path/to/EpixNet")
-    with tempfile.TemporaryDirectory(prefix="epix-files-clone-") as directory:
+    with tempfile.TemporaryDirectory(prefix="epix-lockr-clone-") as directory:
         work = Path(directory)
         binary = work / "clone_native"
         compile_test(args.epixnet.resolve(), binary)

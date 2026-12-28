@@ -4,6 +4,7 @@ const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const { createHash } = require("node:crypto");
 const { File } = require("node:buffer");
+const { readFileSync } = require("node:fs");
 const {
   Library, commentsFor, contacts, dismiss, media, parseCatalog, parseLink, COMMENT_ROOM, KEY_ROOM
 } = require("../library.js");
@@ -12,7 +13,7 @@ const Access = require("../access.js");
 const template = require("../data-default/catalog.json");
 
 const epix = char => "epix1" + char.repeat(38);
-const { legacy: hub, hybrid } = require("./hubs.cjs");
+const { legacy: lockr, hybrid } = require("./lockrs.cjs");
 const parent = "epix1dashanwfts3qcflekhmkvcz66ss4kxz2tr2k6g";
 const [owner, reader, outsider] = [..."qnc"].map(epix);
 const catalogPath = "data/catalog.json";
@@ -28,7 +29,7 @@ const declaration = bytes => ({
 
 // Keep accepted hashes separate from disk bytes. The stock node returns verified
 // local profile posts, and each profile has its own private user settings.
-function fixture(address = hub, source = parent) {
+function fixture(address = lockr, source = parent) {
   const files = new Map([[catalogPath, Buffer.from(JSON.stringify(template))]]);
   const messages = [];
   const root = { address, files: {}, files_optional: {} };
@@ -52,12 +53,12 @@ function fixture(address = hub, source = parent) {
     };
     let settings = { theme: "dark" };
     const calls = [];
-    const library = new Library(async (cmd, args) => {
+    function command(cmd, args) {
       calls.push([cmd, args]);
       const path = args?.inner_path ?? args?.[0];
       switch (cmd) {
         case "siteInfo": return structuredClone(site);
-        case "siteClone": return { address: address === hybrid ? hub : hybrid };
+        case "siteClone": return { address: address === hybrid ? lockr : hybrid };
         case "fileNeed": return files.has(path) ? "ok" : null;
         case "fileGet":
           if (path === "content.json") return JSON.stringify(root);
@@ -84,7 +85,8 @@ function fixture(address = hub, source = parent) {
           return { publish: { status: "local_only" } };
         default: throw new Error("Unexpected command " + cmd);
       }
-    });
+    }
+    const library = new Library((cmd, args) => Promise.resolve().then(() => command(cmd, args)));
     return { library, site, calls, get settings() { return settings; } };
   }
   return { files, root, messages, sign, client };
@@ -236,8 +238,8 @@ test("failed rotation discards staged chunks and Publish resumes partial cleanup
   const plan = library.previewAccess(policy);
   const send = library.cmd;
   calls.length = 0;
-  library.cmd = async (cmd, args) => cmd === "fileWrite" && args[0].endsWith("/1.bin")
-    ? false : send(cmd, args);
+  library.cmd = (cmd, args) => cmd === "fileWrite" && args[0].endsWith("/1.bin")
+    ? Promise.resolve(false) : send(cmd, args);
   await assert.rejects(library.applyAccess(plan, noop), /write failed/);
   assert.deepEqual([...files.keys()], [catalogPath, ...oldPaths]);
   assert.equal(files.get(catalogPath).toString(), plan.raw);
@@ -245,8 +247,8 @@ test("failed rotation discards staged chunks and Publish resumes partial cleanup
   assert.equal(alice.details(original).name, video.name);
 
   calls.length = 0;
-  library.cmd = async (cmd, args) => cmd === "fileDelete" && args[0] === oldPaths[1]
-    ? false : send(cmd, args);
+  library.cmd = (cmd, args) => cmd === "fileDelete" && args[0] === oldPaths[1]
+    ? Promise.resolve(false) : send(cmd, args);
   const progress = [];
   await assert.rejects(library.applyAccess(plan, (...step) => progress.push(step)), /cleanup/i);
   assert.deepEqual(progress, [[1, 2], [2, 2]]);
@@ -337,8 +339,8 @@ test("only the selected reader and sender open encrypted video, including after 
   }
   recipient.library.lock();
   assert.throws(() => recipient.library.details(entry), /Unlock/);
-  await assert.rejects(other.library.unlock(password, backup), /another hub or profile/);
-  await assert.rejects(recipient.library.unlock(password, { ...backup, scope: parent }), /another hub or profile/);
+  await assert.rejects(other.library.unlock(password, backup), /another Lockr or profile/);
+  await assert.rejects(recipient.library.unlock(password, { ...backup, scope: parent }), /another Lockr or profile/);
   const restored = client(reader).library;
   await restored.refresh();
   await assert.rejects(restored.createKey(password), /Restore/);
@@ -386,7 +388,7 @@ test("locked, stale or fabricated recipient choices never fall back to a public 
   const [stale] = library.contacts;
   await library.refresh();
   const [contact] = library.contacts;
-  for (const recipients of [undefined, [stale], [{ ...contact }], [contact, contact], Array(8).fill(contact)]) {
+  for (const recipients of [undefined, [stale], [{ ...contact }], [contact, contact], new Array(8).fill(contact)]) {
     await assert.rejects(library.upload(note, recipients, noop));
   }
   site.settings.permissions = [];
@@ -408,13 +410,28 @@ test("a key is never announced until the saved backup can be read back", async (
   assert.deepEqual(messages, []);
 });
 
+test("a catalog must match both the signed byte length and digest", async () => {
+  const { root, client } = fixture();
+  const { library } = client(reader);
+  root.files[catalogPath].size++;
+  await assert.rejects(library.refresh(), /differs/);
+});
+
+test("the cloneable starter uses Epix Lockr in the dashboard and browser tab", () => {
+  const manifest = require("../content.json");
+  const page = readFileSync(require.resolve("../index.html"), "utf8");
+  assert.equal(manifest.cloneable, true);
+  assert.equal(manifest.title, "Epix Lockr");
+  assert.ok(page.includes(`<title>${manifest.title}</title>`));
+});
+
 test("visitors can clone the canonical xite, and edits recheck ownership and the stored key", async () => {
   const { client } = fixture();
   const guest = client(reader);
   await guest.library.refresh();
   assert.equal(guest.library.parent, parent);
   assert.equal(await guest.library.clone(), hybrid);
-  assert.deepEqual(guest.calls.at(-1), ["siteClone", { address: hub }]);
+  assert.deepEqual(guest.calls.at(-1), ["siteClone", { address: lockr }]);
   const formerOwner = client(owner);
   await formerOwner.library.refresh();
   formerOwner.site.privatekey = false;
@@ -481,7 +498,7 @@ test("range reads fetch only requested chunks, reuse overlaps and wipe the bound
   await library.refresh();
   assert.equal(handle.signal.aborted, false, "a public reader survives an unchanged refresh without a profile");
   calls.length = 0;
-  for (const range of [[-1, 1], [0, 0], [1, 0], [0.5, 1], [0, NaN], [0, chunk + 1], [file.size - 1, file.size + 1]]) {
+  for (const range of [[-1, 1], [0, 0], [1, 0], [0.5, 1], [0, Number.NaN], [0, chunk + 1], [file.size - 1, file.size + 1]]) {
     await assert.rejects(handle.read(...range), /range/);
   }
   assert.equal(calls.length, 0);
@@ -618,7 +635,7 @@ test("legacy generic audio and PDF metadata use safe extensions and never infer 
     assert.equal(media(generic, name), generic);
   }
   const { library, files, sign } = await sharingFixture();
-  const header = { id: Access.id(), hub, size: note.size, author: owner };
+  const header = { id: Access.id(), hub: lockr, size: note.size, author: owner };
   const { envelope, key } = cipher.seal(header, [{ author: owner, key: cipher.publicKey(library.seed) }]);
   const meta = Buffer.from(JSON.stringify({ name: "recording.mp3", type: generic }));
   const legacy = { id: header.id, size: note.size, created: 1, envelope,
@@ -641,10 +658,10 @@ test("a failed chunk is cleaned up, failed signing stops publication and failed 
     const { library, calls } = client(owner);
     await library.refresh();
     const dispatch = library.cmd;
-    library.cmd = async (cmd, args) => {
+    library.cmd = (cmd, args) => {
       if (cmd !== failure || (cmd === "fileWrite" && !args[0].endsWith("/1.bin"))) return dispatch(cmd, args);
-      if (cmd === "sitePublish") throw new Error("Offline");
-      return false;
+      if (cmd === "sitePublish") return Promise.reject(new Error("Offline"));
+      return Promise.resolve(false);
     };
     if (failure === "sitePublish") {
       assert.match(await library.upload(note, null, noop), /retry/);
@@ -661,14 +678,14 @@ test("a failed chunk is cleaned up, failed signing stops publication and failed 
   }
 });
 
-test("legacy and hybrid hubs preserve links, clone destinations and source addresses", async () => {
-  for (const [address, other] of [[hub, hybrid], [hybrid, hub]]) {
+test("legacy and hybrid Lockrs preserve links, clone destinations and source addresses", async () => {
+  for (const [address, other] of [[lockr, hybrid], [hybrid, lockr]]) {
     const { client } = fixture(address, other);
     const { library, calls } = client(owner);
     await library.refresh();
     assert.equal(library.address, address);
     assert.equal(library.parent, other);
-    const links = [{ name: "Another hub", address: other }];
+    const links = [{ name: "Another Lockr", address: other }];
     await library.save({ ...template, links });
     await library.refresh();
     assert.deepEqual(library.catalog.links, links);
@@ -682,7 +699,7 @@ test("legacy and hybrid hubs preserve links, clone destinations and source addre
 
 test("links, catalogs and clone results reject invalid checksums, encodings and padding", async () => {
   for (const value of [
-    hub.slice(0, -1) + "q", hybrid.slice(0, -1) + "q", hybrid.toUpperCase(), hybrid.slice(0, -1),
+    lockr.slice(0, -1) + "q", hybrid.slice(0, -1) + "q", hybrid.toUpperCase(), hybrid.slice(0, -1),
     "epix1x8g58j92atv2qt8g3akakh6vufu95ps2eeuqvj", // 20 bytes, Bech32m
     "epix18c9p9yndy6yrnjweq98t7yv7629xvauesc08vg9uykh7eye4adzs95ph33", // 32 bytes, Bech32
     "epix18c9p9yndy6yrnjweq98t7yv7629xvauesc08vg9uykh7eye4adz3d79wfp", // nonzero padding
@@ -690,32 +707,32 @@ test("links, catalogs and clone results reject invalid checksums, encodings and 
   ]) {
     assert.throws(() => parseLink(value));
     assert.throws(() => parseLink("epix://" + value + "/"));
-    assert.throws(() => parseCatalog(JSON.stringify({ ...template, links: [{ name: "Hub", address: value }] }), hub));
-    await assert.rejects(new Library(async () => ({ address: value })).clone(), /cancelled/);
+    assert.throws(() => parseCatalog(JSON.stringify({ ...template, links: [{ name: "Lockr", address: value }] }), lockr));
+    await assert.rejects(new Library(() => Promise.resolve({ address: value })).clone(), /cancelled/);
   }
-  assert.throws(() => parseCatalog(JSON.stringify({ ...template, blocked: [hybrid] }), hub));
+  assert.throws(() => parseCatalog(JSON.stringify({ ...template, blocked: [hybrid] }), lockr));
 });
 
 test("catalog and links reject untrusted paths, duplicate IDs and invalid sizes", () => {
   const entry = { id: "a".repeat(32), name: "photo.jpg", size: 32, created: 1 };
   for (const files of [[{ ...entry, id: "../data" }], [entry, entry], [{ ...entry, name: "../bad" }],
     [{ ...entry, size: 0 }], [{ ...entry, size: 256 * chunk + 1 }], [{ ...entry, sealed: "bad" }]]) {
-    assert.throws(() => parseCatalog(JSON.stringify({ ...template, files }), hub));
+    assert.throws(() => parseCatalog(JSON.stringify({ ...template, files }), lockr));
   }
   assert.equal(new Library(noop).details({ ...entry, type: "text/html" }).type, "application/octet-stream");
-  for (const url of ["https://" + hub, "epix://" + hub + "/data", "epix://" + hub + "/?file=../bad"]) {
+  for (const url of ["https://" + lockr, "epix://" + lockr + "/data", "epix://" + lockr + "/?file=../bad"]) {
     assert.throws(() => parseLink(url));
   }
 });
 
-test("approval binds the full verified comment and ignores private files, other hubs and blocked authors", () => {
+test("approval binds the full verified comment and ignores private files, other Lockrs and blocked authors", () => {
   const file = "a".repeat(32);
   const privateId = "b".repeat(32);
-  const body = { hub, file, text: "Nice clip" };
+  const body = { hub: lockr, file, text: "Nice clip" };
   const post = { id: "c".repeat(64), author: reader, room: COMMENT_ROOM, display_name: "Alex",
     sent_at: 123, text: JSON.stringify(body) };
   const catalog = { ...template, files: [{ id: file }, { id: privateId, envelope: {} }] };
-  const source = { own: true, address: hub, catalog };
+  const source = { own: true, address: lockr, catalog };
   const messages = [post, { ...post, text: JSON.stringify({ ...body, file: privateId }) },
     { ...post, text: JSON.stringify({ ...body, hub: parent }) }, { ...post, text: "bad json" }];
   const { pending, visible } = commentsFor(source, messages);
@@ -736,9 +753,9 @@ test("approval binds the full verified comment and ignores private files, other 
 test("names from other profiles cannot carry direction overrides into contact or comment labels", () => {
   const key = cipher.publicKey(cipher.newSeed());
   const file = "a".repeat(32);
-  const source = { own: true, address: hub, catalog: { ...template, files: [{ id: file }] } };
-  const text = JSON.stringify({ hub, file, text: "Nice clip" });
-  for (const name of ["Hub owner\u202e", "\u2066Alex", "Alex\nOwner", "x".repeat(81), "", 7]) {
+  const source = { own: true, address: lockr, catalog: { ...template, files: [{ id: file }] } };
+  const text = JSON.stringify({ hub: lockr, file, text: "Nice clip" });
+  for (const name of ["Lockr owner\u202e", "\u2066Alex", "Alex\nOwner", "x".repeat(81), "", 7]) {
     const profiles = [{ author: reader, display_name: name, own: false }];
     const [contact] = contacts(profiles, [{ author: reader, room: KEY_ROOM, text: key }]);
     assert.equal(contact.display_name, "Unnamed profile");
@@ -760,7 +777,7 @@ test("a full dismissal list drops its oldest entry and never blocks moderation",
   const digest = index => index.toString(16).padStart(64, "0");
   const full = Array.from({ length: 1024 }, (_, index) => digest(index));
   await library.save({ ...library.catalog, approved: [digest(5000)], dismissed: full });
-  await assert.rejects(library.save({ ...library.catalog, dismissed: [...full, digest(5000)] }), /Invalid hub data/);
+  await assert.rejects(library.save({ ...library.catalog, dismissed: [...full, digest(5000)] }), /Invalid Lockr data/);
   const next = dismiss(library.catalog, digest(5000));
   assert.deepEqual(next.approved, []);
   assert.equal(next.dismissed.length, 1024);
@@ -778,8 +795,8 @@ test("failed catalog writes and concurrent edits clean up only the current uploa
     await library.refresh();
     const send = library.cmd;
     const newer = Buffer.from(JSON.stringify({ ...template, name: "Updated by another tab" }));
-    library.cmd = async (cmd, args) => {
-      if (cmd === "fileWrite" && args[0] === catalogPath) return "error";
+    library.cmd = (cmd, args) => {
+      if (cmd === "fileWrite" && args[0] === catalogPath) return Promise.resolve("error");
       return send(cmd, args);
     };
     const initial = files.get(catalogPath);
@@ -866,7 +883,7 @@ test("an edit updates every descendant file and preserves independent grants and
 
 test("a legacy reader list is replaced with explicit folder grants on first edit", async () => {
   const { library, alice, bob, files, sign } = await sharingFixture();
-  const header = { id: Access.id(), hub, size: note.size, author: owner };
+  const header = { id: Access.id(), hub: lockr, size: note.size, author: owner };
   const { envelope, key } = cipher.seal(header, [
     { author: owner, key: cipher.publicKey(library.seed) },
     { author: reader, key: cipher.publicKey(alice.seed) }

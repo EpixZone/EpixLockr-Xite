@@ -18,9 +18,20 @@ const Access = (() => {
       keys.every(key => Object.hasOwn(value, key)));
   }
 
+  // Reject C0 controls, DEL, and bidirectional formatting and isolate controls.
+  function validLabel(value, limit) {
+    if (typeof value !== "string" || value.length > limit || !value.trim()) return false;
+    for (const character of value) {
+      const code = character.codePointAt(0);
+      if (code < 0x20 || code === 0x7f) return false;
+      if (code >= 0x202a && code <= 0x202e) return false;
+      if (code >= 0x2066 && code <= 0x2069) return false;
+    }
+    return true;
+  }
+
   function name(value) {
-    check(typeof value === "string" && value.trim() && value.length <= 60 &&
-      ![".", ".."].includes(value.trim()) && !/[\\/\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/u.test(value),
+    check(validLabel(value, 60) && ![".", ".."].includes(value.trim()) && !/[\\/]/u.test(value),
       "Choose a valid group or folder name of up to 60 characters.");
   }
 
@@ -105,7 +116,7 @@ const Access = (() => {
       }
       limit(recipients.size);
     }
-    return [...recipients].sort();
+    return [...recipients].sort((a, b) => a.localeCompare(b, "en"));
   }
 
   function inspect(policy) {
@@ -179,7 +190,7 @@ const Access = (() => {
 
   const people = (policy, grant) => effective(index(policy), grant);
   const path = (policy, folderId) => route(index(policy), folderId);
-  return { empty, id, validate, resolve, people, path, changes, pin };
+  return { empty, id, validLabel, validate, resolve, people, path, changes, pin };
 })();
 
 if (typeof module !== "undefined") module.exports = Access;

@@ -1,4 +1,4 @@
-// Runs entirely in the hub page. The caller verifies the signed hub
+// Runs entirely in the Lockr page. The caller verifies the signed Lockr
 // catalog and local-profile key announcements before supplying their data.
 import { ml_kem768_x25519 as xwing } from "@noble/post-quantum/hybrid.js";
 import { xchacha20poly1305 as aead } from "@noble/ciphers/chacha.js";
@@ -19,9 +19,9 @@ export const OVERHEAD = NONCE + aead.tagLength;
 const BOX = xwing.lengths.cipherText + KEY + OVERHEAD;
 const profileAddress = value => typeof value === "string" && /^epix1[023456789acdefghjklmnpqrstuvwxyz]{38}$/.test(value);
 
-// Hub addresses are canonical signed fields. Keep the original spelling in
+// Lockr addresses are canonical signed fields. Keep the original spelling in
 // links, catalogs and authenticated headers. Local profiles stay 20 bytes.
-export function isHubAddress(value) {
+export function isLockrAddress(value) {
   if (typeof value !== "string" || (value.length !== 43 && value.length !== 63) ||
       !value.startsWith("epix1") || value !== value.toLowerCase()) return false;
   const legacy = value.length === 43;
@@ -41,11 +41,11 @@ function fields(value, expected) {
     Object.keys(value).length === expected.length && expected.every(k => Object.hasOwn(value, k));
 }
 
-// Policy documents can exceed the argument limit for a single fromCharCode.
+// Policy documents can exceed the argument limit for a single fromCodePoint.
 function encode(bytes) {
   let raw = "";
   for (let i = 0; i < bytes.length; i += 8192) {
-    raw += String.fromCharCode(...bytes.subarray(i, i + 8192));
+    raw += String.fromCodePoint(...bytes.subarray(i, i + 8192));
   }
   return btoa(raw);
 }
@@ -55,7 +55,7 @@ function decode(value, max, min = max) {
   const raw = atob(value);
   check(raw.length >= min && raw.length <= max && btoa(raw) === value, "Invalid base64 data.");
   const bytes = new Uint8Array(raw.length);
-  for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+  for (let i = 0; i < raw.length; i++) bytes[i] = raw.codePointAt(i);
   return bytes;
 }
 
@@ -177,8 +177,9 @@ export function openAccess(seed, scope, sealed) {
   }
 }
 
+// The signed format calls the Lockr address "hub" in both envelope versions.
 function header({ kind, hub, id, size, author }) {
-  check((kind === V1 || kind === V2) && isHubAddress(hub) && profileAddress(author));
+  check((kind === V1 || kind === V2) && isLockrAddress(hub) && profileAddress(author));
   check(typeof id === "string" && /^[0-9a-f]{32}$/.test(id));
   check(Number.isSafeInteger(size) && size > 0 && size <= MAX_SIZE);
   return [kind, hub, id, size, author];

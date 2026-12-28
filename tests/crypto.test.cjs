@@ -8,9 +8,9 @@ const vm = require("node:vm");
 const FileCrypto = require("../vendor/crypto.js");
 
 const epix = char => "epix1" + char.repeat(38);
-const { legacy: hub, hybrid } = require("./hubs.cjs");
+const { legacy: lockr, hybrid } = require("./lockrs.cjs");
 const author = epix("q");
-const header = { hub, author, id: "ab".repeat(16), size: 4 };
+const header = { hub: lockr, author, id: "ab".repeat(16), size: 4 };
 const chunk = 1024 * 1024;
 const bytes = Uint8Array.of(0, 1, 254, 255);
 
@@ -144,8 +144,8 @@ test("self-only encrypted metadata, full-sized chunks and a short final chunk", 
 });
 
 test("v1 envelopes and chunks match the pre-v2 wire format", () => {
-  // The original bundle at a65ae6b produced these bytes for the legacy Files
-  // starter. The hub itself is authenticated, so the test needs a real address.
+  // The original bundle at a65ae6b produced these bytes for the legacy
+  // starter. The Lockr address is authenticated, so use the same one here.
   const source = readFileSync(require.resolve("../vendor/crypto.js"), "utf8");
   let next = 0;
   const frame = { btoa, atob, TextEncoder, crypto: { getRandomValues(data) {
@@ -164,7 +164,7 @@ test("v1 envelopes and chunks match the pre-v2 wire format", () => {
   assert.deepEqual(FileCrypto.decrypt(sent.envelope, key, 0, existing), bytes);
 });
 
-test("both envelope versions bind the complete hybrid hub and retain profile-only author and recipient fields", () => {
+test("both envelope versions bind the complete hybrid Lockr address and retain profile-only author and recipient fields", () => {
   const alice = person("q"), bob = person("r");
   for (const seal of [FileCrypto.seal, FileCrypto.sealV2]) {
     const { envelope, key } = seal({ ...header, hub: hybrid }, [alice.contact, bob.contact]);
@@ -172,7 +172,7 @@ test("both envelope versions bind the complete hybrid hub and retain profile-onl
     const data = FileCrypto.encrypt(envelope, key, 0, bytes);
     const reader = FileCrypto.recover(envelope, bob.contact.author, bob.seed);
     assert.deepEqual(FileCrypto.decrypt(envelope, reader, 0, data), bytes);
-    const moved = { ...envelope, hub };
+    const moved = { ...envelope, hub: lockr };
     assert.throws(() => FileCrypto.recover(moved, author, alice.seed));
     assert.throws(() => FileCrypto.decrypt(moved, reader, 0, data));
     assert.throws(() => FileCrypto.validateEnvelope({ ...envelope, author: hybrid }));
@@ -222,7 +222,7 @@ test("v2 adds a recipient without touching metadata, chunks or the previous enve
 test("only the owner's seed can read the scoped group and folder policy", () => {
   const owner = person("q");
   const member = person("z");
-  const scope = JSON.stringify(["epix-files/1", hub, author]);
+  const scope = JSON.stringify(["epix-files/1", lockr, author]);
   const policy = { folders: ["私有"], groups: [{ name: "Wildlife team", members: [member.contact] }] };
   const sealed = FileCrypto.sealAccess(owner.seed, scope, policy);
   const persisted = JSON.stringify(sealed);
@@ -243,17 +243,17 @@ test("the encrypted policy limit counts UTF-8 bytes and bounds imported cipherte
   const seed = FileCrypto.newSeed();
   const limit = 512 * 1024;
   const policy = { name: "a".repeat(limit - Buffer.byteLength(JSON.stringify({ name: "" }))) };
-  const sealed = FileCrypto.sealAccess(seed, hub, policy);
+  const sealed = FileCrypto.sealAccess(seed, lockr, policy);
   assert.equal(sealed.data.length, 699104);
-  assert.deepEqual(FileCrypto.openAccess(seed, hub, sealed), policy);
-  assert.throws(() => FileCrypto.sealAccess(seed, hub, { name: policy.name.slice(1) + "é" }));
-  assert.throws(() => FileCrypto.openAccess(seed, hub, { ...sealed, data: sealed.data + "AAAA" }));
+  assert.deepEqual(FileCrypto.openAccess(seed, lockr, sealed), policy);
+  assert.throws(() => FileCrypto.sealAccess(seed, lockr, { name: policy.name.slice(1) + "é" }));
+  assert.throws(() => FileCrypto.openAccess(seed, lockr, { ...sealed, data: sealed.data + "AAAA" }));
 });
 
 test("encrypted key backups bind the passphrase, scope and exact seed", async () => {
   const seed = FileCrypto.newSeed();
   const password = "enough words for this test";
-  const scope = hub + "/" + author;
+  const scope = lockr + "/" + author;
   const locked = await FileCrypto.lock(seed, password, scope);
   const encoded = JSON.stringify(locked);
   assert.ok(!encoded.includes(seed) && !encoded.includes(password));

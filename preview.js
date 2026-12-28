@@ -10,10 +10,10 @@ const FilePreview = (() => {
     // A hybrid address fills the entire DNS label. Only legacy content
     // hosts carry the node's "epix-" prefix.
     const local = /^(?:epix-(epix1[a-z0-9]{38})|(epix1[a-z0-9]{58}))\.localhost$/.exec(location.hostname);
-    const isolated = (local && FileCrypto.isHubAddress(local[1] || local[2])) ||
+    const isolated = (local && FileCrypto.isLockrAddress(local[1] || local[2])) ||
       /^[a-z0-9-]+\.content\.epix$/.test(location.hostname);
     if (!isolated || !isSecureContext || self.origin !== location.origin || !navigator.serviceWorker) {
-      throw new Error("Streaming needs an isolated EpixNet browser tab. Open this hub on your local node.");
+      throw new Error("Streaming needs an isolated EpixNet browser tab. Open this Lockr on your local node.");
     }
     const workers = navigator.serviceWorker;
     await workers.register(script, { updateViaCache: "none" });
@@ -23,7 +23,7 @@ const FilePreview = (() => {
         clearTimeout(timer);
         workers.removeEventListener("controllerchange", finish);
         if (workers.controller?.scriptURL === script.href) resolve();
-        else reject(new Error("Could not start streaming. Reopen this hub and try again."));
+        else reject(new Error("Could not start streaming. Reopen this Lockr and try again."));
       }
       const timer = setTimeout(finish, 10000);
       workers.addEventListener("controllerchange", finish);
@@ -42,6 +42,20 @@ const FilePreview = (() => {
     return 0;
   }
 
+  // A paused player can stay buffered for longer than a worker request.
+  // Poll only while playback is ahead, and stop as soon as the request ends.
+  async function waitForPlayback(player, port, closed) {
+    let nextPing = performance.now() + 15000;
+    while (bufferedAhead(player) > 20) {
+      await new Promise(resolve => setTimeout(resolve, 250));
+      if (closed()) return;
+      if (performance.now() >= nextPing) {
+        port.postMessage("buffered");
+        nextPing = performance.now() + 15000;
+      }
+    }
+  }
+
   async function answer(event) {
     if (event.data?.channel !== CHANNEL || event.origin !== location.origin ||
         event.source !== navigator.serviceWorker.controller || event.source?.scriptURL !== script.href) return;
@@ -49,6 +63,7 @@ const FilePreview = (() => {
     if (!port) return;
     const active = current;
     let cancelled = false;
+    const closed = () => cancelled || current !== active;
     port.onmessage = () => { cancelled = true; };
     try {
       if (!active || event.data.token !== active.token) return port.postMessage(null);
@@ -56,27 +71,17 @@ const FilePreview = (() => {
       const { range } = event.data;
       if (!range) return port.postMessage({ size: reader.size, type });
       const { start, end, first } = range;
-      if (!first && player instanceof HTMLMediaElement) {
-        let nextPing = performance.now() + 15000;
-        while (current === active && !cancelled && bufferedAhead(player) > 20) {
-          await new Promise(resolve => setTimeout(resolve, 250));
-          // The user can keep the player paused longer than a node request.
-          if (performance.now() >= nextPing) {
-            port.postMessage("buffered");
-            nextPing = performance.now() + 15000;
-          }
-        }
-      }
-      if (cancelled || current !== active) return port.postMessage(null);
+      if (!first && player instanceof HTMLMediaElement) await waitForPlayback(player, port, closed);
+      if (closed()) return port.postMessage(null);
       const bytes = await reader.read(start, end);
-      if (cancelled || current !== active) {
+      if (closed()) {
         bytes.fill(0);
         return port.postMessage(null);
       }
       port.postMessage(bytes, [bytes.buffer]);
     } catch (error) {
       port.postMessage(null);
-      if (!cancelled && active && active === current) active.fail(error);
+      if (active && !closed()) active.fail(error);
     } finally {
       port.close();
     }
@@ -89,13 +94,14 @@ const FilePreview = (() => {
     current?.reader.close();
   }
 
-  function open(hub, entry, details, container) {
+  function open(lockr, entry, details, container) {
     close();
-    const reader = hub.openReader(entry);
+    const reader = lockr.openReader(entry);
     const { type, name } = details;
     const pdf = type === "application/pdf";
     const image = type.startsWith("image/");
-    const player = document.createElement(pdf ? "div" : image ? "img" : type.startsWith("audio/") ? "audio" : "video");
+    const elements = { application: "div", image: "img", audio: "audio", video: "video" };
+    const player = document.createElement(elements[type.split("/")[0]]);
     const info = document.createElement("small");
     info.setAttribute("role", "status");
     info.textContent = pdf ? "Opening the first page…" : "Opening preview…";

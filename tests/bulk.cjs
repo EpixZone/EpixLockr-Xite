@@ -10,7 +10,7 @@ const template = require("../data-default/catalog.json");
 
 const count = 2000;
 const catalogPath = "data/catalog.json";
-const { hybrid: hub } = require("./hubs.cjs");
+const { hybrid: lockr } = require("./lockrs.cjs");
 const [owner, reader] = [..."qn"].map(letter => "epix1" + letter.repeat(38));
 const ownerSeed = cipher.newSeed(), readerSeed = cipher.newSeed();
 const pathFor = id => "data/objects/" + id + "/0.bin";
@@ -34,7 +34,7 @@ function snapshot() {
     const id = Access.id();
     const data = bodyFor(id);
     const size = data.length;
-    const { envelope, key } = cipher.sealV2({ hub, id, size, author: owner }, recipients);
+    const { envelope, key } = cipher.sealV2({ hub: lockr, id, size, author: owner }, recipients);
     const metadata = Buffer.from(JSON.stringify({ name: nameFor(id), type: "application/octet-stream" }));
     const sealed = Buffer.from(cipher.encrypt(envelope, key, -1, metadata)).toString("base64");
     chunks.set(pathFor(id), Buffer.from(cipher.encrypt(envelope, key, 0, data)));
@@ -42,20 +42,20 @@ function snapshot() {
     files.push({ id, size, created: Date.now(), envelope, sealed });
     policy.files.push({ id, folder: null, groups: [group.id], people: [] });
   }
-  const scope = JSON.stringify(["epix-files/1", hub, owner]);
+  const scope = JSON.stringify(["epix-files/1", lockr, owner]);
   const access = cipher.sealAccess(ownerSeed, scope, policy);
   return { chunks, raw: Buffer.from(JSON.stringify({ ...template, files, access })) };
 }
 
 function fixture({ chunks, raw }) {
-  const root = { address: hub, files: { [catalogPath]: declaration(raw) }, files_optional: {} };
+  const root = { address: lockr, files: { [catalogPath]: declaration(raw) }, files_optional: {} };
   for (const [path, data] of chunks) root.files_optional[path] = declaration(data);
   const events = [];
   const key = cipher.publicKey(readerSeed);
-  const library = new Library(async (command, args) => {
+  function dispatch(command, args) {
     const path = args?.inner_path ?? args?.[0];
     switch (command) {
-      case "siteInfo": return { content: { address: hub }, privatekey: true,
+      case "siteInfo": return { content: { address: lockr }, privatekey: true,
         settings: { own: true, permissions: ["LOCAL_PROFILE"] } };
       case "userGetSettings": return {};
       case "localProfileList": return {
@@ -82,7 +82,8 @@ function fixture({ chunks, raw }) {
         return "ok";
       default: throw new Error("Unexpected command during bulk grant: " + command);
     }
-  });
+  }
+  const library = new Library((cmd, args) => Promise.resolve().then(() => dispatch(cmd, args)));
   return { library, events, root, get raw() { return raw; } };
 }
 

@@ -1,19 +1,21 @@
-# Epix Files
+# Epix Lockr
 
-A standalone file and video xite for [EpixNet](https://github.com/EpixZone/EpixNet).
-Every hub is a complete xite. Its owner can change the code, publish files,
-curate links and moderate comments. Cloning a hub creates an independent
-address, signing key and empty library. The original hub can go offline.
+Epix Lockr is a standalone [EpixNet](https://github.com/EpixZone/EpixNet)
+xite for storing and sharing files. Anyone can clone a Lockr to get their
+own address, signing key and empty library. You control the code, uploads,
+sharing, recommendations and comments in your Lockr. It keeps working
+even if the original Lockr goes offline.
 
-Epix Files supports both 43-character legacy Xite addresses (Bech32)
+Epix Lockr supports both 43-character legacy Xite addresses (Bech32)
 and 63-character hybrid Xite addresses (Bech32m). Use the complete address
-in hub links. Local profile and recipient addresses stay 43 characters.
+in Lockr links. Local profile and recipient addresses stay 43 characters.
 
-## Get your own hub
+## Create your Lockr
 
-If someone already hosts the xite, open its address in EpixNet. Choose
-**Clone** or **Clone to get started** and confirm **Create xite** in the
-wrapper. You can also clone from the EpixNet sidebar.
+Open an existing Lockr in EpixNet. Choose **Clone** or **Clone to get
+started**, then confirm **Create xite** in the EpixNet wrapper. To create
+another Lockr from one you own, choose **Clone this Lockr**. You can also
+clone from the EpixNet sidebar.
 
 For an offline starter, import a signed ZIP from `dist/`. If you cloned
 the Git repository, [build a starter](#develop-and-distribute) first.
@@ -24,29 +26,31 @@ With your node stopped, run these commands from this project using the
 same data directory as your normal node.
 
 ```sh
-epix-server importBundle dist/epix1x8g58j92atv2qt8g3akakh6vufu95ps2v9vvfs.zip
-epix-server siteVerify epix1x8g58j92atv2qt8g3akakh6vufu95ps2v9vvfs
+epix-server importBundle dist/epix1pr93hfyxkxqs09y5z7w0j8wpya99vfaqgwus93.zip
+epix-server siteVerify epix1pr93hfyxkxqs09y5z7w0j8wpya99vfaqgwus93
 ```
 
 If your node uses a custom data directory, add `--data-dir /path/to/profile`
-before each action. Restart the node, open the [local starter](http://127.0.0.1:42222/epix1x8g58j92atv2qt8g3akakh6vufu95ps2v9vvfs/)
-or select **Epix Files** on the dashboard. Adjust the port if needed.
+before each action. Restart the node, open the [local starter](http://127.0.0.1:42222/epix1pr93hfyxkxqs09y5z7w0j8wpya99vfaqgwus93/)
+or select **Epix Lockr** on the dashboard. Adjust the port if needed.
 Choose **Clone to get started**. The ZIP contains only public files.
 The starter's signing key was discarded. Your node keeps the signing key
 for your clone. Back up your private node profile securely.
 
-## Use the xite
+## Use your Lockr
 
-- **Manage hub** sets the name and whether approved comments appear.
-  Choose **Upload** to add a public or encrypted file. Only the hub owner
-  can upload or remove files. Public files require no profile to browse.
-- **Share hub** copies the xite address. **Share** in the file dialog
-  gives you a direct link in the form `epix://<address>/?file=<id>`.
-  **Discover hubs** lists the source of a clone and the owner's public
-  recommendations. Use **Add hub** or **Unlist** to curate them.
+- Open **Manage Lockr** to rename **My Lockr** and choose whether to show
+  approved comments. Choose **Upload** to add a public or encrypted file.
+  Only the Lockr owner can upload or remove files. Anyone can browse
+  public files without a profile.
+- Choose **Share Lockr**, then **Copy link** to copy the Lockr address.
+  **Share** in the file dialog gives you a direct link in the form
+  `epix://<address>/?file=<id>`.
+- **Discover Lockrs** lists the source of a clone and the owner's public
+  recommendations. Use **Add Lockr** or **Unlist** to curate them.
   **Open link** accepts a bare address or a shared link.
 - **Refresh** rereads the local node's synced files. Check the EpixNet
-  publishing notification for peer delivery. Use **Manage hub** and
+  publishing notification for peer delivery. Use **Manage Lockr** and
   **Publish again** to retry. Keep a node with all file chunks online.
   A signed catalog alone cannot supply missing files.
 - **Open** or **Unlock** offers previews and downloads. The node may ask
@@ -55,8 +59,8 @@ for your clone. Back up your private node profile securely.
 - **Moderation** lets the owner approve, dismiss or hide comments, block
   authors and unblock them. Only public files accept comments. A signed
   comment is public immediately, even while waiting for approval. Moderation
-  controls how the hub displays it. An approval binds the comment text,
-  author, display name, timestamp, hub, room and message ID.
+  controls how the Lockr displays it. An approval binds the comment text,
+  author, display name, timestamp, Lockr address, room and message ID.
 
 ## Play or preview a file
 
@@ -73,7 +77,7 @@ Existing encrypted files can use these previews without a new upload.
 | PDF | The local viewer requests byte ranges for the selected page. Document structure can require chunks throughout the file. |
 
 Audio, video and images use the browser's built-in decoders. They require
-service workers on the hub's isolated, secure content origin. Use the local
+service workers on the Lockr's isolated, secure content origin. Use the local
 EpixNet node if the browser blocks streaming. Codec support varies. PDF
 pages render locally with PDF.js. Scripts, interactive forms and links are
 disabled. Some specialized scans and fonts may require a separate viewer.
@@ -88,14 +92,14 @@ for the whole document. A file smaller than one chunk decrypts in full.
 
 ## Share an encrypted file
 
-1. The owner and readers open the **same hub**. Each chooses **Create
+1. The owner and readers open the **same Lockr**. Each chooses **Create
    profile**, grants `LOCAL_PROFILE`, saves a public display name and
    chooses **Enable encryption**. An xID is optional. A different clone
    has different profiles and keys.
 2. Use a unique passphrase of at least 14 characters. Choose **Back up
    key**. Save the encrypted backup and passphrase separately. The file key
    is independent of your EpixNet master seed. To restore it, recover the
-   same EpixNet identity on the original hub, then use **Restore key**.
+   same EpixNet identity on the original Lockr, then use **Restore key**.
 3. The public key is announced in a signed post. If the owner cannot see
    it, wait for sync, use **Announce key** again and refresh. Local profile
    history and the number of profiles returned by the node are bounded.
@@ -114,7 +118,7 @@ The owner can grant read access to people, groups or both. Only the owner
 can upload, organize, moderate or change permissions.
 
 1. In **Groups**, choose **New group**, name it and select members.
-   Each group supports up to seven members with file keys on this hub.
+   Each group supports up to seven members with file keys on this Lockr.
    Choose **Review changes**, then **Apply changes**. You can also create an empty group.
 2. In **Folders**, choose **New folder**. Select a group or individual
    readers. Folders can be nested up to eight levels, and access flows
@@ -124,7 +128,7 @@ can upload, organize, moderate or change permissions.
    the destination folder. You can also grant direct access on the file.
    A file can have up to seven distinct readers in addition to its owner,
    counting all direct, group and inherited grants together.
-4. Use **Edit group** to change membership across the hub. Open a folder
+4. Use **Edit group** to change membership across the Lockr. Open a folder
    and choose **Manage access** to change readers, rename it or move it.
    Check the list of affected files and people before applying. Removing
    someone from a group leaves their direct access and other grants intact.
@@ -171,7 +175,7 @@ does not save a checkpoint.
 After file processing, the xite disables cancellation to finish saving
 and signing. Cleanup has its own progress bar. Publishing waits for a
 response from the local node. Check the EpixNet notification for delivery
-and use **Manage hub** then **Publish again** to retry.
+and use **Manage Lockr** then **Publish again** to retry.
 
 The main library displays 40 files at a time. After unlocking, encrypted
 names appear in batches, so search results and shared folders can fill
@@ -179,7 +183,7 @@ in while the xite reads names.
 
 ## Security
 
-Only unlock keys on a hub you trust. The hub's JavaScript handles the
+Only unlock keys on a Lockr you trust. The Lockr's JavaScript handles the
 passphrase, unlocked keys and plaintext. The app stores a passphrase-encrypted
 key in the node's private per-xite user settings. The xite publishes the
 public key, ciphertext, sender, exact size and number of key copies.
@@ -189,7 +193,7 @@ Group and folder settings are encrypted separately for the owner.
 
 [X-Wing](https://datatracker.ietf.org/doc/draft-connolly-cfrg-xwing-kem/)
 combines ML-KEM-768 and X25519 for file key exchange. The app uses
-XChaCha20-Poly1305 for authenticated encryption. A new hybrid hub requires
+XChaCha20-Poly1305 for authenticated encryption. A new hybrid Lockr requires
 both secp256k1 and ML-DSA-65 signatures on its root.
 This implementation has no independent security audit or forward secrecy.
 See the [file format and security notes](docs/crypto.md).
@@ -198,7 +202,7 @@ See the [file format and security notes](docs/crypto.md).
 
 The HTML, CSS, frame bridge, library and vendored cryptography run locally.
 No external scripts, plugins, client patches or special server flags are
-required. Hybrid hubs need a node with native Xite address support.
+required. Hybrid Lockrs need a node with native Xite address support.
 Profiles need a node with the existing local profile commands.
 They are unavailable on public gateways.
 
@@ -209,10 +213,10 @@ are optional 1 MiB chunks, with 40 extra bytes per encrypted chunk. The
 small `version.bin` marker gives empty clones a fresh optional file list.
 The signed `data/catalog.json` holds metadata, links and moderation decisions.
 The app limits it to 8 MiB, 4,096 files and 64 recommendations. The
-private policy has a separate 512 KiB limit. **Manage hub** shows current
+private policy has a separate 512 KiB limit. **Manage Lockr** shows current
 catalog usage. Each reader needs a separate encrypted key per file, so the
 byte limit can apply well before the file limit. In the 2,000-file test
-below, the catalog grew from 4.22 MiB to 7.26 MiB after adding the first
+below, the catalog grew from 4.26 MiB to 7.30 MiB after adding the first
 reader. Adding a second reader would exceed the limit. Node storage and
 manifest limits also apply.
 
@@ -220,23 +224,24 @@ Use one editing tab at a time. Uploads write chunks, check that the
 catalog is unchanged, write the new catalog, sign and then publish.
 For access changes the xite stages all replacements, signs the new
 catalog, removes the old chunks, signs again and publishes. If cleanup
-stops, use **Publish again** in **Manage hub** to resume. A crash or
+stops, use **Publish again** in **Manage Lockr** to resume. A crash or
 signing failure can leave unsigned drafts. Inspect the files before
 signing or reverting them in EpixNet. Keep backups.
 
-To update an existing Epix Files clone, back it up first. Copy the new
+To update an existing Lockr, back it up first. Copy the new
 `index.html`, `app.js`, `access.js`, `library.js`, `frame.js`, `style.css`,
 `preview.js`, `preview-worker.js`, `pdf-viewer.js` and `vendor/` from this
-project to that xite, then sign and publish it.
-Keep its own `content.json`, `data/`, profile and keys. A new clone starts
-empty and cannot read another hub's encrypted catalog.
+project to that xite. Keep its own `content.json`, `data/`, profile and
+keys. To update the dashboard listing, edit the `title` and `description`
+in the existing `content.json`. Sign and publish the changes. A new clone
+starts empty and cannot read another Lockr's encrypted catalog.
 
 To build a new signed starter, use Python 3.9+ and a stock server binary.
 The command creates a fresh address, signs the xite, imports the public ZIP
 into a second temporary profile and checks it. Output goes to `dist/`.
 On a node that creates hybrid addresses, the build also requires both
-owner signatures on `data/users/content.json`, the hub's user directory
-rules. Clones inherit those rules. Existing hubs keep their signing policy.
+owner signatures on `data/users/content.json`, the Lockr's user directory
+rules. Clones inherit those rules. Existing Lockrs keep their signing policy.
 
 ```sh
 python3 scripts/build.py --server /path/to/epix-server
@@ -271,5 +276,5 @@ stock EpixNet checkout with its build dependencies cached. This test runs
 locally with temporary profiles and no network peers.
 
 ```sh
-python3 tests/clone.native.py dist/epix1x8g58j92atv2qt8g3akakh6vufu95ps2v9vvfs.zip --epixnet ../EpixNet
+python3 tests/clone.native.py dist/epix1pr93hfyxkxqs09y5z7w0j8wpya99vfaqgwus93.zip --epixnet ../EpixNet
 ```

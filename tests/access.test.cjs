@@ -94,7 +94,8 @@ test("a batch resolves 4096 rules without scanning the policy for each file", ()
   const view = Access.resolve(policy);
   const setupReads = reads;
   for (const [i, file] of files.entries()) {
-    const expected = i === 0 ? [alice, bob, carol, dan] : i % 2 ? [] : [alice, bob, carol];
+    const inherited = i % 2 ? [] : [alice, bob, carol];
+    const expected = i === 0 ? [...inherited, dan] : inherited;
     assert.deepEqual(view.people(file), expected);
     assert.equal(view.path(file.folder).length, i % 2 ? 0 : 2);
   }
@@ -118,7 +119,7 @@ test("pinning prunes obsolete contacts, preserves offline keys and rejects subst
   draft.groups.push({ id: hex(20), name: "Unused group", members: [readers[5]] });
   const pinned = Access.pin(draft, contacts.slice(4));
   assert.equal(Access.validate(pinned, owner), pinned);
-  assert.deepEqual(Object.keys(pinned.pins).sort(), [alice, bob, carol, eva, readers[5]]);
+  assert.deepEqual(Object.keys(pinned.pins).sort((a, b) => a.localeCompare(b, "en")), [alice, bob, carol, eva, readers[5]]);
   assert.equal(pinned.pins[alice], original.pins[alice]);
   assert.equal(pinned.pins[eva], contacts[4].fingerprint);
   assert.deepEqual(draft.pins, original.pins);

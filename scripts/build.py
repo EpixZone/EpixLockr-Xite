@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build and verify a fresh, offline Epix Files xite with stock epix-server."""
+"""Build and verify a fresh, offline Epix Lockr xite with stock epix-server."""
 
 import argparse
 import json
@@ -158,7 +158,7 @@ def main():
     output = args.output_dir.resolve()
     try:
         sources = public_sources()
-        with tempfile.TemporaryDirectory(prefix="epix-files-") as scratch:
+        with tempfile.TemporaryDirectory(prefix="epix-lockr-") as scratch:
             work = Path(scratch)
             profile = args.data_dir.resolve() if args.data_dir else work / "author"
             if profile == output or output in profile.parents or profile in output.parents:

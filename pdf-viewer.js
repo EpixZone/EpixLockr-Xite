@@ -17,7 +17,7 @@ const PdfViewer = (() => {
         script.onerror = () => {
           assets.delete(file);
           script.remove();
-          reject(new Error("Could not load the local PDF viewer. Check that this hub has synced."));
+          reject(new Error("Could not load the local PDF viewer. Check that this Lockr has synced."));
         };
         document.head.append(script);
       }));
@@ -26,7 +26,7 @@ const PdfViewer = (() => {
   }
 
   // PDF.js can merge adjacent ranges. Deliver each request in one transferable
-  // buffer while keeping every underlying read at or below the hub's limit.
+  // buffer while keeping every underlying read at or below the Lockr's limit.
   async function readRange(reader, begin, end, cancelled) {
     if (!Number.isSafeInteger(begin) || !Number.isSafeInteger(end) ||
         begin < 0 || begin >= end || end > reader.size) throw new Error("Invalid PDF byte range.");
@@ -131,7 +131,7 @@ const PdfViewer = (() => {
         worker, range, rangeChunkSize: 65536, disableAutoFetch: true, disableStream: true,
         enableXfa: false, useWasm: false, useWorkerFetch: false, disableWorkerRendering: true,
         BinaryDataFactory: class {
-          async fetch() { throw new Error("External PDF resources are disabled."); }
+          fetch() { return Promise.reject(new Error("External PDF resources are disabled.")); }
         },
         maxImageSize: 16 * MiB, canvasMaxAreaInBytes: 16 * MiB
       });

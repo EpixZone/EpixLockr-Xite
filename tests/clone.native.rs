@@ -92,7 +92,7 @@ async fn check_blank(state: &AppState, address: &str, template: &Value) {
     }
 }
 
-async fn clone_hub(state: &Arc<AppState>, source: &str) -> String {
+async fn clone_lockr(state: &Arc<AppState>, source: &str) -> String {
     let wrapper = WsSession::new_wrapper(state.clone(), Some(source.to_owned()));
     let result = CommandRegistry::with_defaults()
         .dispatch(
@@ -133,7 +133,7 @@ async fn populate(state: &Arc<AppState>, address: &str, object: &str) {
     assert!(read_json(&storage, &profile)["signs"][author].is_string());
 
     let mut catalog = read_json(&storage, CATALOG);
-    catalog["name"] = json!("Alice's hub");
+    catalog["name"] = json!("Alice's Lockr");
     // The clone must discard even opaque owner-only policy data.
     catalog["access"] = json!({"v": 1, "data": STANDARD.encode([0xab; 64])});
     catalog["files"] = json!([{
@@ -184,11 +184,11 @@ async fn main() {
     assert!(state.xite_privatekey(source).await.is_none());
     let template = state.content(source).await.unwrap();
     check_blank(&state, source, &template).await;
-    let first = clone_hub(&state, source).await;
+    let first = clone_lockr(&state, source).await;
     check_blank(&state, &first, &template).await;
     let object = format!("data/objects/{FILE_ID}/0.bin");
     populate(&state, &first, &object).await;
-    let second = clone_hub(&state, &first).await;
+    let second = clone_lockr(&state, &first).await;
     assert_ne!(&second, source);
     check_blank(&state, &second, &template).await;
     assert_eq!(state.read_file(&first, &object).await.unwrap(), CHUNK);

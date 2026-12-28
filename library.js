@@ -7,13 +7,18 @@ const Files = (() => {
   const CATALOG_LIMIT = 8 * CHUNK;
   const MAX_FILES = 4096;
   const MODERATION_LIMIT = 1024;
-  const capacityError = "This update exceeds the 8 MiB catalog or 4,096 files. Split the library across hubs or reduce sharing.";
+  const capacityError = "This update exceeds the 8 MiB catalog or 4,096 files. Split the library across Lockrs or reduce sharing.";
   const cipher = typeof FileCrypto !== "undefined" ? FileCrypto : require("./vendor/crypto.js");
   const acl = typeof Access !== "undefined" ? Access : require("./access.js");
+  const { validLabel } = acl;
+  const sealedLength = bytes => 4 * Math.ceil((bytes + cipher.OVERHEAD) / 3);
+  const ACCESS_LIMIT = sealedLength(512 * 1024);
+  const METADATA_LIMIT = sealedLength(4096);
   const CATALOG = "data/catalog.json";
+  // Keep protocol names stable so earlier keys, backups and signed posts still work.
   const KEY_ROOM = "epix-files/1/x-wing";
   const COMMENT_ROOM = "epix-files/1/comment";
-  // Local profile authors and block lists use accounts. Hub addresses are
+  // Local profile authors and block lists use accounts. Lockr addresses are
   // checked separately by the same decoder used for encrypted headers.
   const address = /^epix1[023456789acdefghjklmnpqrstuvwxyz]{38}$/;
   const fileId = /^[a-f0-9]{32}$/;
@@ -38,85 +43,92 @@ const Files = (() => {
     return mediaTypes.has(type) ? type : aliases.get(type) || "application/octet-stream";
   }
   const matches = (pattern, value) => typeof value === "string" && pattern.test(value);
-  const validText = (value, limit) => typeof value === "string" && value.trim().length > 0 &&
-    value.length <= limit && !/[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/u.test(value);
   // The node only rejects control characters in a profile name. Hold names
   // from other profiles to the rule for every other label shown here.
-  const displayName = value => validText(value, 80) ? value : "Unnamed profile";
+  const displayName = value => validLabel(value, 80) ? value : "Unnamed profile";
   const chunkPath = (id, index) => "data/objects/" + id + "/" + index + ".bin";
   const chunks = size => Math.ceil(size / CHUNK);
-  function check(ok, error = "Invalid hub data.") {
+  function check(ok, error = "Invalid Lockr data.") {
     if (!ok) throw new Error(error);
   }
   function encode(bytes) {
     let result = "";
     for (let i = 0; i < bytes.length; i += 8192) {
-      result += String.fromCharCode(...bytes.subarray(i, i + 8192));
+      result += String.fromCodePoint(...bytes.subarray(i, i + 8192));
     }
     return btoa(result);
   }
   function decode(base64) {
     check(typeof base64 === "string", "Missing file data.");
-    return Uint8Array.from(atob(base64), char => char.charCodeAt(0));
+    return Uint8Array.from(atob(base64), char => char.codePointAt(0));
   }
   function metadata(value) {
-    check(validText(value?.name, 255) && !/[\\/]/u.test(value.name), "Invalid file name.");
+    check(validLabel(value?.name, 255) && !/[\\/]/u.test(value.name), "Invalid file name.");
     return { name: value.name, type: media(value.type, value.name) };
   }
 
-  // Never accept a path or an active content type from a peer. The signed
-  // catalog supplies only IDs, sizes and short display fields.
-  function parseCatalog(raw, hub) {
-    check(typeof raw === "string" && encoder.encode(raw).length <= CATALOG_LIMIT, capacityError);
-    const catalog = JSON.parse(raw);
-    check(catalog?.version === 1 && typeof catalog.comments === "boolean");
-    check(Array.isArray(catalog.files) && catalog.files.length <= MAX_FILES, capacityError);
-    check(catalog.name === "" || validText(catalog.name, 60));
-    check(Array.isArray(catalog.links) && catalog.links.length <= 64 &&
-      catalog.links.every(item => cipher.isHubAddress(item?.address) && validText(item.name, 60)));
-    for (const key of ["approved", "dismissed", "blocked"]) {
-      const ids = catalog[key];
-      check(Array.isArray(ids) && ids.length <= MODERATION_LIMIT &&
-        ids.every(id => matches(key === "blocked" ? address : messageId, id)));
-    }
-    if (Object.hasOwn(catalog, "access")) {
-      check(catalog.access?.v === 1 && typeof catalog.access.data === "string" && catalog.access.data.length <= 699104);
-    }
-    const seen = new Set();
+  function validateEncryptedEntry(entry, lockrAddress, access) {
+    const box = cipher.validateEnvelope(entry.envelope);
+    if (box.kind === "file-v2") check(access);
+    check(box.hub === lockrAddress && box.id === entry.id && box.size === entry.size && matches(address, box.author));
+    check(typeof entry.sealed === "string" && entry.sealed.length <= METADATA_LIMIT);
+    check(!Object.hasOwn(entry, "name") && !Object.hasOwn(entry, "type"));
+  }
+
+  function registerId(ids, id) {
+    check(matches(fileId, id) && !ids.has(id));
+    ids.add(id);
+  }
+
+  // A file keeps its ID when rotated, but its chunks move to a new object.
+  // Never let cleanup target an object that is still in use.
+  function validateCatalogFiles(catalog, lockrAddress) {
+    const ids = new Set();
     const objects = new Set();
     for (const entry of catalog.files) {
-      check(matches(fileId, entry?.id) && !seen.has(entry.id));
-      seen.add(entry.id);
-      const object = entry.object ?? entry.id;
-      check(matches(fileId, object) && !objects.has(object));
-      objects.add(object);
+      registerId(ids, entry?.id);
+      registerId(objects, entry.object ?? entry.id);
       check(Number.isSafeInteger(entry.size) && entry.size > 0 && entry.size <= MAX_BYTES);
-      check(Number.isSafeInteger(entry.created) && entry.created > 0 && entry.created < 8640000000000000);
+      check(Number.isSafeInteger(entry.created) && entry.created > 0 && entry.created < 8_640_000_000_000_000);
       if (Object.hasOwn(entry, "envelope")) {
-        const box = cipher.validateEnvelope(entry.envelope);
-        if (box.kind === "file-v2") check(catalog.access);
-        check(box.hub === hub &&
-          box.id === entry.id && box.size === entry.size && matches(address, box.author) &&
-          typeof entry.sealed === "string" && entry.sealed.length <= 5516 &&
-          !Object.hasOwn(entry, "name") && !Object.hasOwn(entry, "type"));
+        validateEncryptedEntry(entry, lockrAddress, catalog.access);
       } else {
         check(!Object.hasOwn(entry, "sealed"));
         metadata(entry);
       }
     }
-    if (Object.hasOwn(catalog, "retired")) {
-      check(Array.isArray(catalog.retired) && catalog.retired.length <= MAX_FILES);
-      for (const item of catalog.retired) {
-        check(matches(fileId, item?.id) && !objects.has(item.id) && Number.isSafeInteger(item.count) &&
-          item.count > 0 && item.count <= chunks(MAX_BYTES));
-        objects.add(item.id);
-      }
+    if (!Object.hasOwn(catalog, "retired")) return;
+    check(Array.isArray(catalog.retired) && catalog.retired.length <= MAX_FILES);
+    for (const item of catalog.retired) {
+      registerId(objects, item?.id);
+      check(Number.isSafeInteger(item.count) && item.count > 0 && item.count <= chunks(MAX_BYTES));
     }
+  }
+
+  // Never accept a path or an active content type from a peer. The signed
+  // catalog supplies only IDs, sizes and short display fields.
+  function parseCatalog(raw, lockrAddress) {
+    check(typeof raw === "string" && encoder.encode(raw).length <= CATALOG_LIMIT, capacityError);
+    const catalog = JSON.parse(raw);
+    check(catalog?.version === 1 && typeof catalog.comments === "boolean");
+    check(Array.isArray(catalog.files) && catalog.files.length <= MAX_FILES, capacityError);
+    check(catalog.name === "" || validLabel(catalog.name, 60));
+    check(Array.isArray(catalog.links) && catalog.links.length <= 64 &&
+      catalog.links.every(item => cipher.isLockrAddress(item?.address) && validLabel(item.name, 60)));
+    for (const key of ["approved", "dismissed", "blocked"]) {
+      const ids = catalog[key];
+      const pattern = key === "blocked" ? address : messageId;
+      check(Array.isArray(ids) && ids.length <= MODERATION_LIMIT && ids.every(id => matches(pattern, id)));
+    }
+    if (Object.hasOwn(catalog, "access")) {
+      check(catalog.access?.v === 1 && typeof catalog.access.data === "string" && catalog.access.data.length <= ACCESS_LIMIT);
+    }
+    validateCatalogFiles(catalog, lockrAddress);
     return catalog;
   }
 
-  function commentsFor(hub, messages) {
-    const { comments, blocked, dismissed, approved, files } = hub.catalog;
+  function commentsFor(lockr, messages) {
+    const { comments, blocked, dismissed, approved, files } = lockr.catalog;
     const visible = [];
     const pending = [];
     const publicFiles = new Set(files.filter(file => !file.envelope).map(file => file.id));
@@ -124,21 +136,21 @@ const Files = (() => {
       if (post.room !== COMMENT_ROOM || !matches(messageId, post.id) || !matches(address, post.author) ||
           blocked.includes(post.author)) continue;
       // The author controls the post ID. Bind the full verified public message.
-      const digest = cipher.digest(JSON.stringify([hub.address, post.author, post.id, post.room,
+      const digest = cipher.digest(JSON.stringify([lockr.address, post.author, post.id, post.room,
         post.display_name, post.sent_at, post.text]));
       if (dismissed.includes(digest)) continue;
       let comment;
       try { comment = JSON.parse(post.text); } catch { continue; }
-      if (comment?.hub !== hub.address || !publicFiles.has(comment.file) || !validText(comment.text, 500)) continue;
+      if (comment?.hub !== lockr.address || !publicFiles.has(comment.file) || !validLabel(comment.text, 500)) continue;
       const item = { ...post, display_name: displayName(post.display_name), digest,
         text: comment.text, file: comment.file };
       if (comments && approved.includes(digest)) visible.push(item);
-      else if (hub.own && !approved.includes(digest)) pending.push(item);
+      else if (lockr.own && !approved.includes(digest)) pending.push(item);
     }
     return { visible, pending };
   }
 
-  // Dismissals accumulate for the life of the hub. Keep the newest, so a
+  // Dismissals accumulate for the life of the Lockr. Keep the newest, so a
   // flood of comments cannot end moderation. A dropped one only returns to
   // the owner's review list.
   function dismiss(catalog, digest) {
@@ -149,11 +161,11 @@ const Files = (() => {
   }
 
   function parseLink(value) {
-    if (cipher.isHubAddress(value)) return { address: value, file: null };
+    if (cipher.isLockrAddress(value)) return { address: value, file: null };
     const url = new URL(value);
     const file = url.searchParams.get("file");
-    check(url.protocol === "epix:" && cipher.isHubAddress(url.host) && (!file || matches(fileId, file)) &&
-      !url.username && !url.password && ["", "/"].includes(url.pathname), "Enter a hub address or Epix Files link.");
+    check(url.protocol === "epix:" && cipher.isLockrAddress(url.host) && (!file || matches(fileId, file)) &&
+      !url.username && !url.password && ["", "/"].includes(url.pathname), "Enter a Lockr address or Epix Lockr link.");
     return { address: url.host, file };
   }
 
@@ -190,9 +202,9 @@ const Files = (() => {
     async refresh() {
       const site = await this.cmd("siteInfo");
       const canonical = site.content?.address || site.address;
-      check(cipher.isHubAddress(canonical) && (!this.address || this.address === canonical), "Reopen this hub.");
+      check(cipher.isLockrAddress(canonical) && (!this.address || this.address === canonical), "Reopen this Lockr.");
       this.address = canonical;
-      this.parent = cipher.isHubAddress(site.content?.cloned_from) ? site.content.cloned_from : null;
+      this.parent = cipher.isLockrAddress(site.content?.cloned_from) ? site.content.cloned_from : null;
       this.own = site.settings?.own === true && site.privatekey === true;
       this.granted = site.settings?.permissions?.includes("LOCAL_PROFILE") === true;
       if (!this.granted && this.seed) this.lock();
@@ -217,12 +229,14 @@ const Files = (() => {
     async readCatalog(snapshot) {
       // fileNeed verifies local bytes or fetches the signed version. Never
       // replace an owner's draft by fetching over it.
-      if (!this.own) check(await this.cmd("fileNeed", [CATALOG]) === "ok", "Waiting for this hub.");
+      if (!this.own) check(await this.cmd("fileNeed", [CATALOG]) === "ok", "Waiting for this Lockr.");
       const root = JSON.parse(await this.cmd("fileGet", ["content.json", false]));
       const declared = root?.files?.[CATALOG];
-      check(root?.address === this.address && declared?.size <= CATALOG_LIMIT, "Missing signed catalog.");
+      check(root?.address === this.address && Number.isSafeInteger(declared?.size) &&
+        declared.size > 0 && declared.size <= CATALOG_LIMIT, "Missing signed catalog.");
       const raw = await this.cmd("fileGet", [CATALOG, false]);
-      check(typeof raw === "string" && cipher.sha512(encoder.encode(raw)) === declared.sha512,
+      const bytes = typeof raw === "string" && raw.length <= declared.size ? encoder.encode(raw) : null;
+      check(bytes?.length === declared.size && cipher.sha512(bytes) === declared.sha512,
         "Catalog differs from the manifest. Check unsigned changes or refresh after syncing.");
       if (snapshot) snapshot.chunks = root.files_optional || {};
       return raw;
@@ -230,12 +244,12 @@ const Files = (() => {
 
     async clone() {
       const result = await this.cmd("siteClone", { address: this.address });
-      check(cipher.isHubAddress(result?.address), "Clone cancelled.");
+      check(cipher.isLockrAddress(result?.address), "Clone cancelled.");
       return result.address;
     }
 
     get scope() {
-      check(this.profile?.author, "Create a profile on this hub first.");
+      check(this.profile?.author, "Create a profile on this Lockr first.");
       return JSON.stringify(["epix-files/1", this.address, this.profile.author]);
     }
 
@@ -270,7 +284,7 @@ const Files = (() => {
     }
 
     async unlock(password, backup = this.backup) {
-      check(backup && backup.scope === this.scope, "This key belongs to another hub or profile.");
+      check(backup && backup.scope === this.scope, "This key belongs to another Lockr or profile.");
       const seed = await cipher.unlock(backup.locked, password, this.scope);
       check(cipher.fingerprint(cipher.publicKey(seed)) === backup.fingerprint, "Invalid key backup.");
       if (!this.backup) return this.saveKey(backup.locked, seed);
@@ -290,7 +304,7 @@ const Files = (() => {
     async owner() {
       const site = await this.cmd("siteInfo");
       check(this.own && site.settings?.own === true && site.privatekey === true &&
-        (site.content.address || site.address) === this.address, "Hub owner required.");
+        (site.content?.address || site.address) === this.address, "Lockr owner required.");
     }
 
     async publish(report = () => {}) {
@@ -309,7 +323,7 @@ const Files = (() => {
       await this.owner();
       const raw = JSON.stringify(catalog);
       parseCatalog(raw, this.address);
-      check(await this.readCatalog() === this.raw, "This hub changed. Refresh before editing.");
+      check(await this.readCatalog() === this.raw, "This Lockr changed. Refresh before editing.");
       await beforeWrite();
       check(await this.cmd("fileWrite", [CATALOG, encode(encoder.encode(raw))]) === "ok", "Catalog write failed.");
     }
@@ -333,7 +347,7 @@ const Files = (() => {
     async sign(catalog, publish = true) {
       check(await this.cmd("siteSign", {
         inner_path: "content.json", privatekey: "stored", keep_missing: true
-      }) === "ok", "Signing failed. Check the drafts in your hub.");
+      }) === "ok", "Signing failed. Check the drafts in your Lockr.");
       this.catalog = catalog;
       this.raw = JSON.stringify(catalog);
       this.#closeReaders();
@@ -341,12 +355,12 @@ const Files = (() => {
     }
 
     requireClean() {
-      check(!this.catalog.retired, "Finish removing old chunks with Publish again in Manage hub.");
+      check(!this.catalog.retired, "Finish removing old chunks with Publish again in Manage Lockr.");
     }
 
     policy() {
-      check(this.own, "Hub owner required.");
-      check(this.seed && this.activeAuthor === this.profile?.author, "Unlock your key on this hub first.");
+      check(this.own, "Lockr owner required.");
+      check(this.seed && this.activeAuthor === this.profile?.author, "Unlock your key on this Lockr first.");
       if (!this.catalog.access) return acl.empty();
       const policy = acl.validate(cipher.openAccess(this.seed, this.scope, this.catalog.access), this.activeAuthor);
       // The owner can take down a listing even if the file key is locked.
@@ -420,10 +434,13 @@ const Files = (() => {
           minimum += slot * (change.added.length - change.removed.length);
           if (change.pathChanged) minimum -= entry.sealed.length;
         }
-        const rotate = entry.envelope?.kind !== "file-v2" || change.removed.length > 0;
-        if (rotate) bytes += entry.size;
-        units += rotate ? chunks(entry.size) : 1;
-        return { ...change, mode: rotate ? "rotate" : change.added.length ? "grant" : "path" };
+        if (entry.envelope?.kind !== "file-v2" || change.removed.length > 0) {
+          bytes += entry.size;
+          units += chunks(entry.size);
+          return { ...change, mode: "rotate" };
+        }
+        units++;
+        return { ...change, mode: change.added.length ? "grant" : "path" };
       });
       check(minimum <= CATALOG_LIMIT, capacityError);
       return { raw: this.raw, policy, changes, bytes, units, access };
@@ -471,7 +488,7 @@ const Files = (() => {
       // Use one verified manifest for the whole batch. optionalFileInfo
       // otherwise scans the node's inventory once for every chunk.
       const snapshot = {};
-      check(plan.raw === this.raw && this.raw === await this.readCatalog(snapshot), "This hub changed. Review access again.");
+      check(plan.raw === this.raw && this.raw === await this.readCatalog(snapshot), "This Lockr changed. Review access again.");
       const { policy, changes, units, bytes, access } = this.previewAccess(plan.policy);
       check(Object.keys(policy.pins).every(id => policy.pins[id] === plan.policy.pins[id]),
         "Recipient key changed. Review access again.");
@@ -520,7 +537,7 @@ const Files = (() => {
     }
 
     async finishCleanup(report) {
-      check(this.raw === await this.readCatalog(), "This hub changed. Refresh before cleanup.");
+      check(this.raw === await this.readCatalog(), "This Lockr changed. Refresh before cleanup.");
       const { retired, ...clean } = this.catalog;
       // After a partial delete, optionalFileInfo can still describe the
       // previous signed generation. The draft tracks completed deletions.
@@ -534,7 +551,7 @@ const Files = (() => {
           const path = chunkPath(item.id, index);
           if (Object.hasOwn(draft.files_optional, path)) {
             check(await this.cmd("fileDelete", [path]) === "ok",
-              "Cleanup incomplete. Use Publish again in Manage hub.");
+              "Cleanup incomplete. Use Publish again in Manage Lockr.");
           }
         }
       }
@@ -548,7 +565,7 @@ const Files = (() => {
       this.requireClean();
       await this.owner();
       check(file?.size > 0 && file.size <= MAX_BYTES, "Choose a nonempty file up to 256 MiB.");
-      check(await this.readCatalog() === this.raw, "This hub changed. Refresh before uploading.");
+      check(await this.readCatalog() === this.raw, "This Lockr changed. Refresh before uploading.");
       const id = acl.id();
       const entry = { id, created: Date.now(), size: file.size };
       const details = metadata(file);
@@ -601,7 +618,7 @@ const Files = (() => {
 
     fileKey(entry) {
       if (!entry.envelope) return null;
-      check(this.seed && this.activeAuthor === this.profile?.author, "Unlock your key on this hub first.");
+      check(this.seed && this.activeAuthor === this.profile?.author, "Unlock your key on this Lockr first.");
       return cipher.recover(entry.envelope, this.activeAuthor, this.seed);
     }
 
@@ -611,7 +628,7 @@ const Files = (() => {
       const details = metadata(raw);
       if (raw.path) {
         check(Array.isArray(raw.path) && raw.path.length <= 8 &&
-          raw.path.every(item => matches(fileId, item?.id) && validText(item.name, 60)));
+          raw.path.every(item => matches(fileId, item?.id) && validLabel(item.name, 60)));
         details.path = raw.path;
       }
       return details;
@@ -646,7 +663,7 @@ const Files = (() => {
     openReader(entry) {
       const { catalog, activeAuthor } = this;
       check(catalog?.files.includes(entry), "This listing changed. Reopen the file.");
-      check(!entry.envelope || this.granted, "Enable profile access on this hub first.");
+      check(!entry.envelope || this.granted, "Enable profile access on this Lockr first.");
       // Authenticate the metadata and reject non-readers before any chunk requests.
       this.details(entry);
       const { size } = entry;
@@ -677,7 +694,7 @@ const Files = (() => {
           // The wrapper cannot cancel a command already sent. Reject immediately
           // and check active() after each reply to prevent any follow-up work.
           const data = await new Promise((resolve, reject) => {
-            const stop = () => reject(signal.reason);
+            const stop = () => reject(new DOMException("Preview closed", "AbortError"));
             signal.addEventListener("abort", stop, { once: true });
             this.readChunk(entry, index, undefined, active).then(resolve, reject)
               .finally(() => signal.removeEventListener("abort", stop));

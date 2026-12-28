@@ -1,6 +1,6 @@
 {
-  "title": "Epix Files",
-  "description": "A personal file and video hub. Clone this xite to create your own.",
+  "title": "Epix Lockr",
+  "description": "Clone this xite to create your own Lockr. Store files, share them publicly or with selected readers, and moderate comments.",
   "cloneable": true,
   "postmessage_nonce_security": true,
   "autodownloadoptional_default": false,
