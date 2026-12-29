@@ -1502,3 +1502,60 @@ test("xID unlock opens a group folder but never an excluded file or another sign
   await alice.refresh();
   assert.throws(() => alice.details(alice.catalog.files[1]), /not shared/);
 });
+
+test("resetting password links rotates only the selected file and preserves xID readers", async () => {
+  const { library, alice, bob, files } = await sharingFixture();
+  const policy = library.policy();
+  const group = Access.id(), folder = Access.id();
+  policy.groups.push({ id: group, name: "Editors", members: [reader] });
+  policy.folders.push({ id: folder, name: "Drafts", parent: null, groups: [group], people: [] });
+  await library.applyAccess(library.previewAccess(policy));
+  await library.upload(note, [], noop, { folder });
+  await library.upload(video, [], noop, { folder });
+  const { files: [original, other], access, memberships } = library.catalog;
+  const oldKey = library.fileKey(original);
+  const prior = library.policy();
+  const plan = library.previewLinkReset(original);
+  assert.equal(plan.units, 2);
+  assert.equal(plan.bytes, video.size);
+  assert.deepEqual(plan.changes.map(item => item.id), [original.id]);
+  // The reset must re-read the saved rule even if a caller edited the preview.
+  plan.policy.groups[0].members = [];
+  const progress = [];
+  await library.applyAccess(plan, (...step) => progress.push(step));
+  assert.deepEqual(progress, [[1, 2], [2, 2]]);
+  const [rotated, unchanged] = library.catalog.files;
+  assert.equal(rotated.id, original.id);
+  assert.notEqual(pathFor(rotated), pathFor(original));
+  assert.notDeepEqual(library.fileKey(rotated), oldKey);
+  assert.throws(() => cipher.decrypt(rotated.envelope, oldKey, 0, files.get(pathFor(rotated))));
+  assert.ok(!files.has(pathFor(original)) && !files.has(pathFor(original, 1)));
+  assert.deepEqual(unchanged, other);
+  assert.deepEqual(library.policy(), prior);
+  assert.deepEqual(library.catalog.access, access);
+  assert.deepEqual(library.catalog.memberships, memberships);
+  await alice.refresh();
+  assert.deepEqual(await (await alice.download(alice.catalog.files[0], noop)).arrayBuffer(), await video.arrayBuffer());
+  assert.throws(() => bob.details(rotated), /not shared/);
+  await assert.rejects(library.applyAccess(plan), /changed/);
+});
+
+test("resetting password links requires an unlocked owner, current file and valid reader pins", async () => {
+  const { library, alice, messages, calls } = await sharingFixture();
+  await library.upload(note, null, noop);
+  await library.upload(note, [library.contacts.find(person => person.author === reader)], noop);
+  const [file, publicFile] = library.catalog.files;
+  assert.throws(() => library.previewLinkReset(publicFile), /encrypted file/);
+  assert.throws(() => library.previewLinkReset(structuredClone(file)), /Reopen/);
+  const plan = library.previewLinkReset(file);
+  await alice.refresh();
+  assert.throws(() => alice.previewLinkReset(alice.catalog.files[0]), /owner/);
+  await assert.rejects(alice.applyAccess(plan), /owner/);
+  calls.length = 0;
+  messages.find(post => post.author === reader && post.room === KEY_ROOM).text = cipher.publicKey(cipher.newSeed());
+  await assert.rejects(library.applyAccess(plan), /key|fingerprint/i);
+  library.lock();
+  assert.throws(() => library.previewLinkReset(file), /Unlock/);
+  await assert.rejects(library.applyAccess(plan), /Unlock/);
+  assert.ok(!calls.some(([cmd]) => ["fileWrite", "fileDelete", "siteSign", "sitePublish"].includes(cmd)));
+});

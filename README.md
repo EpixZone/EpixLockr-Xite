@@ -118,11 +118,41 @@ EpixNet signs comments and public encryption keys with the linked identity
 you select. Selecting a name alone publishes nothing. Posting makes that
 name and signer public and can link your activity across Lockrs.
 
-Both the manager and personal Lockrs require **xID** at startup. If xID
+The manager and regular personal Lockr views require **xID** at startup. If xID
 is missing, EpixNet asks before downloading it. You can decline and try
 again later. The public Lockr index stays optional.
 
-## Share an encrypted file
+## Send a password link
+
+1. As the owner, unlock an encrypted file and choose **Share** and
+   **Create password link**. For older files, use **Manage access** first
+   to upgrade the file and confirm who should keep access.
+2. Choose **Generate password** or enter a unique password of at least
+   14 characters twice. Choose **Create link**.
+3. Use **Copy link** and **Copy password** separately. Send the password
+   through a different channel. Save both before closing the window.
+   Lockr does not save the link or password for you.
+4. The recipient opens the complete `epix://` link in EpixNet. They can
+   also paste it into **My Lockrs** under **Open file link**. The direct
+   link opens an isolated file view without the xID startup check,
+   account selection or a directory lookup. Enter the file password to
+   preview supported formats or choose **Download**. Closing the window
+   locks the file.
+
+The link contains a password-encrypted copy of one file key. Creating it
+does not change the catalog, upload new chunks or use an xID reader slot.
+Anyone with both parts can read the file and its encrypted metadata,
+including its folder path. They can forward both parts. The link grants
+no access to other encrypted files, group lists or the owner key.
+
+Choose **Share** and **Reset password links** to re-encrypt that one file.
+This invalidates all its password links on the updated Lockr and keeps
+existing xID permissions. Sending a new link, adding an xID reader or
+moving the file leaves earlier links valid. Removing an xID grant that
+triggers re-encryption invalidates them. Previously downloaded copies or
+older encrypted versions with their matching links can still be opened.
+
+## Share an encrypted file by xID
 
 1. Select a linked xID. With Private Channels enabled, EpixNet automatically
    publishes a separate long-lived public encryption key for each linked
@@ -245,6 +275,15 @@ names appear in batches, so search results and shared folders can fill
 in while the xite reads names.
 
 ## Security
+
+Treat a password link as private. It can appear in history or local logs.
+Someone with the link can try passwords offline, so use the generator
+and never reuse an account password. Only enter the file password in a
+Lockr you trust. This sharing method relies on password strength.
+The link uses scrypt (N = 131072, r = 8, p = 1) with a fresh 16-byte salt
+and XChaCha20-Poly1305 with a random nonce to protect the file key.
+The authenticated data binds the key to the Lockr, file, owner, size
+and current storage object. The password stays out of the URL and catalog.
 
 Only unlock keys on a Xite you trust. The Xite you open receives the
 unlocked file key, plaintext and any passphrase you enter. EpixNet keeps

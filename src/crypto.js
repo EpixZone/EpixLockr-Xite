@@ -6,7 +6,7 @@ import { hkdf } from "@noble/hashes/hkdf.js";
 import { scryptAsync } from "@noble/hashes/scrypt.js";
 import { sha256, sha512 as hash512 } from "@noble/hashes/sha2.js";
 import { bytesToHex, concatBytes, isBytes, randomBytes, utf8ToBytes } from "@noble/hashes/utils.js";
-import { bech32, bech32m } from "@scure/base";
+import { base64urlnopad, bech32, bech32m } from "@scure/base";
 
 const V1 = "file-v1";
 const V2 = "file-v2";
@@ -134,11 +134,15 @@ function read(key, data, ad) {
   return aead(key, data.subarray(0, NONCE), ad).decrypt(data.subarray(NONCE));
 }
 
-// Backup v1 fixes the scrypt cost in code so imported files cannot choose it.
+// Neither a backup nor a link can choose the memory or CPU cost.
+function stretchPassword(password, salt) {
+  return scryptAsync(password, salt, { N: 2 ** 17, r: 8, p: 1, dkLen: KEY });
+}
+
 async function backupKey(password, salt, scope) {
   check(typeof password === "string" && password.trim().length > 0, "Enter a passphrase.");
   check(typeof scope === "string" && scope.length > 0, "Missing backup scope.");
-  return scryptAsync(password, salt, { N: 2 ** 17, r: 8, p: 1, dkLen: KEY });
+  return stretchPassword(password, salt);
 }
 
 export async function lock(seed, password, scope) {
@@ -359,6 +363,72 @@ export function validateEnvelope(envelope) {
   for (const box of boxes) decode(box, BOX);
   check(new Set(boxes).size === boxes.length);
   return envelope;
+}
+
+// A password link carries a wrapped file key. No password verifier is
+// published in the catalog. Rotating the file key changes its object ID,
+// while adding a v2 reader or moving a file leaves the link usable.
+const LINK_VERSION = "v1.";
+const LINK_SALT = 16;
+const LINK_BYTES = LINK_SALT + KEY + OVERHEAD;
+
+function passwordLinkData(entry, password) {
+  const envelope = validateEnvelope(entry?.envelope);
+  const object = entry.object ?? entry.id;
+  check(entry.id === envelope.id && entry.size === envelope.size &&
+    typeof object === "string" && /^[0-9a-f]{32}$/.test(object));
+  check(typeof password === "string" && password.length <= 256 &&
+    !/[\r\n\u0000\ud800-\udfff]/u.test(password) && [...password.trim()].length >= 14,
+    "Use a password of 14 to 256 characters.");
+  return associatedData("password-link-v1", header(envelope), object);
+}
+
+function passwordTokenBytes(token) {
+  if (typeof token !== "string" || token.length !== LINK_VERSION.length + Math.ceil(LINK_BYTES * 4 / 3) ||
+      !token.startsWith(LINK_VERSION)) return null;
+  const encoded = token.slice(LINK_VERSION.length);
+  try {
+    const bytes = base64urlnopad.decode(encoded);
+    return bytes.length === LINK_BYTES && base64urlnopad.encode(bytes) === encoded ? bytes : null;
+  } catch { return null; }
+}
+
+export function validPasswordToken(token) {
+  return passwordTokenBytes(token) !== null;
+}
+
+export function newSharePassword() {
+  const bytes = randomBytes(18);
+  try { return base64urlnopad.encode(bytes); }
+  finally { bytes.fill(0); }
+}
+
+export async function sealPasswordLink(entry, key, password) {
+  const ad = passwordLinkData(entry, password);
+  check(isBytes(key) && key.length === KEY, "Invalid file key.");
+  const salt = randomBytes(LINK_SALT);
+  const secret = new Uint8Array(key);
+  let wrappingKey;
+  try {
+    wrappingKey = await stretchPassword(password, salt);
+    const box = write(wrappingKey, secret, ad);
+    return LINK_VERSION + base64urlnopad.encode(concatBytes(salt, box));
+  } finally {
+    wrappingKey?.fill(0);
+    secret.fill(0);
+  }
+}
+
+export async function openPasswordLink(entry, token, password) {
+  const bytes = passwordTokenBytes(token);
+  check(bytes, "Invalid password link. Ask the sender for the complete link.");
+  const ad = passwordLinkData(entry, password);
+  const wrappingKey = await stretchPassword(password, bytes.subarray(0, LINK_SALT));
+  try {
+    return read(wrappingKey, bytes.subarray(LINK_SALT), ad);
+  } catch {
+    throw new Error("Incorrect password or outdated link. Check with the sender.");
+  } finally { wrappingKey.fill(0); }
 }
 
 // The recipient and their key are authenticated but do not appear on the wire.

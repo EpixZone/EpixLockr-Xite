@@ -236,13 +236,22 @@ const Files = (() => {
     };
   }
 
+  function passwordRequest(query) {
+    if (!query.has("share")) return null;
+    const file = query.get("file"), share = query.get("share");
+    check(query.getAll("file").length === 1 && matches(fileId, file) &&
+      query.getAll("share").length === 1 && cipher.validPasswordToken(share),
+      "Invalid password link. Ask the sender for the complete link.");
+    return { file, share };
+  }
+
   function parseLink(value) {
     if (cipher.isLockrAddress(value)) return { address: value, file: null };
     const url = new URL(value);
     const file = url.searchParams.get("file");
     check(url.protocol === "epix:" && cipher.isLockrAddress(url.host) && (!file || matches(fileId, file)) &&
       !url.username && !url.password && ["", "/"].includes(url.pathname), "Enter a Lockr address or Epix Lockr link.");
-    return { address: url.host, file };
+    return { address: url.host, file, ...passwordRequest(url.searchParams) };
   }
 
   // Only consider announcements verified by the xID reader. Never take
@@ -354,7 +363,68 @@ const Files = (() => {
       this.lock();
     }
 
+    // A password link opens an isolated visitor view without owner policy,
+    // user settings, signed announcements, group notices or xID lookups.
+    #guestEntry;
+    #guestKey;
+
+    static async passwordGuest(cmd, id) {
+      check(matches(fileId, id), "Invalid file link.");
+      const site = await cmd("siteInfo");
+      const address = site.content?.address || site.address;
+      check(cipher.isLockrAddress(address) && !site.content?.lockr_manager, "Open the original Lockr link.");
+      const visitor = new Library(cmd);
+      visitor.address = address;
+      visitor.site = site;
+      visitor.own = false;
+      await visitor.#refreshCatalog(address);
+      const entry = await visitor.findFile(id);
+      check(entry?.envelope, "This encrypted file is no longer available.");
+      visitor.#guestEntry = entry;
+      return { visitor, entry };
+    }
+
+    async unlockPasswordFile(token, password) {
+      const entry = this.#guestEntry;
+      check(entry && this.catalog.files.includes(entry), "Reopen the password link.");
+      this.lock();
+      const attempt = this.#unlockAttempt;
+      const key = await cipher.openPasswordLink(entry, token, password);
+      try {
+        const { name, type } = this.metadata(entry, key);
+        const current = await this.readCatalog();
+        check(attempt === this.#unlockAttempt && this.raw === current, "This file changed. Reopen the link.");
+        this.#guestKey = key;
+        return { name, type };
+      } finally {
+        if (this.#guestKey !== key) key.fill(0);
+      }
+    }
+
+    async createPasswordLink(entry, password) {
+      this.requireClean();
+      const { catalog, seed } = this;
+      const attempt = this.#unlockAttempt;
+      check(this.own && seed && this.usingXid && entry?.envelope?.kind === "file-v2" &&
+        entry.envelope.author === this.activeAuthor && catalog.files.includes(entry),
+        "Unlock the owner key for this encrypted file.");
+      await this.owner();
+      await this.checkSelection();
+      const key = this.fileKey(entry);
+      try {
+        this.metadata(entry, key);
+        const token = await cipher.sealPasswordLink(entry, key, password);
+        await this.checkSelection();
+        await this.owner();
+        const current = await this.readCatalog();
+        check(attempt === this.#unlockAttempt && catalog === this.catalog && seed === this.seed &&
+          this.raw === current, "This file changed. Refresh before sharing.");
+        return "epix://" + this.address + "/?file=" + entry.id + "&share=" + token;
+      } finally { key.fill(0); }
+    }
+
     async refresh() {
+      check(!this.#guestEntry, "Reopen the password link.");
       const site = await this.cmd("siteInfo");
       const canonical = site.content?.address || site.address;
       check(cipher.isLockrAddress(canonical) && (!this.address || this.address === canonical), "Reopen this Lockr.");
@@ -505,7 +575,9 @@ const Files = (() => {
     async readCatalog(snapshot) {
       // fileNeed verifies local bytes or fetches the signed version. Never
       // replace an owner's draft by fetching over it.
-      if (!this.own) check(await this.cmd("fileNeed", [CATALOG]) === "ok", "Waiting for this Lockr.");
+      if (!this.own && !this.site?.settings?.own) {
+        check(await this.cmd("fileNeed", [CATALOG]) === "ok", "Waiting for this Lockr.");
+      }
       const manifest = await this.cmd("fileGet", ["content.json", false]);
       const root = JSON.parse(manifest);
       if (snapshot) snapshot.manifestBytes = encoder.encode(manifest).length;
@@ -563,6 +635,8 @@ const Files = (() => {
 
     lock() {
       this.#unlockAttempt++;
+      this.#guestKey?.fill(0);
+      this.#guestKey = null;
       if (this.directoryKey) this.#lockDirectory();
       this.directoryKey = null;
       this.clearPreparedKeys();
@@ -1050,6 +1124,17 @@ const Files = (() => {
       return { raw: this.raw, policy, changes, bytes, units };
     }
 
+    // Password links wrap the file key outside the catalog. Rotating only
+    // this file invalidates every such link without editing xID grants.
+    previewLinkReset(entry) {
+      this.requireClean();
+      check(entry?.envelope?.kind === "file-v2" && this.catalog.files.includes(entry),
+        "Reopen a current encrypted file to reset its password links.");
+      const policy = this.policy();
+      const change = { id: entry.id, added: [], removed: [], pathChanged: false, mode: "rotate" };
+      return { raw: this.raw, policy, resetLink: entry.id, changes: [change], bytes: entry.size, units: chunks(entry.size) };
+    }
+
     async updateEntry(entry, mode, rule, batch, step) {
       const { policy, view, fresh, staged } = batch;
       const oldKey = this.fileKey(entry);
@@ -1092,7 +1177,10 @@ const Files = (() => {
       // otherwise scans the node's inventory once for every chunk.
       const snapshot = {};
       check(plan.raw === this.raw && this.raw === await this.readCatalog(snapshot), "This Lockr changed. Review access again.");
-      const { policy, changes, units, bytes } = this.previewAccess(plan.policy);
+      const reset = Object.hasOwn(plan, "resetLink");
+      const { policy, changes, units, bytes } = reset
+        ? this.previewLinkReset(this.catalog.files.find(file => file.id === plan.resetLink))
+        : this.previewAccess(plan.policy);
       check(Object.keys(policy.pins).every(id => samePin(policy, plan.policy, id)),
         "Recipient key changed. Review access again.");
       const fresh = await this.freshContacts(policy);
@@ -1103,7 +1191,7 @@ const Files = (() => {
       this.checkManifest(snapshot, this.catalog.files.reduce((sum, file) =>
         sum + (replacements.has(file.id) ? chunks(file.size) : 0), 0));
       this.checkRoot(this.catalog, policy);
-      const groups = await this.groupNotices(policy, fresh, report);
+      const groups = reset ? {} : await this.groupNotices(policy, fresh, report);
       const catalog = { ...this.catalog, files: [...this.catalog.files], ...groups };
       const byId = new Map(catalog.files.map((file, index) => [file.id, index]));
       const rules = new Map(policy.files.map(rule => [rule.id, rule]));
@@ -1319,9 +1407,21 @@ const Files = (() => {
     openReader(entry) {
       const { catalog, activeAuthor, directoryKey } = this;
       check(catalog?.files.includes(entry), "This listing changed. Reopen the file.");
+      if (this.#guestEntry) {
+        const key = this.#guestKey;
+        check(key && entry === this.#guestEntry, "Unlock this file with its password.");
+        return this.#rangeReader(entry, () => this.#guestKey === key, () => key.slice());
+      }
       check(!entry.envelope || this.usingXid, "Select a verified xID on this Lockr first.");
       // Authenticate the metadata and reject non-readers before any chunk requests.
       this.details(entry);
+      const authorized = () => !entry.envelope || (this.usingXid && this.seed &&
+        this.activeAuthor === activeAuthor && this.directoryKey === directoryKey && this.profile?.author === activeAuthor);
+      return this.#rangeReader(entry, authorized, () => this.fileKey(entry));
+    }
+
+    #rangeReader(entry, authorized, keyForChunk) {
+      const { catalog } = this;
       const { size } = entry;
       const controller = new AbortController();
       const { signal } = controller;
@@ -1333,9 +1433,7 @@ const Files = (() => {
         controller.abort();
       };
       const active = () => {
-        if (this.catalog !== catalog || !catalog.files.includes(entry) ||
-            (entry.envelope && (!this.usingXid || !this.seed || this.activeAuthor !== activeAuthor ||
-              this.directoryKey !== directoryKey || this.profile?.author !== activeAuthor))) close();
+        if (this.catalog !== catalog || !catalog.files.includes(entry) || !authorized()) close();
         signal.throwIfAborted();
       };
       active();
@@ -1361,7 +1459,7 @@ const Files = (() => {
             cache.get(oldest).fill(0);
             cache.delete(oldest);
           }
-          const key = this.fileKey(entry);
+          const key = keyForChunk();
           try {
             bytes = key ? cipher.decrypt(entry.envelope, key, index, data) : data;
           } finally {
@@ -1402,7 +1500,25 @@ const Files = (() => {
       }
     }
 
+    async #guestDownload(entry, progress) {
+      const reader = this.openReader(entry);
+      const parts = [];
+      try {
+        const { type } = this.metadata(entry, this.#guestKey);
+        for (let start = 0; start < entry.size; start += CHUNK) {
+          parts.push(await reader.read(start, Math.min(entry.size, start + CHUNK)));
+          progress(parts.length, chunks(entry.size));
+          reader.signal.throwIfAborted();
+        }
+        return new Blob(parts, { type });
+      } finally {
+        reader.close();
+        for (const part of parts) part.fill(0);
+      }
+    }
+
     async download(entry, progress) {
+      if (this.#guestEntry) return this.#guestDownload(entry, progress);
       const details = this.details(entry);
       const key = this.fileKey(entry);
       const parts = [];
@@ -1417,7 +1533,7 @@ const Files = (() => {
       }
     }
   }
-  return { Library, selectedXid, commentsFor, dismiss, parseCatalog, parseLink, contacts, address, fileId, media, COMMENT_ROOM, KEY_ROOM };
+  return { Library, selectedXid, commentsFor, dismiss, parseCatalog, parseLink, passwordRequest, contacts, address, fileId, media, COMMENT_ROOM, KEY_ROOM };
 })();
 
 if (typeof module !== "undefined") module.exports = Files;

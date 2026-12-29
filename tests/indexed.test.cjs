@@ -339,3 +339,100 @@ test("public uploads with exceptions and malformed encrypted exceptions fail bef
   }
   assert.deepEqual(paths("fileWrite"), []);
 });
+
+// Expose only a visitor's read commands. Any attempt to resolve an xID,
+// load a backup, ask for a private key or write to the Lockr fails here.
+function guestNode(read) {
+  const requests = [];
+  async function cmd(command, params) {
+    requests.push([command, params]);
+    if (command === "siteInfo") return { address, content: { address }, settings: { own: false } };
+    assert.ok(["fileNeed", "fileGet", "optionalFileInfo"].includes(command), command);
+    return read(command, params);
+  }
+  const paths = command => requests.filter(([name]) => name === command)
+    .map(([, params]) => params.inner_path ?? params[0]);
+  return { cmd, requests, paths };
+}
+
+async function passwordFixture(target) {
+  const { library, client, calls, files } = await fixture();
+  const alice = (await client()).library;
+  await announceKeys(alice, library);
+  const shared = folder("Projects");
+  const policy = library.policy();
+  policy.folders.push({ ...shared, groups: [], people: [reader] });
+  await library.applyAccess(library.previewAccess(policy));
+  await library.upload(note, [], noop, { folder: shared.id });
+  await library.upload(target, [], noop, { folder: shared.id });
+  const [original, neighbor] = library.catalog.files;
+  const password = cipher.newSharePassword();
+  const before = new Map(files);
+  calls.length = 0;
+  const link = await library.createPasswordLink(original, password);
+  const { file, share } = require("../library.js").parseLink(link);
+  assert.equal(file, original.id);
+  assert.ok(!link.includes(password));
+  assert.deepEqual(files, before);
+  assert.ok(!calls.some(({ cmd }) => ["fileWrite", "fileDelete", "siteSign", "sitePublish"].includes(cmd)));
+  return { library, alice, shared, original, neighbor, file, share, password, node: guestNode(library.cmd) };
+}
+
+test("a password guest reads one indexed file without an xID or a full-file preview download", async () => {
+  const chunk = 1024 * 1024;
+  const video = new File([Buffer.alloc(chunk, 41), Buffer.alloc(chunk, 42), Buffer.from([43])],
+    "clip.webm", { type: "video/webm" });
+  const { node, shared, neighbor, file, share, password } = await passwordFixture(video);
+  const { visitor, entry } = await Library.passwordGuest(node.cmd, file);
+  const indexes = [catalogPath, lookup(file), page(tokenFor(shared.id, "encrypted"))];
+  assert.deepEqual(node.paths("fileNeed"), indexes);
+  assert.deepEqual(node.paths("fileGet"), ["content.json", ...indexes]);
+  assert.equal(visitor.own, false);
+  assert.equal(visitor.usingXid, false);
+  assert.throws(() => visitor.openReader(entry), /password/);
+  await assert.rejects(visitor.unlockPasswordFile(share, cipher.newSharePassword()), /password/);
+  await assert.rejects(visitor.download(entry, noop), /password/);
+  assert.deepEqual(node.paths("fileNeed"), indexes);
+
+  const details = await visitor.unlockPasswordFile(share, password);
+  assert.deepEqual(details, { name: video.name, type: video.type });
+  const other = visitor.catalog.files.find(row => row.id === neighbor.id);
+  assert.ok(other);
+  assert.throws(() => visitor.openReader(other), /password/);
+  await assert.rejects(visitor.download(other, noop), /password/);
+  await assert.rejects(visitor.createPasswordLink(entry, password), /owner/);
+  assert.throws(() => visitor.previewLinkReset(entry), /owner/);
+  assert.deepEqual(visitor.sharedFolders(), []);
+  const stream = visitor.openReader(entry);
+  assert.deepEqual(node.paths("optionalFileInfo"), []);
+  assert.deepEqual(await stream.read(chunk - 2, chunk + 2), Uint8Array.of(41, 41, 42, 42));
+  const paths = [0, 1].map(index => "data/objects/" + file + "/" + index + ".bin");
+  assert.deepEqual(node.paths("optionalFileInfo"), paths);
+  const downloaded = await visitor.download(entry, noop);
+  assert.equal(downloaded.type, video.type);
+  assert.deepEqual(await downloaded.arrayBuffer(), await video.arrayBuffer());
+  assert.ok(!JSON.stringify(node.requests).includes(password));
+  assert.ok(!JSON.stringify(node.requests).includes(share));
+  visitor.lock();
+  assert.ok(stream.signal.aborted);
+  await assert.rejects(stream.read(0, 1), { name: "AbortError" });
+  await assert.rejects(visitor.download(entry, noop), /password/);
+});
+
+test("resetting an indexed password link blocks old and reopened links while keeping the xID grant", async () => {
+  const { node, library, alice, original, file, share, password } = await passwordFixture(note);
+  const prior = library.policy();
+  const pending = await Library.passwordGuest(node.cmd, file);
+  await library.applyAccess(library.previewLinkReset(original));
+  await assert.rejects(pending.visitor.unlockPasswordFile(share, password), /changed/);
+  const { visitor, entry } = await Library.passwordGuest(node.cmd, file);
+  await assert.rejects(visitor.unlockPasswordFile(share, password), /outdated link/);
+  assert.throws(() => visitor.openReader(entry), /password/);
+  assert.deepEqual(node.paths("optionalFileInfo"), []);
+  assert.deepEqual(library.policy(), prior);
+  await alice.refresh();
+  for (const user of [library, alice]) {
+    const current = await user.findFile(file);
+    assert.equal(await (await user.download(current, noop)).text(), await note.text());
+  }
+});

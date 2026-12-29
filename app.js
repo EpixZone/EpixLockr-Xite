@@ -6,7 +6,7 @@
   const notice = $("notice");
   const query = new URLSearchParams(location.search);
   const views = { folder: "Folders", all: "All files", audio: "Audio", video: "Videos", image: "Images", pdf: "PDFs", encrypted: "Encrypted" };
-  let host, manager, accountXid, identityTimer;
+  let host, manager, accountXid, identityTimer, guest;
   let library, cmd, busy = false, view = "folder", timer, preview, linked = query.get("file");
   let folderId = null, folderType = null, folderPage = 0;
   let unlocked = new WeakMap(), scanTimer, activity;
@@ -90,6 +90,8 @@
   }
   function close() {
     discardPreview();
+    guest?.lock();
+    guest = null;
     $("panel-title").textContent = "Epix Lockr";
     $("panel-body").replaceChildren();
     panel.close();
@@ -370,24 +372,88 @@
     return anchor;
   }
 
+  function copyField(value, label, primary = false) {
+    return button("Copy " + label, async () => {
+      try {
+        await navigator.clipboard.writeText(value.value);
+        return label === "link" ? "Link copied." : "Password copied. Send it separately.";
+      } catch {
+        value.focus();
+        value.select();
+        return "Use Copy or press Ctrl+C or ⌘C to copy the selected " + label + ".";
+      }
+    }, primary ? "primary" : "");
+  }
+
   function share(lockr, entry) {
     const link = "epix://" + lockr.address + "/" + (entry ? "?file=" + entry.id : "");
     const value = Object.assign(input(1024, link), { readOnly: true });
-    show(entry ? "Share file" : "Share Lockr", field("Epix Lockr link", value),
-      node("p", "Open this link in EpixNet. Keep a seeding node online."),
-      node("small", entry?.envelope ? "Only authorized readers can decrypt this file. Sharing a link does not grant access." :
-        "Anyone can read public files in this Lockr."),
-      button("Copy link", async () => {
-        try {
-          await navigator.clipboard.writeText(link);
-          return "Link copied.";
-        } catch {
-          value.focus();
-          value.select();
-          return "Use Copy or press Ctrl+C or ⌘C to copy the selected link.";
-        }
-      }, "primary"));
+    const body = [field("Epix Lockr link", value),
+      node("small", entry?.envelope ? "This link works for existing readers. It does not grant access." :
+        "Anyone can read public files in this Lockr."), copyField(value, "link", true)];
+    if (lockr.own && entry?.envelope?.kind === "file-v2") {
+      body.push(group("key-method", node("strong", "Share without an xID"),
+        node("p", "Give someone access to this file with a link and a separate password."),
+        group("actions", button("Create password link", () => createGuestLink(lockr, entry)),
+          button("Reset password links", () => confirmLinkReset(lockr, entry), "danger"))));
+    }
+    if (lockr.own && entry?.envelope?.kind === "file-v1") {
+      body.push(node("small", "Use Manage access to upgrade this older file before creating password links."));
+    }
+    show(entry ? "Share file" : "Share Lockr", ...body, node("small", "Open links in EpixNet. Keep a seeding node online."));
     value.select();
+  }
+
+  function revealPassword(...inputs) {
+    const toggle = button("Show password", () => {
+      const visible = inputs[0].type === "password";
+      for (const field of inputs) field.type = visible ? "text" : "password";
+      toggle.textContent = visible ? "Hide password" : "Show password";
+    });
+    return toggle;
+  }
+
+  function createGuestLink(lockr, entry) {
+    const first = password(true), second = password(true);
+    const generate = button("Generate password", () => {
+      first.value = second.value = FileCrypto.newSharePassword();
+      return "Password generated. You can copy it after creating the link.";
+    });
+    const editor = form("Create link", async () => {
+      if (first.value !== second.value) throw new Error("The passwords differ.");
+      const secret = first.value;
+      status("Protecting the file key…", false, true);
+      const link = await lockr.createPasswordLink(entry, secret);
+      first.value = second.value = "";
+      if (lockr === library && panel.open) guestLinkReady(link, secret);
+    }, node("strong", lockr.details(entry).name),
+    node("p", "Anyone with both the link and password can read this file, including its folder path."),
+    group("actions", generate, revealPassword(first, second)),
+    field("New password", first), field("Repeat password", second),
+    node("small", "Use a unique password of at least 14 characters. Someone with the link can try guesses offline."));
+    show("Create password link", editor, button("Back", () => share(lockr, entry)));
+  }
+
+  function guestLinkReady(link, secret) {
+    const value = Object.assign(input(1024, link), { readOnly: true });
+    const phrase = Object.assign(password(true), { value: secret, readOnly: true, autocomplete: "off" });
+    show("Password link ready",
+      node("p", "Send the link first. Send the password through a different channel."),
+      field("File link", value), copyField(value, "link", true),
+      field("File password", phrase), group("actions", copyField(phrase, "password"), revealPassword(phrase)),
+      node("small", "Save both before closing. Lockr keeps no copy of this password. Creating another link leaves previous links active."),
+      button("Done", close));
+    value.select();
+  }
+
+  function confirmLinkReset(lockr, entry) {
+    const plan = lockr.previewLinkReset(entry);
+    show("Reset all password links?", node("strong", lockr.details(entry).name),
+      node("p", "All password links for this file will stop working on the updated Lockr. Existing xID readers keep access."),
+      node("p", "Re-encryption needs the original file and about " + size(plan.bytes) +
+        " of extra space. Earlier copies can still be opened.", "note"),
+      group("actions", button("Back", () => share(lockr, entry)),
+        button("Reset all links", () => processAccess(plan), "danger")));
   }
 
   async function profile() {
@@ -1129,7 +1195,7 @@
       content.push(identities);
     }
     if (rotate) content.push(node("p", "Re-encrypting " + fileCount(rotate) + " needs the original data and about " +
-      size(plan.bytes) + " of extra space. Anyone with an earlier copy may keep it.", "note"));
+      size(plan.bytes) + " of extra space. Password links stop working for re-encrypted files. Earlier copies still work.", "note"));
     else if (count) content.push(node("p", "Only keys or folder paths will change. File data stays in place.", "note"));
     content.push(group("actions", button("Back", () => show(previousTitle, ...previous)),
       button("Apply changes", () => processAccess(plan), "primary")));
@@ -1343,11 +1409,11 @@
 
   async function filePanel(lockr, entry) {
     await lockr.prepareKeys([entry]);
-    if (lockr !== library) return;
-    const details = lockr.details(entry);
-    const title = details.name;
+    if (lockr === library) viewFile(lockr, entry, lockr.details(entry));
+  }
+
+  function fileActions(lockr, entry, details, content) {
     const actions = group("actions");
-    const content = group("preview");
     const action = { audio: "Play audio", video: "Play video", image: "View image", pdf: "Read PDF" }[fileCategory(details.type)];
     if (action) {
       let opened;
@@ -1362,13 +1428,31 @@
     // Only an explicit download assembles a complete plaintext Blob.
     actions.append(button("Download", async () => {
       const anchor = node("a");
-      anchor.download = title;
-      if (!preview) preview = URL.createObjectURL(await lockr.download(entry, progress));
+      anchor.download = details.name;
+      if (!preview) {
+        const blob = await lockr.download(entry, progress);
+        if (lockr !== library && lockr !== guest) return;
+        preview = URL.createObjectURL(blob);
+      }
       anchor.href = preview;
       document.body.append(anchor);
       anchor.click();
       anchor.remove();
-    }, action ? "" : "primary"), button("Share", () => share(lockr, entry)));
+    }, action ? "" : "primary"));
+    return actions;
+  }
+
+  function viewFile(lockr, entry, details) {
+    const title = details.name;
+    const content = group("preview");
+    const actions = fileActions(lockr, entry, details, content);
+    if (lockr === guest) {
+      actions.append(button("Lock file", close));
+      show(title, node("p", size(entry.size) + " · Shared with a password"), content, actions,
+        node("small", "Closing this window locks the file. Downloads you save will remain on this device."));
+      return;
+    }
+    actions.append(button("Share", () => share(lockr, entry)));
     if (lockr.own) {
       const edit = () => editFile(entry);
       if (!entry.envelope) actions.append(button("Move or rename", () => editPublicFile(lockr, entry)));
@@ -1489,9 +1573,26 @@
     return $("body");
   }
 
+  function openFileLink() {
+    const value = input(1024);
+    value.placeholder = "epix://…";
+    show("Open a file link", form("Continue", () => {
+      let link;
+      try { link = Files.parseLink(value.value.trim()); }
+      catch { throw new Error("Paste the complete epix:// file link."); }
+      if (!link.file) throw new Error("Choose a link to a single file.");
+      const target = new URL("/" + link.address + "/", $("home").href);
+      target.searchParams.set("file", link.file);
+      if (link.share) target.searchParams.set("share", link.share);
+      const open = Object.assign(node("a", "Open file", "button primary"), { href: target.href, target: "_top" });
+      show("Open shared file", node("small", "Source Lockr"), node("code", link.address),
+        node("p", link.share ? "The source Lockr will ask for the file password." : "The source Lockr will check access."), open);
+    }, field("Epix Lockr link", value), node("small", "Paste the link only. Keep the password separate.")));
+  }
+
   async function myLockrs() {
     const sites = await manager.mine();
-    const body = managerPage("mine", "My Lockrs", button("Refresh", myLockrs));
+    const body = managerPage("mine", "My Lockrs", button("Open file link", openFileLink), button("Refresh", myLockrs));
     if (!sites) {
       return empty(body, "Your own space on EpixNet",
         "Connect to manage Lockrs you own on this node. Your files stay in separate Xites. Exploring other Lockrs is optional.",
@@ -1633,9 +1734,37 @@
     await refresh();
   }
 
+  async function openGuest({ file, share }) {
+    document.querySelector("#welcome h1").textContent = "Password-protected file";
+    $("hint").textContent = "Checking the signed file listing…";
+    const source = host;
+    const { visitor, entry } = await Files.Library.passwordGuest(source, file);
+    if (source !== host) return;
+    guest = visitor;
+    $("hint").textContent = "You only need the password from the sender.";
+    $("connect").textContent = "Unlock file";
+    $("connect").hidden = false;
+    const phrase = Object.assign(password(), { autocomplete: "off", autofocus: true, spellcheck: false });
+    const editor = form("Unlock file", async () => {
+      status("Unlocking file…", false, true);
+      const pending = visitor.unlockPasswordFile(share, phrase.value);
+      phrase.value = "";
+      const details = await pending;
+      if (guest === visitor && panel.open) viewFile(visitor, entry, details);
+      else visitor.lock();
+    }, node("p", "Enter the file password from the sender. No xID is needed."),
+    field("File password", phrase), group("actions", revealPassword(phrase)),
+    node("small", "Only enter the password for this file. Never enter your wallet password or recovery phrase."),
+    node("code", visitor.address));
+    show("Unlock shared file", editor);
+    phrase.focus();
+  }
+
   async function start() {
     try {
       $("connect").hidden = true;
+      const request = Files.passwordRequest(query);
+      if (request) return await openGuest(request);
       await requireXid(host, message => { $("hint").textContent = message; });
       const site = await host("siteInfo");
       accountXid = Files.selectedXid(site);
@@ -1667,6 +1796,7 @@
   }
 
   function identityChanged() {
+    if (query.has("share")) return;
     clearTimeout(identityTimer);
     activity?.cancel();
     library?.lock();
@@ -1688,6 +1818,7 @@
   }
 
   function reset(message) {
+    host = null;
     clearTimeout(identityTimer);
     activity?.cancel();
     clearSpace();
