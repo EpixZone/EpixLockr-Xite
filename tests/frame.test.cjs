@@ -29,7 +29,7 @@ test("Lockr targets only the node's wrapper origins, with its own protocol and p
   assert.deepEqual(wrapperOrigins({ href: "file:///index.html" }), []);
 });
 
-function wrapper(ancestor, onIdentity) {
+function wrapper(ancestor, onIdentity, onSite) {
   const sent = [], errors = [];
   const parent = { postMessage(message, origin, ports) { sent.push({ message, origin, ports }); } };
   const frame = {
@@ -40,7 +40,8 @@ function wrapper(ancestor, onIdentity) {
     sent, errors, frame,
     receive(origin, data, source = parent) { frame.message({ source, origin, data }); }
   };
-  connectLockr((cmd, origin) => { session.cmd = cmd; session.origin = origin; }, error => errors.push(error), frame, onIdentity);
+  connectLockr((cmd, origin) => { session.cmd = cmd; session.origin = origin; },
+    error => errors.push(error), frame, onIdentity, onSite);
   return session;
 }
 
@@ -159,6 +160,18 @@ test("invalid replies and failed port transfers fall back to the native input", 
   assert.equal(failed.click(), null);
   assert.equal(failed.input.onclick, null);
   assert.deepEqual(failed.events, ["unavailable"]);
+});
+
+test("only the bound wrapper can update Lockr sync progress", () => {
+  const updates = [];
+  const { receive } = wrapper(local, undefined, info => updates.push(info));
+  const params = { address: hybrid, settings: { autodownloadoptional: true }, optional_progress: { percent: 17 } };
+  const event = { cmd: "setSiteInfo", params };
+  receive(alias, event);
+  receive(local, event, {});
+  assert.deepEqual(updates, []);
+  receive(local, event);
+  assert.deepEqual(updates, [params]);
 });
 
 test("only the bound wrapper can signal an xID switch", () => {

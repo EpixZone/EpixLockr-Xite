@@ -106,6 +106,22 @@ test("management requires a serving, owned Lockr and a stored key", async () => 
   assert.deepEqual(paramsFor("fileWrite"), []);
 });
 
+test("sync is scoped to the selected personal Lockr, never the manager or another clone", async () => {
+  const { manager, paramsFor } = fixture();
+  await manager.connect();
+  const run = manager.forOwner(legacy);
+  const enable = { address: legacy, value: true };
+  await assert.rejects(run("optionalHelpAll", enable), /Open your Lockr/);
+  await run("siteInfo");
+  for (const address of [main, hybrid, index]) {
+    await assert.rejects(run("optionalHelpAll", { address, value: true }), /this Lockr/);
+  }
+  await assert.rejects(run("optionalHelpAll", { address: legacy, value: "false" }), /this Lockr/);
+  await run("optionalHelpAll", enable);
+  await run("optionalHelpAll", { address: legacy, value: false });
+  assert.deepEqual(paramsFor("optionalHelpAll"), [enable, { address: legacy, value: false }]);
+});
+
 test("personal names come from locally available signed catalogs only", async () => {
   const { manager, files, paramsFor } = fixture();
   const [mine] = await manager.connect();

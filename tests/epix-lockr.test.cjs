@@ -1235,6 +1235,7 @@ test("public folder paths need no key, moves leave chunks intact and encryption 
 async function libraryView(library, bindFilePicker) {
   const buttons = new Map();
   const elements = Object.create(null);
+  let onSite;
   function element(tag) {
     return {
       tag, children: [], value: "", parentElement: {}, isConnected: true,
@@ -1261,12 +1262,15 @@ async function libraryView(library, bindFilePicker) {
     FilePreview: { close: noop }, LockrIdentity: require("../identity.js"),
     Files: { ...require("../library.js"), Library: function () { return library; } },
     requireXid: require("../frame.js").requireXid,
-    connectLockr: ready => ready(host, "https://localhost")
+    connectLockr(ready, close, frame, identity, update) {
+      onSite = update;
+      ready(host, "https://localhost");
+    }
   });
   runInContext(readFileSync(require.resolve("../recipient-picker.js"), "utf8"), browser);
   runInContext(readFileSync(require.resolve("../app.js"), "utf8"), browser);
   await new Promise(resolve => setImmediate(resolve));
-  return { buttons, elements };
+  return { buttons, elements, onSite };
 }
 
 function controls(node) {
@@ -1277,6 +1281,64 @@ function rowNames(body) {
   return controls(body).filter(node => node.className === "row-title")
     .map(button => button.children.find(child => child.tag === "span").textContent);
 }
+
+function syncView(enabled, cmd) {
+  return libraryView({
+    address: lockr, own: false, indexed: true, catalog: { files: [] }, refresh: noop, cmd,
+    site: { address: lockr, settings: { serving: true, autodownloadoptional: enabled } }
+  });
+}
+
+test("Sync all Lockr changes only this Lockr on click and accepts false when stopping", async () => {
+  const calls = [];
+  const { elements } = await syncView(false, async (command, params) => {
+    calls.push([command, structuredClone(params)]);
+    return params.value;
+  });
+  const { sync } = elements;
+  const label = () => controls(sync).map(item => item.textContent).join(" ");
+  assert.deepEqual(calls, []);
+  assert.match(label(), /Sync all Lockr/);
+  assert.equal(sync["aria-pressed"], "false");
+  await sync.onclick();
+  assert.match(label(), /Sync on/);
+  assert.equal(sync["aria-pressed"], "true");
+  await sync.onclick();
+  assert.match(label(), /Sync all Lockr/);
+  assert.equal(sync["aria-pressed"], "false");
+  assert.deepEqual(calls, [
+    ["optionalHelpAll", { address: lockr, value: true }],
+    ["optionalHelpAll", { address: lockr, value: false }]
+  ]);
+  await elements.refresh.onclick();
+});
+
+test("declining EpixNet's sync prompt leaves on-demand downloads in place", async () => {
+  const { elements } = await syncView(false, async () => {
+    throw new Error("Optional downloads were not changed");
+  });
+  await elements.sync.onclick();
+  assert.equal(elements.sync["aria-pressed"], "false");
+  assert.match(elements.notice.textContent, /Optional downloads were not changed/);
+  await elements.refresh.onclick();
+});
+
+test("sync follows saved settings and progress only for the open Lockr", async () => {
+  const { elements, onSite } = await syncView(true, noop);
+  const { sync } = elements;
+  assert.equal(sync["aria-pressed"], "true");
+  const settings = { serving: true, autodownloadoptional: true };
+  onSite({ address: lockr, settings, optional_progress: { percent: 42 } });
+  onSite({ address: hybrid, settings: { ...settings, autodownloadoptional: false } });
+  onSite({ address: lockr, event: ["file_done"] });
+  assert.match(controls(sync).map(item => item.textContent).join(" "), /Syncing 42%/);
+  onSite({ address: lockr, settings, optional_left: 5 });
+  assert.equal(sync.textContent, "Sync pending");
+  onSite({ address: lockr, settings: { ...settings, serving: false } });
+  assert.equal(sync.textContent, "Sync paused");
+  onSite({ address: lockr, settings: { ...settings, autodownloadoptional: false } });
+  assert.equal(sync["aria-pressed"], "false");
+});
 
 test("All files pages 100,000 entries across folders without rescanning names on each turn", async () => {
   const folders = Array.from({ length: 25 }, (_, i) => ({ id: Access.id(), name: "Photos " + i, parent: null }));

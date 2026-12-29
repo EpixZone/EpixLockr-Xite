@@ -37,7 +37,7 @@
           <svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
           <input type="search" id="query" placeholder="Search files" aria-label="Search files" maxlength="150">
         </label>
-        <button id="refresh">Refresh</button>
+        <button id="sync" type="button" aria-label="Sync all Lockr" aria-pressed="false" hidden>Sync all Lockr</button>
         <button id="upload" class="primary" hidden>Upload</button>
       </header>
       <div id="content">
@@ -73,7 +73,15 @@
           <button id="connect" class="primary" hidden>Try again</button>
         </section>
         <section id="library" hidden>
-          <div class="heading"><h1 id="title">Epix Lockr</h1><div class="actions" id="actions"></div></div>
+          <div class="heading">
+            <h1 id="title">Epix Lockr</h1>
+            <div class="actions">
+              <button id="refresh" type="button" aria-label="Refresh" title="Refresh listing">
+                <svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="M20 10a8 8 0 1 0-1 7M20 4v6h-6"/></svg>
+              </button>
+              <div class="actions" id="actions"></div>
+            </div>
+          </div>
           <div id="body"></div>
         </section>
       </div>

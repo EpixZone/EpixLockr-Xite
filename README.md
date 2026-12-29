@@ -74,7 +74,15 @@ files. Encrypt files you want to restrict.
 - Choose **Share Lockr**, then **Copy link** to copy the Lockr address.
   **Share** in the file dialog gives you a direct link in the form
   `epix://<address>/?file=<id>`.
-- **Refresh** rereads the local node's synced files. Check the EpixNet
+- Files download on demand by default. To keep a local copy of one Lockr,
+  select **Sync all Lockr** and confirm in EpixNet. This turns on
+  **Pre-download everything** for that Lockr, including future uploads.
+  EpixNet shares downloads by default and respects **Don’t share** in
+  the dashboard. Encrypted files stay encrypted and access stays the same.
+  Select the switch again to stop automatic downloads. Existing copies
+  keep their sharing settings.
+- The **Refresh** icon beside **Share Lockr** rereads the local node's
+  synced files. Check the EpixNet
   publishing notification for peer delivery. Use **Manage Lockr** and
   **Publish again** to retry. Keep a node with all file chunks online.
   A signed catalog alone cannot supply missing files.

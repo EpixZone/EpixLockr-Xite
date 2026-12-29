@@ -189,6 +189,9 @@ const Spaces = (() => {
         check(current, "Open your Lockr first.");
         const key = SETTING + "-" + current.auth_address;
         switch (command) {
+          case "optionalHelpAll":
+            check(params.address === address && typeof params.value === "boolean", "Choose this Lockr to sync.");
+            return this.call(command, { address, value: params.value });
           case "requestKeyAccess": return setting("request");
           case "userGetSettings": return { [key]: (await setting("getSetting")).value };
           case "userSetSettings":

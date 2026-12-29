@@ -58,7 +58,7 @@ function bindFilePicker(frame, origin, nonce, input, select, unavailable) {
 }
 
 // Only the parent wrapper owns the socket. Never replay a write after disconnect.
-function connectLockr(onOpen, onClose, frame = window, onIdentity = () => {}) {
+function connectLockr(onOpen, onClose, frame = window, onIdentity = () => {}, onSite = () => {}) {
   const { parent, location } = frame;
   const nonce = new URLSearchParams(location.search).get("wrapper_nonce");
   let origins = wrapperOrigins(location);
@@ -100,6 +100,7 @@ function connectLockr(onOpen, onClose, frame = window, onIdentity = () => {}) {
         break;
       case "ping": send({ cmd: "response", to: data.id, result: "pong" }); break;
       case "setSiteInfo":
+        onSite(data.params);
         if (data.params?.event?.[0] === "cert_changed") onIdentity();
         break;
       case "wrapperReady": send({ cmd: "innerReady" }); break;

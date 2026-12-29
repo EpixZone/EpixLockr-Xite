@@ -317,7 +317,57 @@
     return folderType === "public" || (folderType === "encrypted" && !!lockr.seed);
   }
 
+  function syncLabel(site) {
+    if (!site.settings.autodownloadoptional) return "Sync all Lockr";
+    if (site.settings.serving === false) return "Sync paused";
+    const percent = site.optional_progress?.percent;
+    if (Number.isFinite(percent)) return "Syncing " + Math.floor(percent) + "%";
+    return site.optional_left > 0 ? "Sync pending" : "Sync on";
+  }
+
+  function renderSync(site) {
+    const control = $("sync");
+    const enabled = site?.settings?.autodownloadoptional;
+    control.hidden = typeof enabled !== "boolean";
+    if (control.hidden) return;
+    control.setAttribute("aria-pressed", String(enabled));
+    control.textContent = syncLabel(site);
+    const bytes = site.settings.size_optional;
+    const total = bytes > 0 ? " (" + size(bytes) + " total)" : "";
+    control.title = enabled
+      ? "Stop automatic downloads. Files already downloaded keep their sharing settings."
+      : "Download and help share all current and future files in this Lockr" + total;
+  }
+
+  // Merger pages also receive updates for other Lockrs. Only copy sync data
+  // for the open one, leaving its catalog, identity and key access untouched.
+  function syncChanged(info) {
+    if (!library?.site || info?.address !== library.address) return;
+    if (typeof info.settings?.autodownloadoptional !== "boolean") return;
+    const site = library.site;
+    site.settings.autodownloadoptional = info.settings.autodownloadoptional;
+    site.settings.serving = info.settings.serving;
+    site.optional_progress = info.optional_progress;
+    site.optional_left = info.optional_left;
+    renderSync(site);
+  }
+
+  async function toggleSync() {
+    const lockr = library;
+    const value = !lockr.site.settings.autodownloadoptional;
+    // EpixNet asks for consent before enabling. A successful stop returns false.
+    const result = await lockr.cmd("optionalHelpAll", { address: lockr.address, value });
+    if (lockr !== library) return;
+    if (result !== value) throw new Error("Refresh to check this Lockr’s sync setting.");
+    lockr.site.settings.autodownloadoptional = value;
+    renderSync(lockr.site);
+    return value
+      ? "Sync is on for this Lockr. EpixNet will share downloads according to your file settings."
+      : "Sync is off. Downloaded files keep their sharing settings.";
+  }
+
   function renderToolbar(lockr) {
+    renderSync(lockr.site);
     const actions = $("actions");
     actions.replaceChildren(button("Share Lockr", () => share(lockr)));
     if (manager) actions.append(lockrLink(lockr.address));
@@ -1958,6 +2008,7 @@
   $("query").oninput = () => { filePage = folderPage = 0; if (library) render(); };
   $("connect").onclick = () => run(start);
   $("refresh").onclick = () => run(refresh);
+  $("sync").onclick = () => run(toggleSync);
   $("upload").onclick = () => run(upload);
   $("close").onclick = () => { if (!busy) { close(); status(""); } };
   panel.oncancel = event => { event.preventDefault(); $("close").click(); };
@@ -1969,5 +2020,5 @@
     host = call;
     $("connect").disabled = false;
     void run(start);
-  }, reset, window, identityChanged);
+  }, reset, window, identityChanged, syncChanged);
 })();
