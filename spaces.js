@@ -197,6 +197,13 @@ const Spaces = (() => {
           case "xidSeal":
           case "xidOpen":
             return this.call(command, identityParams(current, address, params));
+          case "xidBoxUnlock":
+          case "xidBoxOpen":
+            check(current.keyAccess && current.xid_directory && params?.address === address &&
+              current.auth_address === params.signer, "Choose the matching linked identity first.");
+            return this.call(command, params);
+          case "xidBoxLock": return this.call(command, {});
+          case "xidKeyLookup":
           case "xidResolveName":
           case "ecdsaVerify":
           case "ecdsaSign":

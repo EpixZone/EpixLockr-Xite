@@ -72,11 +72,13 @@ const FolderShares = (() => {
     const items = grants(policy).map(({ id, author, path }) => {
       const saved = previous.get(id + author);
       const pin = policy.pins[author];
-      if (saved && prior.policy.pins[author] === pin && JSON.stringify(saved.path) === JSON.stringify(path)) {
+      if (saved && prior.policy.pins[author] === pin &&
+          prior.policy.directory?.[author] === policy.directory?.[author] &&
+          JSON.stringify(saved.path) === JSON.stringify(path)) {
         return saved.box;
       }
       const user = contacts.get(author);
-      check(user && user.fingerprint === pin && cipher.fingerprint(user.key) === pin,
+      check(acl.matchesPin(policy, user) && cipher.fingerprint(user.key) === pin,
         "Check the pinned key for " + author + ".");
       return cipher.sealFolder(address, user, path);
     });
@@ -91,9 +93,17 @@ const FolderShares = (() => {
 
   function open(address, author, seed, boxes) {
     check(Array.isArray(boxes) && boxes.length <= MAX_BOXES);
+    return mergePaths(boxes.map(box => cipher.openFolder(address, author, seed, box)));
+  }
+
+  async function openDirectory(boxes, openBoxes) {
+    check(Array.isArray(boxes) && boxes.length <= MAX_BOXES);
+    return mergePaths(await cipher.openDirectoryFolders(boxes, openBoxes));
+  }
+
+  function mergePaths(paths) {
     const folders = new Map();
-    for (const box of boxes) {
-      const path = cipher.openFolder(address, author, seed, box);
+    for (const path of paths) {
       if (!path) continue;
       let parent = null;
       for (const { id, name } of path) {
@@ -106,7 +116,7 @@ const FolderShares = (() => {
     return [...folders.values()];
   }
 
-  return { seal, open, compareEncoded };
+  return { seal, open, openDirectory, compareEncoded };
 })();
 
 if (typeof module !== "undefined") module.exports = FolderShares;

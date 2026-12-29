@@ -23,11 +23,14 @@ const RecipientPicker = (() => {
   function details(author, contact) {
     const info = element("span", "grow");
     info.append(element("strong", "", contact?.display_name || "Key unavailable"), element("code", "", author));
-    if (contact) info.append(element("code", "", "Fingerprint · " + contact.fingerprint));
+    if (contact) {
+      const source = contact.directory ? "xID directory" : "This Lockr";
+      info.append(element("code", "", source + " · Fingerprint · " + contact.fingerprint));
+    }
     return info;
   }
 
-  // Suggestions are local. Only an explicit search checks the xID and its keys.
+  // Typing filters local contacts. An explicit search checks the xID and its keys.
   function suggestions(library, value, search) {
     const prefix = value.trim().replace(/^@/, "").toLowerCase();
     const names = new Set();

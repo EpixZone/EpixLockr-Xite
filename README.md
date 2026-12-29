@@ -118,36 +118,39 @@ EpixNet signs comments and public encryption keys with the linked identity
 you select. Selecting a name alone publishes nothing. Posting makes that
 name and signer public and can link your activity across Lockrs.
 
-Each linked signer has its own encrypted file key backup per Lockr. Use
-the same signer to open it directly or through **My Lockrs**. In the
-manager, check the xID, personal Lockr and setting in the session prompt
-before you approve access to the backup. You can read public comments
-without that approval.
+Both the manager and personal Lockrs require **xID** at startup. If xID
+is missing, EpixNet asks before downloading it. You can decline and try
+again later. The public Lockr index stays optional.
 
 ## Share an encrypted file
 
-1. The owner and readers [use their xIDs](#use-your-xid) on the **same
-   personal Lockr**. Each opens **xID and encryption** and chooses
-   **Enable encryption**. A different clone has separate keys.
-2. Choose **Use linked xID** for passwordless unlock, or **Use passphrase**
-   to require a separate passphrase of at least 14 characters. Each person
-   chooses independently. Choose **Back up key** and keep the encrypted
-   backup. Restore it on this Lockr with **Restore key** and the original
-   linked identity. Keep any passphrase separately.
-3. The public key is announced in a signed post. If the owner cannot see
-   it, wait for sync, use **Announce key** again and refresh. Lockr checks
-   the signed messages against the current linked identities. A revoked
-   or unverifiable signer cannot receive a new grant.
-4. The owner opens an encrypted folder and chooses **Upload**. To
-   add a reader, enter their xID and choose **Look up**. Select each
-   linked identity that should have access. Compare the full signing
-   address and key fingerprint over another trusted channel. You can
-   also choose a group. Sending a link alone grants no access.
-5. Recipients open the link and choose **Unlock with xID**. Check the
-   requesting Xite, Lockr and signing address before approving **Unlock
-   once** in EpixNet. Passphrase users choose **Unlock key** and enter
-   their own passphrase. Choose **Lock** in **xID and encryption** to
-   hide encrypted names and lock the file key.
+1. Select a linked xID. With Private Channels enabled, EpixNet automatically
+   publishes a separate long-lived public encryption key for each linked
+   address in the signed xID directory. Existing identities enroll in the
+   background. No Mail installation, wallet transaction or relink is needed.
+2. Under **xID and encryption**, choose **Unlock with xID** and confirm
+   the Lockr and signer in EpixNet. A new Lockr needs no separate password.
+   Back up the node's master seed securely. You need it and the original
+   linked address to recover directory shares on a different computer.
+3. Create or open an encrypted folder. Look up a reader by xID in the
+   folder, group or file permissions. Choose the intended linked address
+   and verify its fingerprint with the reader. They can receive a grant
+   before visiting your Lockr. If the key is missing, check directory sync
+   and Private Channels on both nodes. Directory peers can see which xID
+   was requested.
+4. Choose **Upload** inside the folder and review who can read the file.
+   Send the file link after publishing. The link alone grants no access.
+5. The reader chooses **Unlock with xID** on the same linked identity.
+   **Lock** clears the session. Each member unlocks independently.
+
+### Existing Lockr keys
+
+Earlier grants and backups still work. If a reader already announced a key
+on this Lockr, it takes priority here. Owners can use an existing passphrase
+or xID-protected backup to share with new directory readers. A name or key
+change never silently replaces a pinned grant. Restore a missing separate
+key with **Restore key** and the original signer. If a reader has both key
+types here, choose **Unlock directory shares** to read directory grants.
 
 ### Switch an existing key to xID unlock
 
@@ -169,7 +172,7 @@ can upload, organize, moderate or change permissions.
 
 1. In **Groups**, choose **New group**, name it and look up each member
    by xID. Verify the address and key before selecting the signer.
-   Each group supports up to seven members with file keys on this Lockr.
+   Each group supports up to seven readers with verified encryption keys.
    Choose **Review changes**, then **Apply changes**. You can also create an empty group.
 2. In **Folders**, choose **New encrypted folder**. Select a group or individual
    readers. Folders can be nested up to eight levels, and access flows
@@ -245,8 +248,9 @@ in while the xite reads names.
 
 Only unlock keys on a Xite you trust. The Xite you open receives the
 unlocked file key, plaintext and any passphrase you enter. EpixNet keeps
-the xID signing private key on the node. The node saves the encrypted
-backup in the personal Lockr's private settings. With xID unlock, someone
+the xID signing and directory private keys on the node. For separate Lockr
+keys the node saves the encrypted
+backup in the personal Lockr's private settings. With a separate xID-protected backup, someone
 with your linked signing private key and backup can open that file key.
 Use a separate passphrase if you need protection independent of that key.
 The Lockr publishes the public key, ciphertext, sender, exact size and
@@ -267,7 +271,8 @@ See the [file format and security notes](docs/crypto.md).
 Use a local EpixNet node with hybrid Xite support. The manager needs
 `siteClone` and the merger commands. For account features, use a version
 that supports `certXid`, `xidResolveName` and xID-signed user documents.
-Passwordless unlock requires `xidSeal` and `xidOpen` on the local node.
+Directory access requires `xidKeyLookup`, `xidBoxUnlock`, `xidBoxOpen` and
+`xidBoxLock`. Separate xID backups use `xidSeal` and `xidOpen`.
 Managing encrypted backups from **My Lockrs** also needs session approval
 through `mergerSetting`. On older nodes, open the personal Lockr directly.
 

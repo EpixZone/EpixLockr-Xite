@@ -21,7 +21,10 @@ be active and unrevoked. A name with multiple linked signers can have
 multiple distinct file keys. Check the exact address you want to grant.
 
 The same signer can be recognized across Lockrs. Each Lockr uses a
-separate encrypted backup per signer. Reads are limited to 64 local xID
+separate owner key per signer. For directory unlock, the node derives
+it from the master seed, signer and canonical Lockr address. For an
+explicit separate key, the user must retain its encrypted backup.
+Reads are limited to 64 local xID
 directories, 512 messages and 8 MiB in total, with at most 256 messages
 and 1 MiB per directory. The app flags incomplete results.
 
@@ -33,6 +36,31 @@ Existing grants remain until the owner changes access. Compare the full
 linked signing address and key fingerprint over a separate trusted
 channel before sharing. The fingerprint is the first 16 bytes of SHA-256
 of the binary X-Wing public key, shown in lowercase hex.
+
+## xID directory recipients
+
+EpixNet looks up the name in the signed xID directory on demand and
+checks the linked signer against a finalized chain record. Directory
+peers can observe that request. The encrypted owner policy pins the
+signer, fingerprint and directory name. An existing per-Lockr grant
+keeps its original key source. Removing and adding a reader requires
+checking the fingerprint again.
+
+The node holds the directory private key. Unlocking gives the Xite a
+separate, stable 32-byte key for its own owner boxes and access policy.
+The Xite also gets session permission to ask EpixNet to open boxes for
+that exact address and linked signer. An approved manager uses the
+personal Lockr address. The node returns the authenticated plaintext of
+matching boxes only. File chunks still decrypt in the local viewer.
+
+Directory recipients use the same box lengths as older grants with the
+[generic xID box protocol](https://github.com/EpixZone/EpixNet/blob/xid-lockr-media/docs/xid-box.md).
+The authenticated data is the UTF-8 encoding of
+`["epixnet/xid-box/1",address,signer,publicKey,context,encapsulation]`.
+The context is a compact JSON **string** encoding
+`["epix-files/1","box",header,boxCount,slot]` or
+`["epix-files/1",purpose]` for a group or folder notice. The other
+associated data examples below apply to separate Lockr keys.
 
 ## Manager permissions
 

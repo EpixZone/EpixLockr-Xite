@@ -139,7 +139,7 @@
   }
 
   async function loadMemberships(next = view) {
-    if (next === "groups" && indexedVisitor(library) && library.seed) await library.loadGroups();
+    if (next === "groups" && !library.own && library.seed) await library.loadGroups();
   }
 
   async function select(next, folder = null, type = null) {
@@ -194,9 +194,20 @@
     }
     draw();
     const start = performance.now();
-    function batch() {
-      if (!line.isConnected || !library.seed) return;
+    const lockr = library;
+    const key = lockr.seed;
+    const current = () => line.isConnected && library === lockr && lockr.seed === key;
+    async function batch() {
+      if (!current()) return;
       if (panel.open) { scanTimer = setTimeout(batch, 250); return; }
+      const end = Math.min(cursor + 16, queue.length);
+      try {
+        await lockr.prepareKeys(queue.slice(cursor, end));
+      } catch (error) {
+        if (current()) line.replaceChildren(node("small", error.message));
+        return;
+      }
+      if (!current()) return;
       const deadline = performance.now() + 14;
       do {
         const entry = queue[cursor++];
@@ -206,7 +217,7 @@
           try { unlocked.set(entry, library.details(entry)); }
           catch { unlocked.set(entry, null); }
         }
-      } while (cursor < queue.length && performance.now() < deadline);
+      } while (cursor < end && performance.now() < deadline);
       draw();
       if (cursor === queue.length || performance.now() - start > 500) render();
       else scanTimer = setTimeout(batch, 0);
@@ -403,20 +414,40 @@
     }
     const items = [group("actions", node("strong", xid), button("Change xID", chooseXid)),
       node("code", library.profile.author), node("h3", "File encryption")];
-    if (library.backup) savedKeyControls(items);
-    else {
-      const actions = group("actions");
-      if (!library.announcements.length) actions.append(button("Enable encryption", chooseProtection, "primary"));
-      else items.push(node("p", "Your public key is registered. Restore the matching backup on this node."));
-      actions.append(button("Restore key", restoreKey));
-      items.push(actions);
-    }
+    if (library.directoryKey) {
+      items.push(node("p", "Unlocked with xID"), node("small", "Directory key fingerprint"),
+        node("code", FileCrypto.fingerprint(library.directoryKey.encryption_key)),
+        button("Lock", () => {
+          library.lock();
+          render();
+          return profile();
+        }));
+    } else if (library.backup) {
+      savedKeyControls(items);
+      if (!library.own && !library.seed) {
+        items.push(button("Unlock directory shares", () => unlockKey(profile, true)));
+      }
+    } else directoryControls(items);
     show("xID and encryption", ...items);
   }
 
+  function directoryControls(items) {
+    if (library.own && library.announcements.length) {
+      items.push(node("p", "Restore this Lockr’s original owner key to manage encrypted files."));
+    } else {
+      items.push(node("p", "Use your linked identity across Lockrs. EpixNet keeps your private key on this device."),
+        button("Unlock with xID", () => unlockKey(profile, true), "primary"));
+      if (!library.announcements.length && !library.catalog.access) {
+        items.push(button("Set up a separate Lockr key", chooseProtection));
+      }
+    }
+    items.push(button("Restore key", restoreKey));
+  }
+
   function unlockLabel(lockr) {
-    if (!lockr.backup) return "Set up encryption";
-    return lockr.identityKey ? "Unlock with xID" : "Unlock key";
+    if (!lockr.usingXid) return "Select xID";
+    if (!lockr.backup && lockr.own && lockr.announcements.length) return "Restore key";
+    return !lockr.backup || lockr.identityKey ? "Unlock with xID" : "Unlock key";
   }
 
   function savedKeyControls(items) {
@@ -517,13 +548,18 @@
     setTimeout(() => URL.revokeObjectURL(anchor.href), 30000);
   }
 
-  async function unlockKey(next) {
-    if (!library.usingXid || !library.backup) return profile();
+  async function unlockKey(next, directory = false) {
+    if (!library.usingXid || !library.keyAccess) return profile();
+    if (!library.backup && library.own && library.announcements.length) return profile();
     async function resume() {
       close();
       await loadMemberships();
       render();
       if (next !== render) return next();
+    }
+    if (directory || !library.backup) {
+      await library.unlockDirectory();
+      return resume();
     }
     if (library.identityKey) {
       await library.unlockIdentity();
@@ -1304,7 +1340,9 @@
   }
 
   async function filePanel(lockr, entry) {
-    const details = await library.details(entry);
+    await lockr.prepareKeys([entry]);
+    if (lockr !== library) return;
+    const details = lockr.details(entry);
     const title = details.name;
     const actions = group("actions");
     const content = group("preview");
@@ -1595,6 +1633,8 @@
 
   async function start() {
     try {
+      $("connect").hidden = true;
+      await requireXid(host, message => { $("hint").textContent = message; });
       const site = await host("siteInfo");
       accountXid = Files.selectedXid(site);
       if (site.content?.lockr_manager === true) {
@@ -1617,7 +1657,7 @@
       const file = await library.findFile(linked);
       linked = null;
       if (!file) throw new Error("This file is no longer listed.");
-      if (file.envelope && !library.backup) {
+      if (file.envelope && !library.usingXid) {
         show("Encrypted file", node("p", "This link does not grant access. Use the xID chosen by the sender on this Lockr."),
           button("Use xID", profile, "primary"));
       } else await openEntry(file);

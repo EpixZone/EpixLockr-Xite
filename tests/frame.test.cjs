@@ -92,3 +92,26 @@ test("only the bound wrapper can signal an xID switch", () => {
   receive(local, event);
   assert.equal(changed, 1);
 });
+
+test("the manager and personal Lockrs require only xID and ask just once per download", async () => {
+  const { requireXid } = require("../frame.js");
+  const address = "epix1xauthduuyn63k6kj54jzgp4l8nnjlhrsyaku8c";
+  const fs = require("node:fs");
+  const path = require("node:path");
+  for (const name of ["content.json", "content.json-default"]) {
+    const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, "..", name)));
+    assert.deepEqual(manifest.prerequisites, [{ address, title: "xID", required: true }]);
+  }
+  const requests = [];
+  const statuses = ["downloading", "downloading", "ready"];
+  await requireXid(async (cmd, params) => {
+    assert.equal(cmd, "xitePrerequisite");
+    assert.equal(params.address, address);
+    requests.push(params.download);
+    return { address, status: statuses.shift() };
+  }, () => {}, async () => {});
+  assert.deepEqual(requests, [true, false, false]);
+  for (const reply of [{ address, status: "declined" }, { address: legacy, status: "ready" }, null]) {
+    await assert.rejects(requireXid(async () => reply, () => {}), /xID/);
+  }
+});

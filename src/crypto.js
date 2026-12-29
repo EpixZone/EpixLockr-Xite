@@ -1,5 +1,5 @@
-// Runs entirely in the Lockr page. The caller verifies the signed Lockr
-// catalog and xID key announcements before supplying their data.
+// The caller verifies the signed Lockr catalog and xID keys. Directory
+// recipients open their boxes through EpixNet, which retains the private key.
 import { ml_kem768_x25519 as xwing } from "@noble/post-quantum/hybrid.js";
 import { xchacha20poly1305 as aead } from "@noble/ciphers/chacha.js";
 import { hkdf } from "@noble/hashes/hkdf.js";
@@ -101,8 +101,30 @@ export function fingerprint(key) {
   return bytesToHex(sha256(decode(key, xwing.lengths.publicKey)).subarray(0, 16));
 }
 
-function associatedData(label, ...parts) {
-  return utf8ToBytes(JSON.stringify(["epix-files/1", label, ...parts]));
+function context(...parts) {
+  return JSON.stringify(["epix-files/1", ...parts]);
+}
+function associatedData(...parts) {
+  return utf8ToBytes(context(...parts));
+}
+
+function directoryData(address, { author, key }, domain, cipherText) {
+  checkNoticeTarget(address, author);
+  return utf8ToBytes(JSON.stringify(["epixnet/xid-box/1", address, author, key, domain, encode(cipherText)]));
+}
+
+// Requests contain only opaque boxes and public context. The native protocol
+// returns one result per slot in the same order, including null for misses.
+async function openBoxes(requests, open) {
+  const results = [];
+  for (let i = 0; i < requests.length; i += 32) {
+    const batch = requests.slice(i, i + 32);
+    const values = await open(batch);
+    check(Array.isArray(values) && values.length === batch.length &&
+      values.every(value => value === null || typeof value === "string"), "Invalid xID box reply.");
+    results.push(...values);
+  }
+  return results;
 }
 function write(key, data, ad) {
   const nonce = randomBytes(NONCE);
@@ -208,7 +230,9 @@ function sealNotice(type, lockr, recipient, plain) {
     check(plain.length >= type.min && plain.length <= type.max);
     const pair = xwing.encapsulate(decode(key, xwing.lengths.publicKey));
     sharedSecret = pair.sharedSecret;
-    const ad = associatedData(type.domain, lockr, author, key, encode(pair.cipherText));
+    const ad = recipient.directory === true
+      ? directoryData(lockr, recipient, context(type.domain), pair.cipherText)
+      : associatedData(type.domain, lockr, author, key, encode(pair.cipherText));
     return encode(concatBytes(pair.cipherText, write(sharedSecret, plain, ad)));
   } finally {
     sharedSecret?.fill(0);
@@ -235,6 +259,26 @@ function openNotice(type, lockr, author, seed, encoded) {
     sharedSecret?.fill(0);
     plain?.fill(0);
   }
+}
+
+async function openDirectoryNotices(type, boxes, open) {
+  const domain = context(type.domain);
+  const sizes = boxes.map(box => decodeNotice(type, box).length - NOTICE_OVERHEAD);
+  const results = await openBoxes(boxes.map(box => ({ context: domain, box })), open);
+  return results.map((value, i) => {
+    if (value === null) return null;
+    const plain = decode(value, sizes[i]);
+    try { return type.parse(plain); }
+    finally { plain.fill(0); }
+  });
+}
+
+export function openDirectoryMemberships(boxes, open) {
+  return openDirectoryNotices(MEMBERSHIP, boxes, open);
+}
+
+export function openDirectoryFolders(boxes, open) {
+  return openDirectoryNotices(FOLDER, boxes, open);
 }
 
 function readGroup(plain) {
@@ -323,6 +367,23 @@ function boxData(envelope, slot, author, key, cipherText) {
   return associatedData("box", header(envelope), envelope.boxes.length, slot, author, key, encode(cipherText));
 }
 
+function boxContext(envelope, slot) {
+  return context("box", header(envelope), envelope.boxes.length, slot);
+}
+
+export async function openDirectoryKeys(envelopes, open) {
+  const files = envelopes.map(envelope => validateEnvelope(envelope).boxes.map((box, slot) =>
+    ({ context: boxContext(envelope, slot), box })));
+  const results = await openBoxes(files.flat(), open);
+  let offset = 0;
+  return files.map(boxes => {
+    const matches = results.slice(offset, offset + boxes.length).filter(value => value !== null);
+    offset += boxes.length;
+    check(matches.length <= 1, "Conflicting xID file keys.");
+    return matches.length ? decode(matches[0], KEY) : null;
+  });
+}
+
 function wrap(kind, { hub, id, size, author }, key, recipients) {
   check(Array.isArray(recipients) && recipients.length >= 1 && recipients.length <= 8 &&
     recipients[0]?.author === author, "Include the sender first and up to seven other recipients.");
@@ -337,7 +398,9 @@ function wrap(kind, { hub, id, size, author }, key, recipients) {
     keys.add(person.key);
     const { sharedSecret, cipherText } = xwing.encapsulate(decode(person.key, xwing.lengths.publicKey));
     try {
-      const ad = boxData(envelope, slot, person.author, person.key, cipherText);
+      const ad = person.directory === true
+        ? directoryData(hub, person, boxContext(envelope, slot), cipherText)
+        : boxData(envelope, slot, person.author, person.key, cipherText);
       envelope.boxes[slot] = encode(concatBytes(cipherText, write(sharedSecret, key, ad)));
     } finally { sharedSecret.fill(0); }
   }

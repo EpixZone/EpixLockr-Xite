@@ -1255,7 +1255,9 @@ test("Upload follows the open folder and disappears when the owner leaves it or 
   const browser = createContext({
     Access, document, setTimeout, clearTimeout, URL, URLSearchParams, location: {}, window: {}, addEventListener: noop,
     Files: { ...require("../library.js"), Library: function () { return library; } },
-    connectLockr: ready => ready(() => ({}), "https://localhost")
+    requireXid: require("../frame.js").requireXid,
+    connectLockr: ready => ready((cmd, params) =>
+      cmd === "xitePrerequisite" ? { address: params.address, status: "ready" } : {}, "https://localhost")
   });
   runInContext(readFileSync(require.resolve("../app.js"), "utf8"), browser);
   await new Promise(resolve => setImmediate(resolve));

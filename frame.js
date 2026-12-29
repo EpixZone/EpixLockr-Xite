@@ -83,4 +83,21 @@ function connectLockr(onOpen, onClose, frame = window, onIdentity = () => {}) {
   send({ cmd: "wrapperSetViewport", params: "width=device-width, initial-scale=1" });
 }
 
-if (typeof module !== "undefined") module.exports = { connectLockr, wrapperOrigins };
+// Only the initial request may prompt. Poll the same download on this
+// connection and keep optional dependencies out of startup.
+async function requireXid(cmd, update, wait = () => new Promise(resolve => setTimeout(resolve, 1500))) {
+  const address = "epix1xauthduuyn63k6kj54jzgp4l8nnjlhrsyaku8c";
+  update("Checking the xID directory…");
+  for (let step = 0; step <= 80; step++) {
+    const reply = await cmd("xitePrerequisite", { address, download: step === 0 });
+    if (reply?.address !== address) break;
+    if (reply.status === "ready") return;
+    if (reply.status === "declined") throw new Error("Epix Lockr needs xID. Try again to install it.");
+    if (reply.status !== "downloading") break;
+    update("Downloading xID from peers…");
+    await wait();
+  }
+  throw new Error("Waiting for xID. Try again when a peer is online.");
+}
+
+if (typeof module !== "undefined") module.exports = { connectLockr, wrapperOrigins, requireXid };

@@ -13,7 +13,7 @@ const LockrIdentity = (() => {
   const KEY = "epix-files/1/x-wing";
   const COMMENT = "epix-files/1/comment";
   const changed = "The selected xID or Lockr changed. Refresh and try again.";
-  const isName = name => typeof name === "string" && /^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?\.epix$/.test(name);
+  const { isName } = acl;
   const isSigner = value => cipher.isLockrAddress(value) && value.length === 43;
   const cert = name => name.slice(0, -5) + "@xid.epix";
   const path = name => USERS + "/" + name + "/";
@@ -141,9 +141,28 @@ const LockrIdentity = (() => {
     check([...keys.values()].some(Boolean), "This xID has no active linked identities.");
     const { messages } = await documentFor(cmd, address, name, { messages: MAX_MESSAGES, bytes: MAX_BYTES });
     await verifyHistory(cmd, address, name, messages, keys);
-    const view = { profiles: [], public_messages: [] };
+    const view = { profiles: [], public_messages: [], keys };
     append(view, name, own, keys, messages);
     return view;
+  }
+
+  // EpixNet verifies the signed directory record. Also require an active
+  // signer in the matching xID snapshot and reject the entire reply on conflict.
+  async function directory(cmd, name, keys) {
+    check(isName(name), "Enter a valid xID.");
+    const reply = await cmd("xidKeyLookup", { name });
+    check(fields(reply, ["name", "identities"]) && reply.name === name &&
+      Array.isArray(reply.identities) && reply.identities.length <= 64);
+    const active = keys ?? await linkedKeys(cmd, name);
+    const found = new Map();
+    for (const entry of reply.identities) {
+      check(fields(entry, ["address", "encryption_key"]));
+      const { address: author, encryption_key: key } = entry;
+      check(isSigner(author) && active.get(author) && !found.has(author) && cipher.validPublicKey(key));
+      found.set(author, { author, name, key, directory: true, fingerprint: cipher.fingerprint(key),
+        display_name: name + " (verified)" });
+    }
+    return [...found.values()];
   }
 
   async function directoryNames(cmd, own, priority) {
@@ -239,7 +258,7 @@ const LockrIdentity = (() => {
     return { publish: { status: result === "ok" ? "published" : "local_only" } };
   }
 
-  return { read, post, isName, lookup };
+  return { read, post, isName, lookup, directory };
 })();
 
 if (typeof module !== "undefined") module.exports = LockrIdentity;
