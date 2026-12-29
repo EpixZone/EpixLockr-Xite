@@ -150,7 +150,69 @@ const RecipientPicker = (() => {
     return { list, values: () => [...members] };
   }
 
-  return { create };
+  function grantOption(id, label, detail, entries, inherited = false) {
+    const row = element("label", "choice");
+    // Inherited checkboxes track exceptions. Direct ones track selections.
+    const checked = inherited ? !entries.has(id) : entries.has(id);
+    const box = Object.assign(element("input"), { type: "checkbox", value: id, checked });
+    box.onchange = () => {
+      const included = inherited ? !box.checked : box.checked;
+      if (included) entries.add(id);
+      else entries.delete(id);
+    };
+    const info = element("span", "grow");
+    info.append(element("strong", "", label), element("small", "", detail));
+    row.append(box, info);
+    return row;
+  }
+
+  // An inherited check follows the folder. Only an unchecked grant adds a
+  // file exception. Keep separate direct grants intact when moving a file.
+  function grants(groups, rule, readerName) {
+    const list = element("div", "grants");
+    const direct = new Set(rule.groups);
+    const skipGroups = new Set(rule.exclude?.groups);
+    const skipPeople = new Set(rule.exclude?.people);
+
+    function setFolder(inherited) {
+      list.replaceChildren();
+      const fromFolder = new Set(inherited?.groups);
+      const inheritedRows = element("div", "choices");
+      const directRows = element("div", "choices");
+      for (const { id, name, members } of groups) {
+        const detail = members.map(readerName).join(", ") || "No members";
+        if (fromFolder.has(id)) {
+          inheritedRows.append(grantOption(id, "Group · " + name, detail, skipGroups, true));
+          if (!direct.has(id)) continue;
+        }
+        directRows.append(grantOption(id, name, detail, direct));
+      }
+      for (const author of inherited?.people || []) {
+        inheritedRows.append(grantOption(author, readerName(author), author, skipPeople, true));
+      }
+      if (inheritedRows.children.length) {
+        const section = element("div", "inherited");
+        section.append(element("strong", "", "Inherited from folder"),
+          element("small", "", "Uncheck a group or reader for this file only. Other grants still apply."), inheritedRows);
+        list.append(section);
+      }
+      if (directRows.children.length) {
+        list.append(element("strong", "", inherited ? "Direct groups" : "Groups"), directRows);
+      }
+      list.hidden = !list.children.length;
+    }
+
+    function values() {
+      const result = { groups: [...direct] };
+      if (skipGroups.size || skipPeople.size) {
+        result.exclude = { groups: [...skipGroups], people: [...skipPeople] };
+      }
+      return result;
+    }
+    return { list, setFolder, values };
+  }
+
+  return { create, grants };
 })();
 
 if (typeof module !== "undefined") module.exports = RecipientPicker;

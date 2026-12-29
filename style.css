@@ -155,6 +155,13 @@ a.button:hover { background: #eef4ee }
 .grants { display: grid; gap: 10px; min-width: 0; grid-template-columns: minmax(0, 1fr) }
 .grants .choices { margin: 0; max-height: 152px }
 .choices .choice { cursor: pointer }
+.key-method { display: grid; gap: 10px; padding: 16px; border: 1px solid var(--line); border-radius: 12px; min-width: 0 }
+.key-method:has(.primary) { background: #f1f7f3; border-color: #b2c8bd }
+.inherited { padding: 12px 14px; border: 1px solid var(--line); border-radius: 10px; background: #f7f9f7 }
+.inherited > small { margin: 2px 0 6px }
+.inherited .choice { border-top: 1px solid var(--line) }
+.inherited .choice strong { white-space: normal }
+.grants .choice small { font-weight: 400; font-size: 13px }
 .crumbs { margin: 0 0 16px; gap: 4px }
 .crumbs button, .plain, .change { overflow-wrap: anywhere; min-width: 0; max-width: 100% }
 .review { max-height: 32vh; overflow-y: auto }

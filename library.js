@@ -84,6 +84,39 @@ const Files = (() => {
   function check(ok, error = "Invalid Lockr data.") {
     if (!ok) throw new Error(error);
   }
+
+  const changedIdentity = "xID changed. Refresh and unlock your key.";
+  const changedBackup = "The saved file key changed. Refresh before continuing.";
+
+  function keyFields(value, keys) {
+    return value && typeof value === "object" && !Array.isArray(value) &&
+      Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
+  }
+
+  function validBackup(backup) {
+    if (!keyFields(backup, ["scope", "fingerprint", "locked"]) || !matches(fileId, backup.fingerprint)) return false;
+    const { locked } = backup;
+    if (locked?.v === 1) return keyFields(locked, ["v", "salt", "data"]);
+    return locked?.v === 2 && keyFields(locked, ["v", "data"]);
+  }
+
+  function sameBackup(saved, expected) {
+    return validBackup(saved) && validBackup(expected) && saved.scope === expected.scope &&
+      saved.fingerprint === expected.fingerprint && saved.locked.v === expected.locked.v &&
+      saved.locked.data === expected.locked.data && saved.locked.salt === expected.locked.salt;
+  }
+
+  function verifySeed(seed, fingerprint) {
+    check(cipher.fingerprint(cipher.publicKey(seed)) === fingerprint, "Invalid key backup.");
+  }
+
+  function identityCiphertext(data) {
+    // Keep a full exported backup below 4 KiB and never persist an echoed seed.
+    check(typeof data === "string" && data.length > 44 && data.length <= 3072 &&
+      btoa(atob(data)) === data, "Invalid xID key backup.");
+    return data;
+  }
+
   function encode(bytes) {
     let result = "";
     for (let i = 0; i < bytes.length; i += 8192) {
@@ -419,7 +452,7 @@ const Files = (() => {
       if (!this.usingXid || selectedXid(site) !== this.xid || site.auth_address !== this.signer ||
           (site.content?.address || site.address) !== this.address || site.keyAccess === false) {
         this.lock();
-        throw new Error("xID changed. Refresh and unlock your key.");
+        throw new Error(changedIdentity);
       }
       return site;
     }
@@ -437,22 +470,113 @@ const Files = (() => {
       this.#closeReaders();
     }
 
+    get identityKey() {
+      return this.backup?.locked?.v === 2;
+    }
+
+    async #checkScope(scope, xid) {
+      const site = await this.checkSelection();
+      check(this.scope === scope && this.xid === xid, changedIdentity);
+      return site;
+    }
+
+    async #writeBackup(fileKey, previous = null) {
+      const { scope } = fileKey;
+      const { xid, setting } = this;
+      await this.#checkScope(scope, xid);
+      const current = await this.cmd("userGetSettings");
+      if (previous) check(previous === this.backup && sameBackup(current?.[setting], previous), changedBackup);
+      else check(current?.[setting] == null, "A key already exists. Refresh and unlock it.");
+      const site = await this.#checkScope(scope, xid);
+      if (previous) {
+        check(!site.managedLockr && !site.content?.lockr_manager, "Open the personal Lockr directly.");
+      }
+      const settings = { ...current, [setting]: fileKey };
+      check(await this.cmd("userSetSettings", { settings }) === "ok", "Could not save the key.");
+      const saved = (await this.cmd("userGetSettings"))?.[setting];
+      await this.#checkScope(scope, xid);
+      check(sameBackup(saved, fileKey), "Could not verify the saved key.");
+      this.backup = saved;
+    }
+
     async saveKey(locked, seed, scope) {
-      await this.checkSelection();
-      check(scope === this.scope, "xID changed. Refresh and unlock your key.");
       const key = cipher.publicKey(seed);
       check(this.announcements.every(post => post.text === key), "This account has a different file key. Restore its backup.");
-      const current = await this.cmd("userGetSettings");
-      check(!current?.[this.setting], "A key already exists. Refresh and unlock it.");
-      const fileKey = { scope, locked, fingerprint: cipher.fingerprint(key) };
-      check(await this.cmd("userSetSettings", { settings: { ...current, [this.setting]: fileKey } }) === "ok", "Could not save the key.");
-      const saved = (await this.cmd("userGetSettings"))[this.setting];
-      check(saved?.scope === scope && saved.fingerprint === fileKey.fingerprint &&
-        saved.locked?.data === locked.data && saved.locked?.salt === locked.salt, "Could not verify the saved key.");
-      this.backup = saved;
+      await this.#writeBackup({ scope, locked, fingerprint: cipher.fingerprint(key) });
       this.seed = seed;
       this.activeAuthor = this.profile.author;
       return this.announceKey();
+    }
+
+    // A wrapper prompt can outlive a change of xID, signer or on-chain link.
+    // Verify the selected directory and its signed history on both sides.
+    async #verifyIdentity(scope, xid, fingerprint) {
+      const site = await this.#checkScope(scope, xid);
+      try {
+        const view = await this.identity.lookup(this.cmd, this.address, site, xid);
+        await this.#checkScope(scope, xid);
+        check(view.profiles.some(person => this.isSelected(person)), "Select an active linked xID signer.");
+        const own = view.public_messages.filter(post => post.room === KEY_ROOM && post.author === this.signer);
+        check(own.every(post => cipher.fingerprint(post.text) === fingerprint),
+          "This account has a different file key. Restore its backup.");
+      } catch (error) {
+        this.lock();
+        throw error;
+      }
+    }
+
+    async #identityCommand(command, value, scope, fingerprint) {
+      const { xid, signer, address } = this;
+      await this.#verifyIdentity(scope, xid, fingerprint);
+      const result = await this.cmd(command, { address, key: "fileKey", signer, value });
+      await this.#verifyIdentity(scope, xid, fingerprint);
+      return result;
+    }
+
+    async #sealIdentity(seed, scope) {
+      const fingerprint = cipher.fingerprint(cipher.publicKey(seed));
+      const data = await this.#identityCommand("xidSeal", seed, scope, fingerprint);
+      return { v: 2, data: identityCiphertext(data) };
+    }
+
+    async createIdentityKey() {
+      check(!this.backup && !this.announcements.length, "Restore your existing key for this Lockr.");
+      const scope = this.scope;
+      const seed = cipher.newSeed();
+      return this.saveKey(await this.#sealIdentity(seed, scope), seed, scope);
+    }
+
+    async unlockIdentity(backup = this.backup) {
+      check(backup?.scope === this.scope, "This key belongs to another Lockr or identity.");
+      const { backup: installed, xid } = this;
+      check(!installed || installed === backup, "A key already exists here.");
+      check(validBackup(backup) && backup.locked.v === 2, "Invalid xID key backup.");
+      const { scope, fingerprint } = backup;
+      const data = identityCiphertext(backup.locked.data);
+      const seed = await this.#identityCommand("xidOpen", data, scope, fingerprint);
+      verifySeed(seed, fingerprint);
+      check(installed === this.backup, changedBackup);
+      if (!installed) return this.saveKey({ v: 2, data }, seed, scope);
+      const current = await this.cmd("userGetSettings");
+      await this.#checkScope(scope, xid);
+      check(backup === this.backup && sameBackup(current?.[this.setting], backup), changedBackup);
+      this.seed = seed;
+      this.activeAuthor = this.profile.author;
+      await this.discoverFolders();
+    }
+
+    async enableIdentityUnlock() {
+      const { seed, backup, scope } = this;
+      check(!this.site.managedLockr && !this.site.content?.lockr_manager, "Open the personal Lockr directly.");
+      check(seed && this.activeAuthor === this.signer && backup?.locked?.v === 1 && backup.scope === scope,
+        "Unlock the passphrase backup first.");
+      verifySeed(seed, backup.fingerprint);
+      const current = await this.cmd("userGetSettings");
+      check(sameBackup(current?.[this.setting], backup), changedBackup);
+      const locked = await this.#sealIdentity(seed, scope);
+      check(seed === this.seed && backup === this.backup, changedBackup);
+      await this.#writeBackup({ ...backup, locked }, backup);
+      return "xID unlock enabled. Download the updated backup.";
     }
 
     async createKey(password) {
@@ -465,8 +589,9 @@ const Files = (() => {
 
     async unlock(password, backup = this.backup) {
       check(backup?.scope === this.scope, "This key belongs to another Lockr or identity.");
+      check(!this.identityKey, "Use xID unlock for this file key.");
       const seed = await cipher.unlock(backup.locked, password, this.scope);
-      check(cipher.fingerprint(cipher.publicKey(seed)) === backup.fingerprint, "Invalid key backup.");
+      verifySeed(seed, backup.fingerprint);
       if (!this.backup) return this.saveKey(backup.locked, seed, backup.scope);
       await this.checkSelection();
       check(backup === this.backup && backup.scope === this.scope, "A key already exists here.");
@@ -861,13 +986,30 @@ const Files = (() => {
     }
 
     #preparePublicUpload(entry, details, options, catalog) {
-      check(!options.groups?.length && !options.people?.length, "Only encrypted files can have private grants.");
+      check(!options.groups?.length && !options.people?.length && !Object.hasOwn(options, "exclude"),
+        "Only encrypted files can have private grants.");
       if (options.folder != null) {
         this.publicFolders().path(options.folder);
         entry.folder = options.folder;
       }
       Object.assign(entry, details);
       if (!entry.folder) this.checkRoot(catalog);
+    }
+
+    #uploadPolicy(id, recipients, options) {
+      check(this.seed && this.activeAuthor === this.profile?.author && Array.isArray(recipients) &&
+        recipients.length <= 7, "Unlock your key and select up to seven people.");
+      const people = recipients.map(contact => {
+        check(this.contacts.includes(contact), "Unknown recipient. Refresh before sharing.");
+        return contact.author;
+      });
+      const rule = { id, folder: options.folder ?? null, groups: options.groups ?? [], people };
+      if (Object.hasOwn(options, "exclude")) rule.exclude = options.exclude;
+      const next = this.policy();
+      next.files.push(rule);
+      const policy = acl.validate(acl.pin(next, recipients), this.activeAuthor);
+      // Use the same validated snapshot for key wrapping and the owner's saved rule.
+      return { policy, rule: policy.files.at(-1) };
     }
 
     async upload(file, recipients, progress, options = {}) {
@@ -888,16 +1030,7 @@ const Files = (() => {
         if (recipients === null) {
           this.#preparePublicUpload(entry, details, options, catalog);
         } else {
-          check(this.seed && this.activeAuthor === this.profile?.author && Array.isArray(recipients) &&
-            recipients.length <= 7, "Unlock your key and select up to seven people.");
-          const rule = { id, folder: options.folder ?? null, groups: options.groups ?? [],
-            people: recipients.map(contact => {
-              check(this.contacts.includes(contact), "Unknown recipient. Refresh before sharing.");
-              return contact.author;
-            }) };
-          const next = this.policy();
-          next.files.push(rule);
-          const policy = acl.validate(acl.pin(next, recipients), this.activeAuthor);
+          const { policy, rule } = this.#uploadPolicy(id, recipients, options);
           if (!rule.folder) this.checkRoot(catalog, policy);
           const readers = this.recipients(policy, rule, await this.freshContacts());
           catalog.access = this.sealPolicy(policy);

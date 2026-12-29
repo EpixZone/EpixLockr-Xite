@@ -1230,10 +1230,273 @@ test("public folder paths need no key, moves leave chunks intact and encryption 
   assert.throws(() => anonymous.details(anonymous.catalog.files[0]), /Unlock/);
 });
 
+test("Upload follows the open folder and disappears when the owner leaves it or loses access", async () => {
+  const policy = Access.empty();
+  policy.folders.push({ id: Access.id(), name: "Private", parent: null, people: [], groups: [] });
+  const catalog = { folders: [{ id: Access.id(), name: "Photos", parent: null }], files: [] };
+  const library = { catalog, own: true, seed: cipher.newSeed(), policy: () => policy, refresh: noop, loadFolder: noop };
+
+  // Run the actual navigation callbacks. Only track named buttons and toolbar elements.
+  const buttons = new Map();
+  const elements = Object.create(null);
+  function element(tag) {
+    return {
+      value: "", parentElement: {}, setAttribute: noop, replaceChildren: noop,
+      append(child) {
+        if (tag === "button" && child.textContent) buttons.set(child.textContent, this);
+      }
+    };
+  }
+  const document = {
+    getElementById: id => elements[id] ??= element(),
+    querySelector: () => ({ cloneNode: element }),
+    createElement: element, createElementNS: element
+  };
+  const browser = createContext({
+    Access, document, setTimeout, clearTimeout, URL, URLSearchParams, location: {}, window: {}, addEventListener: noop,
+    Files: { ...require("../library.js"), Library: function () { return library; } },
+    connectLockr: ready => ready(() => ({}), "https://localhost")
+  });
+  runInContext(readFileSync(require.resolve("../app.js"), "utf8"), browser);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(elements.upload.hidden, true);
+  await buttons.get("Photos").onclick();
+  assert.equal(elements.upload.hidden, false);
+  await buttons.get("Groups").onclick();
+  assert.equal(elements.upload.hidden, true);
+  await buttons.get("All files").onclick();
+  assert.equal(elements.upload.hidden, true);
+  assert.equal(buttons.has("Upload a file"), false);
+  await buttons.get("Browse folders").onclick();
+  await buttons.get("Photos").onclick();
+  await buttons.get("All folders").onclick();
+  assert.equal(elements.upload.hidden, true);
+  await buttons.get("Private").onclick();
+  assert.equal(elements.upload.hidden, false);
+  library.seed = null;
+  await elements.refresh.onclick();
+  assert.equal(elements.upload.hidden, true);
+  await buttons.get("Photos").onclick();
+  assert.equal(elements.upload.hidden, false);
+  await buttons.get("All folders").onclick();
+  library.own = false;
+  await buttons.get("Photos").onclick();
+  assert.equal(elements.notice.textContent, "");
+  assert.equal(elements.upload.hidden, true);
+});
+
 test("personal Lockrs have no directory or cloning controls and the manager retains creation and discovery", () => {
   const app = readFileSync(require.resolve("../app.js"), "utf8");
   assert.doesNotMatch(app, /Recommendations|Add Lockr|Unlist|Cloned from|Clone this Lockr|Clone to get started|"Clone"/);
   assert.match(app, /button\("Create Lockr", createLockr/);
   assert.match(app, /button\("Explore Lockrs", explore/);
   assert.equal(Object.hasOwn(template, "links"), false);
+});
+
+// Stand in for the native key store. Only the matching address, setting and
+// signer can open the opaque handle. File encryption still uses real keys.
+function identityKeyFixture() {
+  const state = fixture();
+  const handles = new Map();
+  const linked = new Set(names.keys());
+  state.identity.lookup = async (cmd, target, site, name) => {
+    assert.equal(name, site.xid_directory);
+    const view = await state.identity.read(cmd, target, site);
+    view.profiles = view.profiles.filter(profile => linked.has(profile.author));
+    return view;
+  };
+  function client(author = reader) {
+    const node = state.client(author);
+    const dispatch = node.library.cmd;
+    node.library.cmd = async (cmd, params) => {
+      if (cmd !== "xidSeal" && cmd !== "xidOpen") return dispatch(cmd, params);
+      node.calls.push([cmd, params]);
+      const { value, ...scope } = params;
+      assert.deepEqual(scope, { address: lockr, key: "fileKey", signer: author });
+      if (cmd === "xidSeal") {
+        const data = Buffer.from(crypto.getRandomValues(new Uint8Array(96))).toString("base64");
+        handles.set(data, { scope, seed: value });
+        return data;
+      }
+      const handle = handles.get(value);
+      assert.deepEqual(handle?.scope, scope);
+      return handle.seed;
+    };
+    return node;
+  }
+  return { ...state, linked, client };
+}
+
+test("xID backups unlock and restore the announced file key with a fresh native open each time", async () => {
+  const { client, messages } = identityKeyFixture();
+  const { library, calls } = client();
+  await library.refresh();
+  assert.equal(library.identityKey, false);
+  await library.createIdentityKey();
+  const { seed, backup } = library;
+  assert.equal(library.identityKey, true);
+  assert.deepEqual(Object.keys(backup.locked).sort((a, b) => a.localeCompare(b)), ["data", "v"]);
+  assert.equal(backup.fingerprint, cipher.fingerprint(cipher.publicKey(seed)));
+  assert.ok(!JSON.stringify([backup, messages]).includes(seed));
+  const sender = client(owner).library;
+  await sender.refresh();
+  await sender.createIdentityKey();
+  await sender.upload(note, [sender.contacts.find(contact => contact.author === reader)], noop);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    library.lock();
+    await library.unlockIdentity();
+    assert.equal(library.seed, seed);
+  }
+  assert.equal(calls.filter(([cmd]) => cmd === "xidOpen").length, 2);
+  const restored = client().library;
+  await restored.refresh();
+  await assert.rejects(restored.createIdentityKey(), /Restore/);
+  await restored.unlockIdentity(structuredClone(backup));
+  assert.deepEqual(restored.backup, backup);
+  assert.equal(await (await restored.download(restored.catalog.files[0], noop)).text(), await note.text());
+  const stranger = client(outsider);
+  await stranger.library.refresh();
+  await assert.rejects(stranger.library.unlockIdentity(backup), /another Lockr or identity/);
+  assert.ok(!stranger.calls.some(([cmd]) => cmd === "xidOpen"));
+});
+
+test("xID key commands check signer selection and active links on both sides of a prompt", async () => {
+  const { client, messages, linked } = identityKeyFixture();
+  const { library, site, calls } = client();
+  await library.refresh();
+  linked.delete(reader);
+  await assert.rejects(library.createIdentityKey(), /active linked/);
+  assert.ok(!calls.some(([cmd]) => cmd === "xidSeal"));
+  linked.add(reader);
+  const dispatch = library.cmd;
+  library.cmd = async (cmd, args) => {
+    const result = await dispatch(cmd, args);
+    if (cmd === "xidSeal") selectXid(site, outsider);
+    return result;
+  };
+  await assert.rejects(library.createIdentityKey(), /xID changed/);
+  assert.deepEqual(messages, []);
+  assert.ok(!calls.some(([cmd]) => cmd === "userSetSettings"));
+  selectXid(site, reader);
+  library.cmd = dispatch;
+  await library.createIdentityKey();
+  library.lock();
+  library.cmd = async (cmd, args) => {
+    const result = await dispatch(cmd, args);
+    if (cmd === "xidOpen") linked.delete(reader);
+    return result;
+  };
+  await assert.rejects(library.unlockIdentity(), /active linked/);
+  assert.equal(library.seed, null);
+  linked.add(reader);
+  messages[0].text = cipher.publicKey(cipher.newSeed());
+  await assert.rejects(library.unlockIdentity(), /different file key/);
+  assert.equal(calls.filter(([cmd]) => cmd === "xidOpen").length, 1);
+});
+
+test("malformed, denied or substituted xID results never create or unlock a file key", async () => {
+  const { client, messages } = identityKeyFixture();
+  const { library, calls } = client();
+  await library.refresh();
+  const dispatch = library.cmd;
+  for (const invalid of [null, {}, "a".repeat(4096), cipher.newSeed()]) {
+    library.cmd = (cmd, args) => cmd === "xidSeal" ? invalid : dispatch(cmd, args);
+    await assert.rejects(library.createIdentityKey(), /Invalid xID key backup/);
+  }
+  assert.ok(!calls.some(([cmd]) => cmd === "userSetSettings"));
+  assert.deepEqual(messages, []);
+  library.cmd = dispatch;
+  await library.createIdentityKey();
+  library.lock();
+  await assert.rejects(library.unlock(password), /xID unlock/);
+  library.cmd = (cmd, args) => cmd === "xidOpen" ? Promise.reject(new Error("Denied")) : dispatch(cmd, args);
+  await assert.rejects(library.unlockIdentity(), /Denied/);
+  library.cmd = (cmd, args) => cmd === "xidOpen" ? cipher.newSeed() : dispatch(cmd, args);
+  await assert.rejects(library.unlockIdentity(), /Invalid key backup/);
+  assert.equal(library.seed, null);
+
+  const fresh = client();
+  await fresh.library.refresh();
+  for (const locked of [{ ...library.backup.locked, salt: "extra" }, { v: 2, data: "a".repeat(4096) }, { v: 1 }]) {
+    await assert.rejects(fresh.library.unlockIdentity({ ...library.backup, locked }), /Invalid xID key backup/);
+  }
+  assert.ok(!fresh.calls.some(([cmd]) => cmd === "xidOpen" || cmd === "userSetSettings"));
+});
+
+test("switching an unlocked passphrase key directly preserves file access without posting again", async () => {
+  const { client, messages } = identityKeyFixture();
+  const node = client(owner);
+  const { library, calls } = node;
+  await library.refresh();
+  await library.createKey(password);
+  await library.upload(note, [], noop);
+  const { seed, backup } = library;
+  const original = structuredClone(backup);
+  library.site.managedLockr = true;
+  await assert.rejects(library.enableIdentityUnlock(), /directly/);
+  library.site.managedLockr = false;
+  node.settings[setting(owner)].locked.salt = "changed";
+  await assert.rejects(library.enableIdentityUnlock(), /saved file key changed/);
+  assert.ok(!calls.some(([cmd]) => cmd === "xidSeal"));
+  node.settings[setting(owner)] = structuredClone(original);
+  const dispatch = library.cmd;
+  library.cmd = async (cmd, args) => {
+    const result = await dispatch(cmd, args);
+    if (cmd === "xidSeal") node.settings[setting(owner)].locked.data = "changed during wrapping";
+    return result;
+  };
+  await assert.rejects(library.enableIdentityUnlock(), /saved file key changed/);
+  assert.equal(node.settings[setting(owner)].locked.data, "changed during wrapping");
+  node.settings[setting(owner)] = structuredClone(original);
+  library.cmd = dispatch;
+  await library.enableIdentityUnlock();
+  assert.equal(library.identityKey, true);
+  assert.equal(library.backup.fingerprint, original.fingerprint);
+  assert.deepEqual(backup, original);
+  assert.equal(node.settings.theme, "dark");
+  assert.equal(messages.length, 1);
+  library.lock();
+  await assert.rejects(library.unlock(password, original), /xID unlock/);
+  await library.unlockIdentity();
+  assert.equal(library.seed, seed);
+  assert.equal(await (await library.download(library.catalog.files[0], noop)).text(), await note.text());
+});
+
+test("xID unlock opens a group folder but never an excluded file or another signer's copy", async () => {
+  const { client } = identityKeyFixture();
+  const alice = client(reader).library;
+  const bob = client(outsider).library;
+  const sender = client(owner).library;
+  for (const user of [alice, bob, sender]) {
+    await user.refresh();
+    await user.createIdentityKey();
+  }
+  const policy = sender.policy();
+  const group = Access.id(), folder = Access.id();
+  policy.groups.push({ id: group, name: "Editors", members: [reader] });
+  policy.folders.push({ id: folder, name: "Drafts", parent: null, groups: [group], people: [] });
+  await sender.applyAccess(sender.previewAccess(policy));
+  await sender.upload(note, [], noop, { folder });
+  await sender.upload(note, [], noop, { folder, exclude: { groups: [group], people: [] } });
+  for (const user of [alice, bob]) {
+    user.lock();
+    await user.refresh();
+    await user.unlockIdentity();
+    const [privateFile, shared] = user.catalog.files;
+    assert.throws(() => user.details(privateFile), /not shared/);
+    if (user === alice) {
+      assert.equal(user.membershipName(user.catalog.memberships[0]), "Editors");
+      assert.deepEqual(user.details(shared).path, [{ id: folder, name: "Drafts" }]);
+      assert.equal(await (await user.download(shared, noop)).text(), await note.text());
+    } else {
+      assert.throws(() => user.details(shared), /not shared/);
+    }
+  }
+  const revoke = sender.policy();
+  revoke.groups[0].members = [];
+  const plan = sender.previewAccess(revoke);
+  assert.deepEqual(plan.changes.map(change => change.mode), ["rotate"]);
+  await sender.applyAccess(plan);
+  await alice.refresh();
+  assert.throws(() => alice.details(alice.catalog.files[1]), /not shared/);
 });

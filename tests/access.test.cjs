@@ -53,6 +53,77 @@ test("folder chains and draft files inherit the union of individual and group gr
   assert.throws(() => Access.people(policy, rule(first, null, [], [hex(42)])), /group/);
 });
 
+test("inherited grant choices include each parent and child grant once, before group expansion", () => {
+  const policy = sample();
+  policy.folders[0].people.push(bob);
+  policy.folders[0].groups.push(team);
+  const view = Access.resolve(policy);
+  assert.deepEqual(view.inherited(null), { people: [], groups: [] });
+  assert.deepEqual(view.inherited(root), { people: [bob], groups: [team] });
+  const inherited = view.inherited(leaf);
+  assert.deepEqual(inherited, { people: [bob, carol], groups: [team] });
+  assert.deepEqual(view.people({ ...rule(first, leaf), exclude: inherited }), []);
+  inherited.people.pop();
+  policy.folders[1].groups.pop();
+  assert.deepEqual(view.inherited(leaf), { people: [bob, carol], groups: [team] });
+  assert.throws(() => view.inherited(first), /folder/);
+});
+
+test("file exceptions remove only inherited grants and respect overlapping access", () => {
+  const policy = sample();
+  const view = Access.resolve(policy);
+  const exclude = { people: [carol, bob], groups: [team] };
+  const draft = { ...rule(first, leaf), exclude };
+  assert.deepEqual(view.people(draft), []);
+  assert.deepEqual(view.people({ ...draft, people: [carol] }), [carol]);
+  assert.deepEqual(view.people({ ...draft, groups: [team] }), [alice, bob]);
+  assert.deepEqual(view.people({ ...draft, exclude: { people: [bob], groups: [] } }), [alice, bob, carol]);
+  assert.deepEqual(view.people({ ...draft, exclude: { people: [], groups: [team] } }), [bob, carol]);
+  assert.deepEqual(view.people(policy.files[1]), [alice, bob]);
+  assert.deepEqual(view.people(policy.folders[0]), [alice, bob, carol]);
+});
+
+test("exceptions survive folder grant and membership edits without pinning an excluded reader", () => {
+  const before = sample();
+  const after = structuredClone(before);
+  const file = after.files[1];
+  file.exclude = { people: [bob, eva], groups: [team] };
+  assert.deepEqual(Access.changes(before, after), [
+    { id: second, added: [], removed: [alice, bob], pathChanged: false }
+  ]);
+  after.folders[1].people = [];
+  after.folders[1].groups = [];
+  after.groups[0].members = [alice];
+  const pinned = Access.pin(after, []);
+  assert.equal(Access.validate(pinned, owner), pinned);
+  assert.equal(Object.hasOwn(pinned.pins, bob), false);
+  const restored = structuredClone(pinned);
+  restored.folders[1].people = [bob, carol];
+  restored.folders[1].groups = [team];
+  restored.groups[0].members.push(eva);
+  const changes = Access.changes(pinned, Access.pin(restored, contacts));
+  assert.deepEqual(changes, [
+    { id: first, added: [bob, eva], removed: [], pathChanged: false },
+    { id: second, added: [carol], removed: [], pathChanged: false }
+  ]);
+  delete restored.files[1].exclude;
+  assert.deepEqual(Access.people(restored, restored.files[1]), [alice, bob, carol, eva]);
+});
+
+test("invalid file exceptions and exceptions on folders fail closed", () => {
+  const policy = sample();
+  for (const exclude of [null, {}, { people: [] }, { people: [], groups: [root] },
+    { people: [bob, bob], groups: [] }, { people: [], groups: [team, team] },
+    { people: ["invalid"], groups: [] }, { people: [], groups: [], extra: true }]) {
+    policy.files[1].exclude = exclude;
+    assert.throws(() => Access.validate(policy, owner));
+    assert.throws(() => Access.people(policy, policy.files[1]));
+  }
+  delete policy.files[1].exclude;
+  policy.folders[0].exclude = { people: [], groups: [team] };
+  assert.throws(() => Access.validate(policy, owner));
+});
+
 test("a resolver keeps a snapshot while a new resolver observes in-place edits", () => {
   const policy = sample();
   const file = policy.files[0];

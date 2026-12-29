@@ -33,10 +33,14 @@ function fixture() {
   const calls = [];
   const files = {};
   const settings = new Map();
+  const granted = new Set();
 
   function setting({ address, action, params }) {
-    if (action === "status") return { granted: false };
-    if (action === "request") return { granted: true };
+    if (action === "status") return { granted: granted.has(address) };
+    if (action === "request") {
+      granted.add(address);
+      return { granted: true };
+    }
     if (action === "getSetting") return { value: settings.get(address) };
     if (action === "createSetting") settings.set(address, params.value);
     return "ok";
@@ -220,5 +224,22 @@ test("an index contains only unique Lockr addresses and display names", () => {
     [{ ...entries[0], name: "Hidden\u202e" }], [{ ...entries[0], files: ["image.jpg"] }]
   ]) {
     assert.throws(() => parseDirectory(JSON.stringify({ version: 1, lockrs })));
+  }
+});
+
+test("the manager forwards xID key commands only for the approved Lockr, setting and linked signer", async () => {
+  const { manager, paramsFor } = fixture();
+  const run = manager.forOwner(await manager.create());
+  const request = { address: hybrid, key: "fileKey", signer: legacy, value: "YQ==" };
+  assert.equal((await run("siteInfo")).managedLockr, true);
+  await assert.rejects(run("xidSeal", request), /allow access/);
+  await run("requestKeyAccess");
+  await run("siteInfo");
+  for (const command of ["xidSeal", "xidOpen"]) {
+    for (const change of [{ address: main }, { key: "other" }, { signer: hybrid }, { value: {} }, { extra: true }]) {
+      await assert.rejects(run(command, { ...request, ...change }), /Invalid xID key request/);
+    }
+    await run(command, request);
+    assert.deepEqual(paramsFor(command), [request]);
   }
 });

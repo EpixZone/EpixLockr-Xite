@@ -2,7 +2,7 @@
 
 const { test, after } = require("node:test");
 const assert = require("node:assert/strict");
-const { create } = require("../recipient-picker.js");
+const { create, grants } = require("../recipient-picker.js");
 
 class Element {
   constructor(tag) {
@@ -122,4 +122,45 @@ test("Enter starts a lookup without submitting the surrounding editor", async ()
   await Promise.resolve();
   assert.deepEqual(calls, ["alice.epix"]);
   assert.match(picker.list.all("small")[0].textContent, /No file key/);
+});
+
+function toggle(box) {
+  box.checked = !box.checked;
+  box.dispatchEvent(new Event("change", { bubbles: true }));
+}
+
+const editors = { id: "editors", name: "Editors", members: ["alice"] };
+const extra = { id: "team", name: "Team", members: [] };
+const inherited = { groups: [editors.id], people: ["bob"] };
+
+test("upload follows the folder without copying its group or signers into direct grants", () => {
+  const picker = grants([editors, extra], { groups: [] }, name => name);
+  picker.setFolder(inherited);
+  const [group, person, direct] = picker.list.all("input");
+  assert.deepEqual([group.value, person.value, direct.value], ["editors", "bob", "team"]);
+  assert.deepEqual([group.checked, person.checked, direct.checked], [true, true, false]);
+  assert.deepEqual(picker.values(), { groups: [] });
+  toggle(group);
+  assert.deepEqual(picker.values(), { groups: [], exclude: { groups: ["editors"], people: [] } });
+  toggle(person);
+  toggle(direct);
+  assert.deepEqual(picker.values(), { groups: ["team"], exclude: inherited });
+  toggle(group);
+  toggle(person);
+  assert.deepEqual(picker.values(), { groups: ["team"] });
+});
+
+test("editing or moving a file keeps separate grants and remembers unchecked folder permissions", () => {
+  const rule = { groups: [editors.id], exclude: structuredClone(inherited) };
+  const picker = grants([editors], rule, name => name);
+  picker.setFolder(inherited);
+  const boxes = () => picker.list.all("input");
+  assert.deepEqual(boxes().map(box => box.checked), [false, false, true]);
+  assert.deepEqual(picker.values(), rule);
+  picker.setFolder({ groups: [], people: [] });
+  assert.deepEqual(boxes().map(box => box.checked), [true]);
+  picker.setFolder(inherited);
+  for (const box of boxes()) toggle(box);
+  assert.deepEqual(picker.values(), { groups: [] });
+  assert.deepEqual(rule.exclude, inherited);
 });

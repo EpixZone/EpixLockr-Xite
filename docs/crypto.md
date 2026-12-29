@@ -1,10 +1,9 @@
 # Encrypted files
 
-Encryption runs in the Xite you open. When you choose **Manage** in the
-main Epix Lockr Xite, its JavaScript receives your passphrase, unlocked keys
-and plaintext. When you follow a link to a personal Lockr, the code at
-that address receives them. Only unlock keys in a Xite you trust. Use a
-different passphrase for each Lockr.
+The Xite you open runs file encryption. Either the main manager or a
+personal Lockr can receive your unlocked file key, plaintext and any
+passphrase you enter. Only unlock in a Xite you trust. EpixNet performs
+xID wrapping locally. The Xite never needs the signing private key.
 
 ## Which identity signs what
 
@@ -42,8 +41,7 @@ that the target is serving locally, belongs to the user and has a stored
 owner key. It addresses files under `merged-EpixLockr/<address>/`.
 Each library keeps its target even if a request finishes after you switch
 Lockrs. The optional `Merger:EpixLockrIndex` permission covers a separate
-directory. A directory entry or recommendation grants no decryption
-rights.
+directory. A directory entry grants no decryption rights.
 
 The manager requests session approval through `mergerSetting` to read
 or create one encrypted backup on the selected personal Lockr. EpixNet
@@ -133,6 +131,14 @@ The optional `data/permissions/owner.json` file stores the owner's policy as `ac
 
 The owner derives a separate 32-byte policy key using HKDF-SHA-256, the owner's X-Wing seed as input, the default zero salt and `["epix-files/1","access-key",scope]` as the information bytes. The policy uses XChaCha20-Poly1305 with a fresh nonce and `["epix-files/1","access",scope]` as associated data. Both arrays use the same UTF-8 JSON serialization and scope as the backup. A recipient's file key cannot open the owner policy.
 
+File rules inherit group IDs and signer addresses from the whole folder
+path. An optional `exclude` object contains `groups` and `people` arrays.
+Lockr skips those inherited grants before expanding group membership. A
+different group or a separate file grant can still authorize the same
+reader. Exceptions stay in the encrypted owner policy and follow the
+file when its folder changes. Deleting a group removes its exceptions.
+Older clients that cannot validate an exception must stop editing.
+
 ## Private folder and group discovery
 
 The encrypted owner policy contains the roster, key pins and mapping
@@ -157,14 +163,37 @@ old notices, earlier keys or files someone already copied.
 
 ## Backup and restore
 
-The 32-byte X-Wing seed comes from `crypto.getRandomValues`. An encrypted backup is a JSON object with `v` equal to 1, `salt` containing 16 random bytes in base64 and `data` containing the encrypted seed in base64. Scrypt derives a 32-byte key from the UTF-8 passphrase and salt with N = 131072, r = 8 and p = 1. This takes about 128 MiB of working memory. The associated data is `["epix-files/1","backup",scope]`, where `scope` is the exact string produced by `JSON.stringify(["epix-files/1", lockrAddress, signerAddress])` on this Lockr. The app keeps this encrypted object in the `locked` field of a backup with its scope and fingerprint.
+The 32-byte X-Wing seed comes from `crypto.getRandomValues`. The encrypted
+backup contains `locked`, the public key fingerprint and a scope. That
+scope is `JSON.stringify(["epix-files/1", lockrAddress, signerAddress])`.
+The app checks the selected signer and fingerprint before using the seed.
 
-Keep the encrypted backup and its passphrase separately. To restore,
-recover the original node identity, open the same personal Lockr, select
-its original xID and choose **Restore key**. The backup scope uses the
-personal Lockr address and the linked signer. A new clone changes that
-scope. Restoring an EpixNet identity alone cannot regenerate a random file
-seed.
+### Linked xID
+
+Version 2 of `locked` holds `{v: 2, data}`. EpixNet's `xidSeal` encrypts
+the base64 seed for the linked identity. `xidOpen` requires a separate
+wrapper approval each time. Both commands bind the target Lockr address,
+the setting name `fileKey` and the selected signing address. The manager
+also needs session approval on that exact target and setting.
+
+X-Wing still protects the file keys sent to other people. The local
+xID backup depends on the security of the linked secp256k1 private key.
+Anyone with that key and backup can recover the seed. An independent
+passphrase avoids relying on that private key alone for backup secrecy.
+Switching methods rewraps the same seed. Old backups remain usable.
+
+### Passphrase
+
+Version 1 of `locked` holds `{v: 1, salt, data}`. The salt is 16 random
+bytes in base64. Scrypt derives a 32-byte key from the UTF-8 passphrase
+and salt with N = 131072, r = 8 and p = 1. This takes about 128 MiB of
+working memory. The associated data is `["epix-files/1","backup",scope]`.
+Keep any passphrase separate from the encrypted backup.
+
+To restore either format, recover the original linked signing identity,
+open the same personal Lockr, select the original xID and choose
+**Restore key**. A new clone changes the scope. Restoring an EpixNet
+identity alone cannot regenerate a random file seed.
 
 ## Rebuild and test
 

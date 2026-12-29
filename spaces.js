@@ -77,6 +77,16 @@ const Spaces = (() => {
     return Array.isArray(params) ? [inner_path, ...params.slice(1)] : { ...params, inner_path };
   }
 
+  function identityParams(site, address, params) {
+    const signer = site.auth_address;
+    check(site.keyAccess && site.xid_directory && cipher.isLockrAddress(signer) && signer.length === 43,
+      "Choose a linked xID and allow access to this Lockr first.");
+    check(params?.address === address && params.key === SETTING && params.signer === signer &&
+      Object.keys(params).length === 4 && typeof params.value === "string" && params.value.length > 0 &&
+      params.value.length <= 3072, "Invalid xID key request.");
+    return { address, key: SETTING, signer, value: params.value };
+  }
+
   class Manager {
     constructor(call, site) {
       this.call = call;
@@ -173,8 +183,8 @@ const Spaces = (() => {
           const site = await this.owner(address);
           // Reading signed public data needs no private setting access.
           const consent = site.xid_directory && await setting("status").catch(() => null);
-          current = site;
-          return { ...site, keyAccess: consent?.granted === true };
+          current = { ...site, keyAccess: consent?.granted === true };
+          return { ...current, managedLockr: true };
         }
         check(current, "Open your Lockr first.");
         const key = SETTING + "-" + current.auth_address;
@@ -184,6 +194,9 @@ const Spaces = (() => {
           case "userSetSettings":
             check(params.settings?.[key], "Choose the matching xID first.");
             return setting("createSetting", params.settings[key]);
+          case "xidSeal":
+          case "xidOpen":
+            return this.call(command, identityParams(current, address, params));
           case "xidResolveName":
           case "ecdsaVerify":
           case "ecdsaSign":

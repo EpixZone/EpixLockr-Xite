@@ -13,7 +13,8 @@ const { legacy: address } = require("./lockrs.cjs");
 
 const owner = "epix1qyqszqgpqyqszqgpqyqszqgpqyqszqgp8c0t28";
 const reader = "epix1qgpqyqszqgpqyqszqgpqyqszqgpqyqszkufwp3";
-const names = new Map([[owner, "owner.epix"], [reader, "alice.epix"]]);
+const secondReader = "epix1qvpsxqcrqvpsxqcrqvpsxqcrqvpsxqcrhvg0ts";
+const names = new Map([[owner, "owner.epix"], [reader, "alice.epix"], [secondReader, "bob.epix"]]);
 const catalogPath = "data/catalog.json";
 const note = new File(["test message"], "notes.txt", { type: "text/plain" });
 const noop = () => {};
@@ -203,14 +204,18 @@ test("a signed lookup cannot redirect a link outside the declared folder pages",
   }
 });
 
-test("encrypted paths and group notices load separately from file pages and content", async () => {
-  const { library, client, files } = await fixture();
-  const visitor = await client();
-  for (const account of [visitor.library, library]) {
+async function announceKeys(...accounts) {
+  for (const account of accounts) {
     account.seed = cipher.newSeed();
     account.activeAuthor = account.profile.author;
     await account.announceKey();
   }
+}
+
+test("encrypted paths and group notices load separately from file pages and content", async () => {
+  const { library, client, files } = await fixture();
+  const visitor = await client();
+  await announceKeys(visitor.library, library);
   const team = Access.id();
   const shared = folder("Projects"), hidden = folder("Personal");
   const policy = library.policy();
@@ -257,4 +262,80 @@ test("encrypted paths and group notices load separately from file pages and cont
   assert.ok(!files.has("data/permissions/groups.json") && !files.has("data/permissions/paths.json"));
   alice.lock();
   assert.deepEqual(alice.sharedFolders(), []);
+});
+
+test("uploads inherit parent groups and folder readers except for unchecked grants on that file", async () => {
+  const { library, client, files } = await fixture();
+  const alice = (await client(reader)).library;
+  const bob = (await client(secondReader)).library;
+  await announceKeys(alice, bob, library);
+  const team = Access.id(), parent = Access.id(), child = Access.id();
+  const policy = library.policy();
+  policy.groups.push({ id: team, name: "Editors", members: [reader] });
+  policy.folders.push({ id: parent, parent: null, name: "Projects", groups: [team], people: [] },
+    { id: child, parent, name: "Drafts", groups: [], people: [secondReader] });
+  await library.applyAccess(library.previewAccess(policy));
+
+  const exclude = { groups: [team], people: [secondReader] };
+  const upload = options => library.upload(note, [], noop, { folder: child, ...options });
+  await upload({ exclude });
+  await upload({ exclude: { groups: [team], people: [] } });
+  await upload({ exclude: { groups: [], people: [secondReader] } });
+  await upload({});
+  const [shared, aliceOnly, bobOnly, privateFile] = library.catalog.files;
+  for (const [viewer, allowed, denied] of [[alice, aliceOnly, bobOnly], [bob, bobOnly, aliceOnly]]) {
+    await viewer.refresh();
+    await viewer.loadFolder(child, "encrypted");
+    assert.equal(viewer.details(await viewer.findFile(shared.id)).name, note.name);
+    assert.equal(await (await viewer.download(allowed, noop)).text(), await note.text());
+    assert.throws(() => viewer.details(denied), /not shared/);
+    const linked = await viewer.findFile(privateFile.id);
+    assert.throws(() => viewer.details(linked), /not shared/);
+  }
+  assert.equal(privateFile.envelope.boxes.length, 1);
+  for (const bytes of files.values()) {
+    for (const value of [reader, secondReader, team, '"exclude"']) assert.ok(!bytes.includes(value));
+  }
+
+  const reopened = (await client(owner)).library;
+  reopened.seed = library.seed;
+  reopened.activeAuthor = owner;
+  const updated = reopened.policy();
+  assert.deepEqual(updated.files.find(rule => rule.id === privateFile.id).exclude, exclude);
+  updated.groups[0].members = [secondReader];
+  await reopened.applyAccess(reopened.previewAccess(updated));
+  const current = file => reopened.catalog.files.find(entry => entry.id === file.id);
+  assert.throws(() => alice.details(current(aliceOnly)), /not shared/);
+  assert.equal(bob.details(current(aliceOnly)).name, note.name);
+  assert.throws(() => bob.details(current(privateFile)), /not shared/);
+
+  const restore = reopened.policy();
+  delete restore.files.find(rule => rule.id === privateFile.id).exclude;
+  const grant = reopened.previewAccess(restore);
+  assert.deepEqual(grant.changes.map(change => change.id), [privateFile.id]);
+  await reopened.applyAccess(grant);
+  assert.equal(bob.details(current(privateFile)).name, note.name);
+  const revoke = reopened.policy();
+  revoke.files.find(rule => rule.id === privateFile.id).exclude = exclude;
+  const rotation = reopened.previewAccess(revoke);
+  assert.equal(rotation.changes[0].mode, "rotate");
+  await reopened.applyAccess(rotation);
+  assert.throws(() => bob.details(current(privateFile)), /not shared/);
+  assert.equal(await (await reopened.download(current(privateFile), noop)).text(), await note.text());
+});
+
+test("public uploads with exceptions and malformed encrypted exceptions fail before any write", async () => {
+  const { library, photos, calls, paths } = await fixture();
+  await announceKeys(library);
+  const draft = library.policy();
+  const id = Access.id();
+  draft.folders.push({ id, name: "Projects", parent: null, people: [], groups: [] });
+  await library.applyAccess(library.previewAccess(draft));
+  calls.length = 0;
+  const exclude = { groups: [], people: [reader] };
+  await assert.rejects(library.upload(note, null, noop, { folder: photos, exclude }), /Only encrypted/);
+  for (const malformed of [null, { people: [reader] }, { groups: [Access.id()], people: [] }]) {
+    await assert.rejects(library.upload(note, [], noop, { folder: id, exclude: malformed }));
+  }
+  assert.deepEqual(paths("fileWrite"), []);
 });

@@ -13,8 +13,10 @@ const Access = (() => {
     if (!ok) throw new Error(message);
   }
 
-  function fields(value, keys) {
-    check(record(value) && Object.keys(value).length === keys.length &&
+  function fields(value, keys, optional) {
+    check(record(value));
+    const extra = optional && Object.hasOwn(value, optional) ? 1 : 0;
+    check(Object.keys(value).length === keys.length + extra &&
       keys.every(key => Object.hasOwn(value, key)));
   }
 
@@ -36,8 +38,11 @@ const Access = (() => {
   }
 
   function unique(list, pattern) {
-    check(Array.isArray(list) && new Set(list).size === list.length, "Invalid or duplicate grant.");
+    check(Array.isArray(list), "Invalid or duplicate grant.");
+    const ids = new Set(list);
+    check(ids.size === list.length, "Invalid or duplicate grant.");
     for (const item of list) check(matches(pattern, item), "Invalid signer or group ID.");
+    return ids;
   }
 
   function limit(count) {
@@ -68,11 +73,11 @@ const Access = (() => {
     checkFolderCounts(policy.files);
     const ids = new Set();
     const authors = new Set();
-    function collect(items, keys) {
+    function collect(items, keys, optional) {
       check(Array.isArray(items));
       const byId = new Map();
       for (const item of items) {
-        fields(item, keys);
+        fields(item, keys, optional);
         check(matches(hex, item.id) && !ids.has(item.id), "Invalid or duplicate access ID.");
         ids.add(item.id);
         byId.set(item.id, item);
@@ -87,7 +92,7 @@ const Access = (() => {
     }
     const groups = collect(policy.groups, ["id", "name", "members"]);
     const folders = collect(policy.folders, ["id", "name", "parent", "people", "groups"]);
-    const files = collect(policy.files, ["id", "folder", "people", "groups"]);
+    const files = collect(policy.files, ["id", "folder", "people", "groups"], "exclude");
     for (const [author, fingerprint] of Object.entries(policy.pins)) {
       check(matches(address, author) && matches(hex, fingerprint), "Invalid key fingerprint pin.");
     }
@@ -111,6 +116,34 @@ const Access = (() => {
     return ancestors(view, folderId).map(({ id, name }) => ({ id, name }));
   }
 
+  // Only files can opt out. A temporarily removed folder grant may return,
+  // so keep its exception without treating it as a grant that needs a key pin.
+  function exclusions(view, grant) {
+    if (!Object.hasOwn(grant, "exclude")) return;
+    check(Object.hasOwn(grant, "folder"));
+    const { exclude } = grant;
+    fields(exclude, ["people", "groups"]);
+    const people = unique(exclude.people, address);
+    const groups = unique(exclude.groups, hex);
+    for (const id of groups) check(view.groups.has(id), "Unknown group.");
+    return { people, groups };
+  }
+
+  // Filter grants before expanding memberships. Another group or a separate
+  // file grant can still give the same reader access.
+  function addReaders(view, recipients, grant, exclude) {
+    for (const author of grant.people) {
+      if (!exclude?.people.has(author)) recipients.add(author);
+    }
+    for (const id of grant.groups) {
+      const group = view.groups.get(id);
+      check(group, "Unknown group.");
+      if (exclude?.groups.has(id)) continue;
+      for (const author of group.members) recipients.add(author);
+    }
+    limit(recipients.size);
+  }
+
   // Grant may be a draft file or folder that has not been added to the policy.
   function effective(view, grant) {
     const folder = Object.hasOwn(grant, "parent");
@@ -123,15 +156,9 @@ const Access = (() => {
       check(!chain.some(item => item.id === grant.id), "A folder cannot contain itself.");
     }
     const recipients = new Set();
-    for (const item of [...chain, grant]) {
-      for (const author of item.people) recipients.add(author);
-      for (const groupId of item.groups) {
-        const group = view.groups.get(groupId);
-        check(group, "Unknown group.");
-        for (const author of group.members) recipients.add(author);
-      }
-      limit(recipients.size);
-    }
+    const exclude = exclusions(view, grant);
+    for (const item of chain) addReaders(view, recipients, item, exclude);
+    addReaders(view, recipients, grant);
     return [...recipients].sort((a, b) => a.localeCompare(b, "en"));
   }
 
@@ -153,6 +180,15 @@ const Access = (() => {
       people(grant) {
         const saved = recipients.get(grant);
         return saved ? [...saved] : effective(snapshot, grant);
+      },
+      inherited(folderId) {
+        const people = new Set();
+        const groups = new Set();
+        for (const folder of ancestors(snapshot, folderId)) {
+          for (const author of folder.people) people.add(author);
+          for (const id of folder.groups) groups.add(id);
+        }
+        return { people: [...people], groups: [...groups] };
       },
       path(folderId) {
         return route(snapshot, folderId);
