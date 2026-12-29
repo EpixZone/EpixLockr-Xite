@@ -146,9 +146,7 @@ const LockrIdentity = (() => {
     return view;
   }
 
-  async function read(cmd, address, site, priority = []) {
-    const own = selected(site, address);
-    const view = { profiles: [], public_messages: [], truncated: false };
+  async function directoryNames(cmd, own, priority) {
     const names = new Set(own ? [own.name] : []);
     for (const name of priority) {
       if (isName(name) && names.size < MAX_DIRECTORIES) names.add(name);
@@ -158,11 +156,17 @@ const LockrIdentity = (() => {
     for (const entry of entries) {
       if (entry?.is_dir !== true || !isName(entry.name)) continue;
       if (names.size >= MAX_DIRECTORIES && !names.has(entry.name)) {
-        view.truncated = true;
-        break;
+        return { names, truncated: true };
       }
       names.add(entry.name);
     }
+    return { names, truncated: false };
+  }
+
+  async function read(cmd, address, site, priority = []) {
+    const own = selected(site, address);
+    const { names, truncated } = await directoryNames(cmd, own, priority);
+    const view = { profiles: [], public_messages: [], truncated };
     const budget = { messages: 512, bytes: 8 * MAX_BYTES };
     for (const name of names) {
       try {
@@ -184,7 +188,7 @@ const LockrIdentity = (() => {
     check(bytes.length <= MAX_BYTES, "This xID directory is full.");
     let binary = "";
     for (let i = 0; i < bytes.length; i += 8192) {
-      binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
+      binary += String.fromCodePoint(...bytes.subarray(i, i + 8192));
     }
     return btoa(binary);
   }

@@ -148,7 +148,11 @@
       await lockr.loadFolder(folder, folder ? type : null);
     }
     if (next === "groups") await loadMemberships(next);
-    if (lockr !== library) return;
+    if (lockr === library) showView(next, folder, type);
+  }
+
+  // Loading a folder can take time. Rendering an already loaded view is synchronous.
+  function showView(next, folder = null, type = null) {
     filePage = folderPage = 0;
     folderId = folder;
     folderType = folder || type === "unfiled" ? type : null;
@@ -242,7 +246,8 @@
     search.placeholder = prompts[view] || "Search files";
     search.setAttribute("aria-label", search.placeholder);
     search.parentElement.hidden = view === "moderate";
-    const section = views[view] || (view === "groups" ? (lockr.own ? "Groups" : "My groups") : "Moderation");
+    const groupTitle = lockr.own ? "Groups" : "My groups";
+    const section = views[view] || (view === "groups" ? groupTitle : "Moderation");
     $("title").textContent = view === "all" || (view === "folder" && !folderType) ? lockrName(lockr) : section;
     const main = $("upload");
     main.hidden = !lockr.own;
@@ -510,13 +515,16 @@
     progress.setAttribute("aria-label", "Checking your memberships");
     body.append(node("p", "Only groups shared with your unlocked identity appear here. Member lists stay private."), progress);
     let index = 0;
+    function stillViewing() {
+      return progress.isConnected && library === lockr && catalog === lockr.catalog &&
+        lockr.usingXid && activeAuthor === lockr.activeAuthor && lockr.seed;
+    }
     function batch() {
-      if (!progress.isConnected || library !== lockr || catalog !== lockr.catalog ||
-          !lockr.usingXid || activeAuthor !== lockr.activeAuthor || !lockr.seed) return;
+      if (!stillViewing()) return;
       const stop = performance.now() + 14;
       while (index < notices.length && performance.now() < stop) {
         const name = lockr.membershipName(notices[index++]);
-        if (name && name.toLowerCase().includes(text)) {
+        if (name?.toLowerCase().includes(text)) {
           list.append(group("row", group("tile", icon("groups")), group("grow", node("strong", name),
             node("small", "Member · " + lockr.xid))));
           if (!list.isConnected) body.append(list);
@@ -554,31 +562,39 @@
     else body.append(node("p", text ? "No matching groups." : "Create a group to start sharing.", "note"));
   }
 
-  // A public and an encrypted folder can share an ID. Their trees meet
-  // only at the root. Readers discover private paths only in shared files.
+  function addPublicFile(files, entry) {
+    if (folderType === "encrypted" || (entry.folder ?? null) !== folderId) return;
+    const category = fileCategory(Files.media(entry.type, entry.name));
+    files.push({ entry, label: entry.name, kind: icons[category] ? category : "file" });
+  }
+
+  function addEncryptedFile(files, entry, discovered) {
+    const details = detailsFor(entry);
+    if (!details) return;
+    let parent = null;
+    for (const part of details.path || []) {
+      discovered?.set(part.id, { ...part, parent });
+      parent = part.id;
+    }
+    if (parent === folderId) files.push({ entry, label: details.name, kind: "encrypted" });
+  }
+
+  // Public and encrypted folders can share an ID. Only legacy readers
+  // need to reconstruct the encrypted tree from individual file paths.
   function folderContents(policy, encrypted) {
     const files = [], candidates = [];
     if (indexedVisitor(library) && !folderType) return { files, candidates };
     const parents = policy && new Map(policy.files.map(rule => [rule.id, rule.folder]));
+    const discovered = policy || indexedVisitor(library) ? null : encrypted;
     for (const entry of library.catalog.files) {
       if (!entry.envelope) {
-        if (folderType !== "encrypted" && (entry.folder ?? null) === folderId) {
-          const category = fileCategory(Files.media(entry.type, entry.name));
-          files.push({ entry, label: entry.name, kind: icons[category] ? category : "file" });
-        }
+        addPublicFile(files, entry);
         continue;
       }
       if (!library.seed || folderType === "public") continue;
       if (parents && (parents.get(entry.id) ?? null) !== folderId) continue;
       candidates.push(entry);
-      const details = detailsFor(entry);
-      if (!details) continue;
-      let parent = null;
-      for (const part of details.path || []) {
-        if (!policy && !indexedVisitor(library)) encrypted.set(part.id, { ...part, parent });
-        parent = part.id;
-      }
-      if (parent === folderId) files.push({ entry, label: details.name, kind: "encrypted" });
+      addEncryptedFile(files, entry, discovered);
     }
     return { files, candidates };
   }
@@ -587,8 +603,7 @@
     return type === "public" ? node("span", "Public", "tag") : node("span", "Encrypted", "tag encrypted");
   }
 
-  function folderHeader(body, folders, policy, resolved) {
-    const here = folders.get(folderId);
+  function folderTrail(body, folders, here) {
     const trail = [];
     for (let item = here; item && !trail.includes(item); item = folders.get(item.parent)) trail.unshift(item);
     if (here || folderType === "unfiled") {
@@ -600,6 +615,12 @@
       else crumbs.append(node("small", "/"), node("strong", "Unfiled"));
       body.append(crumbs);
     }
+    return trail.length;
+  }
+
+  function folderHeader(body, folders, policy, resolved) {
+    const here = folders.get(folderId);
+    const depth = folderTrail(body, folders, here);
     if (!here && !library.seed) {
       body.append(group("note folder-lock", node("p", "Unlock your file key to see encrypted folders and files."),
         button(library.backup ? "Unlock key" : "Set up encryption", () => unlockKey(render))));
@@ -613,7 +634,7 @@
       actions.append(button("Manage access", () => editFolder(here.id)));
       body.append(node("p", "Readers here and in subfolders · " + grantSummary(resolved.people(here))));
     }
-    if (trail.length >= 8) return;
+    if (depth >= 8) return;
     if (folderType !== "encrypted") {
       actions.append(button("New public folder", () => editPublicFolder(), "", "plus"));
     }
@@ -623,7 +644,7 @@
     }
   }
 
-  function subfolderRows(body, folders, text, resolved) {
+  function matchingFolders(folders, text) {
     const matches = [];
     for (const [type, tree] of Object.entries(folders)) {
       if (folderType && type !== folderType) continue;
@@ -631,8 +652,12 @@
         if (folder.parent === folderId && folder.name.toLowerCase().includes(text)) matches.push({ type, folder });
       }
     }
+    return matches.sort((a, b) => a.folder.name.localeCompare(b.folder.name));
+  }
+
+  function subfolderRows(body, folders, text, resolved) {
+    const matches = matchingFolders(folders, text);
     if (!matches.length) return false;
-    matches.sort((a, b) => a.folder.name.localeCompare(b.folder.name));
     folderPage = Math.min(folderPage, Math.ceil(matches.length / pageSize) - 1);
     if (matches.length > pageSize) {
       const flip = next => { folderPage = next; render(); };
@@ -651,12 +676,35 @@
     return true;
   }
 
-  function folderList(body, text) {
-    let policy = null;
-    if (library.own && library.seed && folderType !== "public") {
-      try { policy = library.policy(); }
-      catch { body.append(node("p", "Unlock the original file key to manage encrypted folders.", "note")); }
+  function folderPolicy(body) {
+    if (!library.own || !library.seed || folderType === "public") return null;
+    try { return library.policy(); }
+    catch {
+      body.append(node("p", "Unlock the original file key to manage encrypted folders.", "note"));
+      return null;
     }
+  }
+
+  function ownerFolderSummary(body, files, candidates, folders, policy) {
+    const publicFiles = files.filter(item => !item.entry.envelope).map(item => item.entry);
+    if (publicFiles.length && folders.public.size) {
+      $("actions").append(button("Move public files", () => movePublicFiles(publicFiles)));
+    }
+    // Only the unlocked policy tells us which encrypted files are at root.
+    const exact = folderType === "public" || policy || !library.catalog.files.some(file => file.envelope);
+    const count = countText(publicFiles.length + candidates.length);
+    if (exact) body.append(node("small", count + " of 4,096 files directly in this folder.", "folder-count"));
+    else if (!folderId) body.append(node("small", fileCount(publicFiles.length) + " visible at the top level.", "folder-count"));
+  }
+
+  function emptyFolderMessage(text) {
+    if (text) return "No matches in this folder.";
+    if (folderType) return "This folder is empty.";
+    return library.own ? "Create a folder to upload your first file." : "No folders to show yet.";
+  }
+
+  function folderList(body, text) {
+    const policy = folderPolicy(body);
     const privateFolders = indexedVisitor(library) && library.seed ? library.sharedFolders() : policy?.folders || [];
     const folders = {
       public: new Map((library.catalog.folders || []).map(folder => [folder.id, folder])),
@@ -664,22 +712,12 @@
     };
     const { files, candidates } = folderContents(policy, folders.encrypted);
     const tree = folders[folderType] || folders.public;
-    if (folderId && !tree.has(folderId)) return select("folder");
+    if (folderId && !tree.has(folderId)) return showView("folder");
     const resolved = policy && Access.resolve(policy);
     folderHeader(body, tree, policy, resolved);
     const unfiled = indexedVisitor(library) && library.hasUnfiled && !folderType;
     if (unfiled) $("actions").append(button("Unfiled", () => select("folder", null, "unfiled"), "", "file"));
-    if (library.own) {
-      const publicFiles = files.filter(item => !item.entry.envelope).map(item => item.entry);
-      if (publicFiles.length && folders.public.size) {
-        $("actions").append(button("Move public files", () => movePublicFiles(publicFiles)));
-      }
-      // Only the unlocked policy tells us which encrypted files are at root.
-      const exact = folderType === "public" || policy || !library.catalog.files.some(file => file.envelope);
-      const count = countText(publicFiles.length + candidates.length);
-      if (exact) body.append(node("small", count + " of 4,096 files directly in this folder.", "folder-count"));
-      else if (!folderId) body.append(node("small", fileCount(publicFiles.length) + " visible at the top level.", "folder-count"));
-    }
+    if (library.own) ownerFolderSummary(body, files, candidates, folders, policy);
     const hasFolders = subfolderRows(body, folders, text, resolved);
     const scanning = scanNames(body, candidates, []);
     const items = files.filter(item => item.label.toLowerCase().includes(text));
@@ -688,9 +726,7 @@
       return fileRows(body, items);
     }
     if (hasFolders || scanning || (unfiled && !text)) return;
-    const message = folderType ? "This folder is empty." :
-      (library.own ? "Create a folder to upload your first file." : "No folders to show yet.");
-    body.append(node("p", text ? "No matches in this folder." : message, "note"));
+    body.append(node("p", emptyFolderMessage(text), "note"));
   }
 
   function folderPicker(folders, index, current, exclude) {
@@ -1182,7 +1218,7 @@
         const [type, id] = destination.value.split(":");
         if (!id) throw new Error("Choose a folder.");
         await select("folder", id, type);
-        upload();
+        return upload();
       }, field("Destination", destination)));
     } else content.unshift(node("p", "Create a folder before uploading a file. Then open it and choose Upload."));
     content.push(group("actions", button("New public folder", () => editPublicFolder(), "", "plus"),
@@ -1339,7 +1375,7 @@
     if (indexedVisitor(library) && view === "folder" && previous !== library.catalog && folderType) {
       if (!folderId) return select("folder");
       const folders = folderType === "public" ? library.catalog.folders : library.seed && library.sharedFolders();
-      if (!folders || !folders.some(folder => folder.id === folderId)) return select("folder");
+      if (!folders?.some(folder => folder.id === folderId)) return select("folder");
       await library.loadFolder(folderId, folderType);
     }
     if (view === "moderate" && !library.own) return select("folder");

@@ -12,7 +12,7 @@ const Spaces = (() => {
   const INDEX_LIMIT = 256 * 1024;
   const SETTING = "fileKey";
   const USER_FILE = /^data\/users\/([a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?\.epix)\/(data|content)\.json$/;
-  const CHUNK = /^data\/objects\/[0-9a-f]{32}\/[0-9]+\.bin$/;
+  const CHUNK = /^data\/objects\/[0-9a-f]{32}\/\d+\.bin$/;
   const encoder = new TextEncoder();
 
   function check(ok, message = "Invalid Lockr index.") {
@@ -204,8 +204,10 @@ const Spaces = (() => {
       if (!await ready()) {
         if (!add) return null;
         await this.call("mergerSiteAdd", [address]);
-        for (let attempt = 0; !await ready(); attempt++) {
-          check(attempt < 20, "Still looking for the index. Try Refresh when a peer is available.");
+        let attempts = 0;
+        while (!await ready()) {
+          check(attempts < 20, "Still looking for the index. Try Refresh when a peer is available.");
+          attempts++;
           await new Promise(resolve => setTimeout(resolve, 500));
         }
       }

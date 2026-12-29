@@ -9,6 +9,12 @@ const FolderShares = (() => {
     if (!ok) throw new Error(message);
   }
 
+  // The owner index must use the same code-unit order on every device.
+  function compareEncoded(a, b) {
+    if (a === b) return 0;
+    return a < b ? -1 : 1;
+  }
+
   // Include empty shared folders and the paths of individual file grants.
   // A file grant exposes its path without extending access to its siblings.
   function grants(policy) {
@@ -31,7 +37,7 @@ const FolderShares = (() => {
       if (!audience.size) continue;
       check(result.length + audience.size <= MAX_BOXES, "Too many private folder shares.");
       const path = view.path(id);
-      for (const author of [...audience].sort()) {
+      for (const author of [...audience].sort(compareEncoded)) {
         check(Object.hasOwn(policy.pins, author), "Missing private folder key pin.");
         result.push({ id, author, path });
       }
@@ -77,7 +83,7 @@ const FolderShares = (() => {
 
     // Fresh X-Wing encapsulations give a random order independent of grants.
     // Reusing the identical set keeps the public index byte-for-byte stable.
-    const boxes = [...items].sort();
+    const boxes = [...items].sort(compareEncoded);
     const positions = new Map(boxes.map((box, i) => [box, i]));
     check(positions.size === items.length);
     return { boxes, slots: items.map(box => positions.get(box)) };
@@ -100,7 +106,7 @@ const FolderShares = (() => {
     return [...folders.values()];
   }
 
-  return { seal, open };
+  return { seal, open, compareEncoded };
 })();
 
 if (typeof module !== "undefined") module.exports = FolderShares;

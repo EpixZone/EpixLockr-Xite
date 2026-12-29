@@ -77,6 +77,17 @@ const FolderStore = (() => {
     docs.set(path, raw);
   }
 
+  async function restoreDrafts(cmd, previous, changes, write) {
+    let failed = false;
+    for (const path of changes.reverse()) {
+      try {
+        if (previous.has(path)) await write(path, previous.get(path));
+        else check(await cmd("fileDelete", [path]) === "ok");
+      } catch { failed = true; }
+    }
+    check(!failed, "Some folder drafts remain. Inspect the unsigned changes.");
+  }
+
   // Restore any changed drafts if an index write fails before the catalog
   // commit. Never remove unrelated optional objects or retry a signature.
   async function replace(cmd, previous, next, write, commit) {
@@ -94,14 +105,7 @@ const FolderStore = (() => {
       }
       await commit();
     } catch (error) {
-      let failed = false;
-      for (const path of changes.reverse()) {
-        try {
-          if (previous.has(path)) await write(path, previous.get(path));
-          else check(await cmd("fileDelete", [path]) === "ok");
-        } catch { failed = true; }
-      }
-      check(!failed, "Some folder drafts remain. Inspect the unsigned changes.");
+      await restoreDrafts(cmd, previous, changes, write);
       throw error;
     }
   }

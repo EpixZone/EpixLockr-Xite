@@ -12,14 +12,15 @@ from build import MANIFEST, ROOT, command, package
 
 
 INDEX = "EpixLockrIndex"
-FILES = (MANIFEST, "index.html", "lockrs.json")
+ENTRIES_FILE = "lockrs.json"
+FILES = (MANIFEST, "index.html", ENTRIES_FILE)
 MAX_BYTES = 256 * 1024
-PAGE = """<!doctype html>
+PAGE = f"""<!doctype html>
 <html lang="en"><meta charset="utf-8"><title>Epix Lockr directory</title>
 <h1>Epix Lockr directory</h1>
 <p>This optional directory lists public Lockr names and addresses.
 Open it in Epix Lockr to choose a space. Adding the directory downloads no listed files.</p>
-<a href="lockrs.json">View the directory</a></html>
+<a href="{ENTRIES_FILE}">View the directory</a></html>
 """
 
 
@@ -70,8 +71,13 @@ def read_entries(path):
         raise ValueError("Expected directory version 1")
     if not isinstance(data["lockrs"], list) or len(data["lockrs"]) > 1000:
         raise ValueError("Expected a list of up to 1,000 Lockrs")
+    validate_entries(data["lockrs"])
+    return raw
+
+
+def validate_entries(entries):
     seen = set()
-    for number, item in enumerate(data["lockrs"], 1):
+    for number, item in enumerate(entries, 1):
         if not isinstance(item, dict) or set(item) != {"address", "name"}:
             raise ValueError(f"Entry {number} must contain only address and name")
         if not valid_address(item["address"]) or item["address"] in seen:
@@ -79,7 +85,6 @@ def read_entries(path):
         if not valid_name(item["name"]):
             raise ValueError(f"Entry {number} needs a name of up to 60 characters")
         seen.add(item["address"])
-    return raw
 
 
 def create(server, profile):
@@ -121,7 +126,7 @@ def sign(server, profile, xite, manifest, entries):
         root = xite / MANIFEST
         root.write_text(json.dumps(manifest) + "\n", encoding="utf-8")
         (xite / "index.html").write_text(PAGE, encoding="utf-8")
-        (xite / "lockrs.json").write_bytes(entries)
+        (xite / ENTRIES_FILE).write_bytes(entries)
         command(server, profile, "siteSign", xite.name, "--full")
         command(server, profile, "siteVerify", xite.name)
         signed = json.loads(root.read_bytes())
@@ -140,7 +145,7 @@ def starter(server, output):
     address = index["address"]
     if not valid_address(address) or address != manager["lockr_directory"] or index["merged_type"] != INDEX:
         raise ValueError("The index does not match the signed manager")
-    read_entries(source / "lockrs.json")
+    read_entries(source / ENTRIES_FILE)
     with tempfile.TemporaryDirectory(prefix="lockr-index-") as folder:
         work = Path(folder)
         xite = work / address
@@ -156,7 +161,7 @@ def main():
     parser.add_argument("--starter", action="store_true", help="Repackage the optional signed index")
     parser.add_argument("--data-dir", type=Path, help="Private signing profile outside the repository")
     parser.add_argument("--output-dir", type=Path, required=True, help="Fresh public release directory")
-    parser.add_argument("--entries", type=Path, help="Public lockrs.json")
+    parser.add_argument("--entries", type=Path, help=f"Public {ENTRIES_FILE}")
     parser.add_argument("--address", help="Update this directory with the existing signing profile")
     args = parser.parse_args()
     output = args.output_dir.resolve()

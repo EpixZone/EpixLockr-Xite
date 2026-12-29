@@ -289,19 +289,7 @@ const Files = (() => {
       this.site = site;
       this.keyAccess = site.keyAccess !== false;
       if (!this.keyAccess && this.seed) this.lock();
-      const snapshot = {};
-      const raw = await this.readCatalog(snapshot);
-      if (raw !== this.raw || this.loadedAsOwner !== this.own) {
-        const directory = parseCatalog(raw, canonical);
-        const store = directory.indexed ? new storage.Store(this.cmd, directory, snapshot.chunks) : null;
-        const catalog = store && this.own ? await store.openOwner() : { ...directory };
-        this.catalog = validateCatalog(catalog, canonical);
-        this.store = store;
-        this.loadedAsOwner = this.own;
-        this.raw = raw;
-        this.#folders = [];
-        this.#closeReaders();
-      }
+      await this.#refreshCatalog(canonical);
       this.profile = null;
       this.backup = null;
       const view = await this.identity.read(this.cmd, this.address, site, this.#lookups);
@@ -317,6 +305,22 @@ const Files = (() => {
       }
       this.announcements = this.messages.filter(post => post.room === KEY_ROOM && post.author === this.profile?.author);
       if (this.seed) await this.discoverFolders();
+    }
+
+    async #refreshCatalog(canonical) {
+      const snapshot = {};
+      const raw = await this.readCatalog(snapshot);
+      if (raw !== this.raw || this.loadedAsOwner !== this.own) {
+        const directory = parseCatalog(raw, canonical);
+        const store = directory.indexed ? new storage.Store(this.cmd, directory, snapshot.chunks) : null;
+        const catalog = store && this.own ? await store.openOwner() : { ...directory };
+        this.catalog = validateCatalog(catalog, canonical);
+        this.store = store;
+        this.loadedAsOwner = this.own;
+        this.raw = raw;
+        this.#folders = [];
+        this.#closeReaders();
+      }
     }
 
     #folders = [];
@@ -622,7 +626,7 @@ const Files = (() => {
         items.push(cipher.sealMembership(this.address, user, name));
         if (items.length % 8 === 0) await report({ phase: "checking" });
       }
-      const notices = [...items].sort();
+      const notices = [...items].sort(shares.compareEncoded);
       const positions = new Map(notices.map((notice, i) => [notice, i]));
       return { access: this.sealPolicy(policy, items.map(item => positions.get(item))), memberships: notices };
     }
@@ -856,6 +860,16 @@ const Files = (() => {
       return this.publish(report);
     }
 
+    #preparePublicUpload(entry, details, options, catalog) {
+      check(!options.groups?.length && !options.people?.length, "Only encrypted files can have private grants.");
+      if (options.folder != null) {
+        this.publicFolders().path(options.folder);
+        entry.folder = options.folder;
+      }
+      Object.assign(entry, details);
+      if (!entry.folder) this.checkRoot(catalog);
+    }
+
     async upload(file, recipients, progress, options = {}) {
       this.requireClean();
       await this.owner();
@@ -872,13 +886,7 @@ const Files = (() => {
       try {
         // null is the only public mode. An empty array is private to the sender.
         if (recipients === null) {
-          check(!options.groups?.length && !options.people?.length, "Only encrypted files can have private grants.");
-          if (options.folder != null) {
-            this.publicFolders().path(options.folder);
-            entry.folder = options.folder;
-          }
-          Object.assign(entry, details);
-          if (!entry.folder) this.checkRoot(catalog);
+          this.#preparePublicUpload(entry, details, options, catalog);
         } else {
           check(this.seed && this.activeAuthor === this.profile?.author && Array.isArray(recipients) &&
             recipients.length <= 7, "Unlock your key and select up to seven people.");
