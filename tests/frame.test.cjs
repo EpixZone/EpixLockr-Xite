@@ -2,6 +2,7 @@
 
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
+const { File } = require("node:buffer");
 const { connectLockr, wrapperOrigins } = require("../frame.js");
 const { legacy, hybrid } = require("./lockrs.cjs");
 
@@ -30,13 +31,13 @@ test("Lockr targets only the node's wrapper origins, with its own protocol and p
 
 function wrapper(ancestor, onIdentity) {
   const sent = [], errors = [];
-  const parent = { postMessage(message, origin) { sent.push({ message, origin }); } };
+  const parent = { postMessage(message, origin, ports) { sent.push({ message, origin, ports }); } };
   const frame = {
     location: locationFor(hybrid + ".localhost", ancestor), parent,
     addEventListener(name, listener) { this[name] = listener; }
   };
   const session = {
-    sent, errors,
+    sent, errors, frame,
     receive(origin, data, source = parent) { frame.message({ source, origin, data }); }
   };
   connectLockr((cmd, origin) => { session.cmd = cmd; session.origin = origin; }, error => errors.push(error), frame, onIdentity);
@@ -79,6 +80,85 @@ test("disconnect rejects outstanding commands without replaying a write", async 
   await assert.rejects(pending, /Connection lost/);
   assert.equal(session.sent.filter(item => item.message.cmd === "fileWrite").length, 1);
   assert.ok(session.sent.every(item => item.origin === alias));
+});
+
+const pickerOpen = { cmd: "wrapperOpenedWebsocket", filePicker: true };
+
+test("only the pinned wrapper can enable the file picker", () => {
+  const session = wrapper();
+  session.receive(local, { cmd: "wrapperOpenedWebsocket" });
+  session.receive(alias, pickerOpen);
+  session.receive(local, pickerOpen, {});
+  assert.equal(session.cmd.bindFilePicker, undefined);
+  session.receive(local, { ...pickerOpen, filePicker: "true" });
+  assert.equal(session.cmd.bindFilePicker, undefined);
+  session.receive(local, pickerOpen);
+  assert.equal(session.cmd.bindFilePicker, undefined); // No MessageChannel.
+});
+
+function picker() {
+  const session = wrapper();
+  const { frame, sent } = session;
+  const events = [];
+  const input = { isConnected: true };
+  frame.File = File;
+  frame.MessageChannel = class {
+    port1 = { close() {} };
+    // A queued reply may run after another click has closed this port.
+    port2 = {
+      postMessage: data => this.port1.onmessage({ data }),
+      fail: () => this.port1.onmessageerror()
+    };
+  };
+  session.receive(local, pickerOpen);
+  session.cmd.bindFilePicker(input, file => events.push(file), () => events.push("unavailable"));
+  function click(isTrusted = true) {
+    let prevented = false;
+    input.onclick({ isTrusted, preventDefault() { prevented = true; } });
+    return prevented ? sent.at(-1).ports[0] : null;
+  }
+  return { input, click, sent, events, frame };
+}
+
+test("a user click asks the bound wrapper and accepts a File on its reply port", () => {
+  const { click, sent, events } = picker();
+  const before = sent.length;
+  assert.equal(click(false), null);
+  assert.equal(sent.length, before);
+  const port = click();
+  assert.deepEqual(sent.slice(before), [{
+    message: { cmd: "wrapperPickFile", wrapper_nonce: "test" }, origin: local, ports: [port]
+  }]);
+  const file = new File(["example"], "note.txt");
+  port.postMessage({ file });
+  assert.deepEqual(events, [file]);
+});
+
+test("cancelled, superseded and detached pickers preserve the existing selection", () => {
+  const { input, click, events } = picker();
+  const stale = click();
+  const current = click();
+  const file = new File(["late"], "late.txt");
+  stale.fail();
+  stale.postMessage({ file });
+  current.postMessage({ file: null });
+  const detached = click();
+  input.isConnected = false;
+  detached.postMessage({ file });
+  assert.deepEqual(events, []);
+});
+
+test("invalid replies and failed port transfers fall back to the native input", () => {
+  const invalid = picker();
+  invalid.click().postMessage({ file: { name: "not-a-file" } });
+  assert.equal(invalid.input.onclick, null);
+  assert.deepEqual(invalid.events, ["unavailable"]);
+
+  const failed = picker();
+  failed.frame.parent.postMessage = () => { throw new Error("Transfer failed"); };
+  assert.equal(failed.click(), null);
+  assert.equal(failed.input.onclick, null);
+  assert.deepEqual(failed.events, ["unavailable"]);
 });
 
 test("only the bound wrapper can signal an xID switch", () => {

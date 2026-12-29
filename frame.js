@@ -25,6 +25,38 @@ function wrapperOrigins(location) {
   return targets.includes(ancestor) ? [ancestor] : [];
 }
 
+// The top-level picker works in embedded browsers that cannot present a
+// chooser inside an isolated Xite. Only the selected File crosses the port.
+function bindFilePicker(frame, origin, nonce, input, select, unavailable) {
+  let pending;
+  function fallback() {
+    pending?.close();
+    input.onclick = null;
+    if (input.isConnected) unavailable();
+  }
+  input.onclick = event => {
+    if (!event.isTrusted) return;
+    pending?.close();
+    const { port1, port2 } = new frame.MessageChannel();
+    pending = port1;
+    port1.onmessageerror = () => {
+      if (port1 === pending) fallback();
+    };
+    port1.onmessage = ({ data }) => {
+      port1.close();
+      if (!input.isConnected || port1 !== pending || data?.file === null) return;
+      if (!(data?.file instanceof frame.File)) return fallback();
+      select(data.file);
+    };
+    try {
+      frame.parent.postMessage({ cmd: "wrapperPickFile", wrapper_nonce: nonce }, origin, [port2]);
+      event.preventDefault();
+    } catch {
+      fallback();
+    }
+  };
+}
+
 // Only the parent wrapper owns the socket. Never replay a write after disconnect.
 function connectLockr(onOpen, onClose, frame = window, onIdentity = () => {}) {
   const { parent, location } = frame;
@@ -71,7 +103,12 @@ function connectLockr(onOpen, onClose, frame = window, onIdentity = () => {}) {
         if (data.params?.event?.[0] === "cert_changed") onIdentity();
         break;
       case "wrapperReady": send({ cmd: "innerReady" }); break;
-      case "wrapperOpenedWebsocket": onOpen(cmd, origin); break;
+      case "wrapperOpenedWebsocket":
+        cmd.bindFilePicker = data.filePicker === true && frame.MessageChannel
+          ? (input, select, unavailable) => bindFilePicker(frame, origin, nonce, input, select, unavailable)
+          : undefined;
+        onOpen(cmd, origin);
+        break;
       case "wrapperClosedWebsocket":
         for (const callback of pending.values()) callback({ error: "Connection lost. Refresh to check your files." });
         pending.clear();

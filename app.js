@@ -1364,26 +1364,51 @@
     show("Manage file access", editor);
   }
 
+  function uploadField() {
+    const native = Object.assign(node("input"), { type: "file", required: true });
+    const caption = "File · up to 256 MiB";
+    if (!host.bindFilePicker) return { content: field(caption, native), value: () => native.files[0] };
+
+    let selected;
+    const choose = Object.assign(node("button", "Choose file"), { type: "button" });
+    const info = node("small", "No file chosen", "grow");
+    info.setAttribute("aria-live", "polite");
+    const content = group("actions", choose, info);
+    host.bindFilePicker(choose, file => {
+      selected = file;
+      choose.textContent = "Change file";
+      info.textContent = file.name + " · " + size(file.size);
+      status("");
+    }, () => {
+      selected = null;
+      content.replaceChildren(field(caption, native));
+      status("Choose the file again using your browser.", true);
+    });
+    return { content: group("", node("small", caption), content), value: () => selected || native.files[0] };
+  }
+
   function upload() {
     const lockr = library;
     if (!canUpload(lockr)) return;
     const folder = folderId;
     const type = folderType;
     const isPublic = type === "public";
-    const file = Object.assign(node("input"), { type: "file", required: true });
+    const file = uploadField();
     const policy = isPublic ? null : lockr.policy();
     const picker = isPublic ? null : grantPicker(policy, { folder, groups: [], people: [] }, "upload");
     const folders = isPublic ? lockr.catalog.folders : policy.folders;
     const name = folders.find(item => item.id === folder).name;
     const note = isPublic ? "Anyone can download this file and see its original name." :
       "File size, sender and recipient count are public.";
-    const fields = [field("File · up to 256 MiB", file), node("small", note)];
+    const fields = [file.content, node("small", note)];
     if (picker) fields.push(picker.content);
     const editor = form(isPublic ? "Upload public file" : "Upload encrypted file", async () => {
+      const selected = file.value();
+      if (!selected) throw new Error("Choose a file first.");
       const options = picker ? picker.value() : { folder };
       const recipients = isPublic ? null :
         options.people.map(author => lockr.contacts.find(user => user.author === author));
-      const result = await lockr.upload(file.files[0], recipients, progress, options);
+      const result = await lockr.upload(selected, recipients, progress, options);
       close();
       await select("folder", folder, type);
       return result;

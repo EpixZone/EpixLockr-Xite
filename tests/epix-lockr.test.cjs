@@ -1230,37 +1230,48 @@ test("public folder paths need no key, moves leave chunks intact and encryption 
   assert.throws(() => anonymous.details(anonymous.catalog.files[0]), /Unlock/);
 });
 
+async function uploadView(library, bindFilePicker) {
+  const buttons = new Map();
+  const elements = Object.create(null);
+  function element(tag) {
+    return {
+      tag, children: [], value: "", parentElement: {}, setAttribute: noop,
+      showModal() { this.open = true; },
+      close() { this.open = false; },
+      replaceChildren(...items) { this.children = items; },
+      append(...items) {
+        this.children.push(...items);
+        if (tag === "button" && items[0]?.textContent) buttons.set(items[0].textContent, this);
+      }
+    };
+  }
+  const document = {
+    body: element("body"),
+    getElementById: id => elements[id] ??= element(),
+    querySelector: () => ({ cloneNode: element }),
+    createElement: element, createElementNS: element
+  };
+  const host = (cmd, params) => cmd === "xitePrerequisite" ? { address: params.address, status: "ready" } : {};
+  host.bindFilePicker = bindFilePicker;
+  const browser = createContext({
+    Access, document, setTimeout, clearTimeout, URL, URLSearchParams, location: {}, window: {}, addEventListener: noop,
+    FilePreview: { close: noop }, LockrIdentity: require("../identity.js"),
+    Files: { ...require("../library.js"), Library: function () { return library; } },
+    requireXid: require("../frame.js").requireXid,
+    connectLockr: ready => ready(host, "https://localhost")
+  });
+  runInContext(readFileSync(require.resolve("../recipient-picker.js"), "utf8"), browser);
+  runInContext(readFileSync(require.resolve("../app.js"), "utf8"), browser);
+  await new Promise(resolve => setImmediate(resolve));
+  return { buttons, elements };
+}
+
 test("Upload follows the open folder and disappears when the owner leaves it or loses access", async () => {
   const policy = Access.empty();
   policy.folders.push({ id: Access.id(), name: "Private", parent: null, people: [], groups: [] });
   const catalog = { folders: [{ id: Access.id(), name: "Photos", parent: null }], files: [] };
   const library = { catalog, own: true, seed: cipher.newSeed(), policy: () => policy, refresh: noop, loadFolder: noop };
-
-  // Run the actual navigation callbacks. Only track named buttons and toolbar elements.
-  const buttons = new Map();
-  const elements = Object.create(null);
-  function element(tag) {
-    return {
-      value: "", parentElement: {}, setAttribute: noop, replaceChildren: noop,
-      append(child) {
-        if (tag === "button" && child.textContent) buttons.set(child.textContent, this);
-      }
-    };
-  }
-  const document = {
-    getElementById: id => elements[id] ??= element(),
-    querySelector: () => ({ cloneNode: element }),
-    createElement: element, createElementNS: element
-  };
-  const browser = createContext({
-    Access, document, setTimeout, clearTimeout, URL, URLSearchParams, location: {}, window: {}, addEventListener: noop,
-    Files: { ...require("../library.js"), Library: function () { return library; } },
-    requireXid: require("../frame.js").requireXid,
-    connectLockr: ready => ready((cmd, params) =>
-      cmd === "xitePrerequisite" ? { address: params.address, status: "ready" } : {}, "https://localhost")
-  });
-  runInContext(readFileSync(require.resolve("../app.js"), "utf8"), browser);
-  await new Promise(resolve => setImmediate(resolve));
+  const { buttons, elements } = await uploadView(library);
   assert.equal(elements.upload.hidden, true);
   await buttons.get("Photos").onclick();
   assert.equal(elements.upload.hidden, false);
@@ -1285,6 +1296,45 @@ test("Upload follows the open folder and disappears when the owner leaves it or 
   await buttons.get("Photos").onclick();
   assert.equal(elements.notice.textContent, "");
   assert.equal(elements.upload.hidden, true);
+});
+
+test("a wrapper-picked file inherits its encrypted folder group unless unchecked", async () => {
+  const policy = Access.empty();
+  const group = Access.id(), folder = Access.id();
+  policy.groups.push({ id: group, name: "Editors", members: [reader] });
+  policy.folders.push({ id: folder, name: "Drafts", parent: null, people: [], groups: [group] });
+  const uploads = [];
+  const library = {
+    own: true, seed: cipher.newSeed(), catalog: { files: [] }, contacts: [],
+    policy: () => policy, refresh: noop, loadFolder: noop,
+    upload(file, recipients, progress, options) { uploads.push({ file, recipients, options }); }
+  };
+  const { buttons, elements } = await uploadView(library, (button, select) => {
+    button.onclick = () => select(note);
+  });
+  await buttons.get("Drafts").onclick();
+  const controls = node => [node, ...node.children.flatMap(controls)];
+  for (const optOut of [false, true]) {
+    await elements.upload.onclick();
+    const [form] = elements["panel-body"].children;
+    const fields = controls(form);
+    fields.find(item => item.textContent === "Choose file").onclick();
+    const box = fields.find(item => item.type === "checkbox" && item.value === group);
+    assert.equal(box.checked, true);
+    if (optOut) {
+      box.checked = false;
+      box.onchange();
+    }
+    form.onsubmit({ preventDefault: noop });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(uploads.length, 1, elements.notice.textContent);
+    const { file, recipients, options } = uploads.pop();
+    assert.equal(file, note);
+    assert.deepEqual(structuredClone(recipients), []);
+    const expected = { folder, groups: [], people: [] };
+    if (optOut) expected.exclude = { groups: [group], people: [] };
+    assert.deepEqual(structuredClone(options), expected);
+  }
 });
 
 test("personal Lockrs have no directory or cloning controls and the manager retains creation and discovery", () => {

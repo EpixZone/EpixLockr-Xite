@@ -67,6 +67,10 @@ files. Encrypt files you want to restrict.
   folder**. Open the destination folder to see **Upload**.
   Only the Lockr owner can upload or remove files. Anyone can browse
   public files without an xID.
+- In an encrypted folder, **Upload** starts with the folder’s groups and
+  readers checked. Uncheck a grant to exclude it for this file. Check
+  **Can read** before selecting **Upload encrypted file**, since another
+  group or a direct grant may still give the same person access.
 - Choose **Share Lockr**, then **Copy link** to copy the Lockr address.
   **Share** in the file dialog gives you a direct link in the form
   `epix://<address>/?file=<id>`.
