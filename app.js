@@ -5,7 +5,8 @@
   const panel = $("panel");
   const notice = $("notice");
   const query = new URLSearchParams(location.search);
-  const views = { all: "All files", folder: "Folders", audio: "Audio", video: "Videos", image: "Images", pdf: "PDFs", encrypted: "Encrypted", lockrs: "Discover Lockrs" };
+  const views = { all: "All files", folder: "Folders", audio: "Audio", video: "Videos", image: "Images", pdf: "PDFs", encrypted: "Encrypted", lockrs: "Recommendations" };
+  let host, manager, accountXid, identityTimer;
   let library, cmd, busy = false, view = "all", timer, preview, linked = query.get("file");
   let folderId = null, unlocked = new WeakMap(), scanTimer, activity;
   let filePage = 0;
@@ -201,19 +202,22 @@
   function renderNavigation(lockr) {
     const nav = $("navigation");
     const tab = (key, text, symbol) => button(text, () => select(key), key === view ? "active" : "", symbol);
-    nav.replaceChildren(node("div", "Library", "label"));
+    if (manager) managerNav();
+    else nav.replaceChildren();
+    nav.append(node("div", "Library", "label"));
     for (const [key, title] of Object.entries(views)) nav.append(tab(key, title, key));
     if (lockr.own) {
       nav.append(node("div", "Lockr", "label"));
       nav.append(tab("groups", "Groups", "groups"), button("Manage Lockr", () => manage(lockr), "", "lockr"), tab("moderate", "Moderation", "moderation"));
     }
-    $("account").replaceChildren(button(lockr.profile?.display_name || "Create profile", profile, "", "profile"));
+    $("account").replaceChildren(button(lockr.xid || "Select xID", profile, "", "profile"));
   }
 
   function renderToolbar(lockr) {
     const actions = $("actions");
     actions.replaceChildren(button("Share Lockr", () => share(lockr)));
-    if (lockr.own) actions.append(button("Clone this Lockr", clone));
+    if (manager) actions.append(lockrLink(lockr.address));
+    else if (lockr.own) actions.append(button("Clone this Lockr", clone));
     const search = $("query");
     const prompts = { lockrs: "Search Lockrs", folder: "Search this folder", groups: "Search groups" };
     search.placeholder = prompts[view] || "Search files";
@@ -235,7 +239,7 @@
     const body = $("body");
     body.replaceChildren();
     if (lockr.own && lockr.catalog.retired) body.append(group("note", node("p", "Some old file chunks still need cleanup."), button("Publish again", retryPublish)));
-    if (lockr.truncated) body.append(node("p", "Only part of the signed profile history was loaded.", "note"));
+    if (lockr.truncated) body.append(node("p", "Only part of the signed account history was loaded.", "note"));
     if (view === "moderate" && lockr.own) return moderation(lockr, body);
     const text = $("query").value.toLowerCase().trim();
     if (view === "lockrs") return discover(body, text);
@@ -389,42 +393,57 @@
     if (!library.granted) {
       await cmd("wrapperPermissionAdd", ["LOCAL_PROFILE"]);
       await refresh();
-      if (!library.granted) throw new Error("Allow profile access to use this feature.");
+      if (!library.granted) throw new Error("Allow account access to use this feature.");
     }
   }
 
   async function profile() {
-    await enableProfiles();
-    const name = input(50, library.profile?.display_name);
-    const items = [form("Save profile", async () => {
-      const result = await cmd("localProfileCreate", { display_name: name.value.trim() });
-      await refresh();
-      await profile();
-      return result.publish.status === "local_only" ? "Profile saved locally." : "Profile published.";
-    }, field("Public display name", name),
-    node("small", "Your profile and comments are public on this Lockr. You can enable encrypted sharing after saving."))];
-    if (library.profile) {
-      items.push(node("code", library.profile.author), node("h3", "File encryption"));
-      if (library.backup) {
-        items.push(node("p", "Your key fingerprint"), node("code", library.backup.fingerprint));
-        const actions = group("actions", button("Back up key", downloadKey));
-        if (library.seed) {
-          actions.append(button("Announce key", () => library.announceKey()), button("Lock", () => {
-            library.lock();
-            render();
-            return profile();
-          }));
-        } else actions.append(button("Unlock key", () => unlockKey(profile), "primary"));
-        items.push(actions);
-      } else {
-        const actions = group("actions");
-        if (!library.announcements.length) actions.append(button("Enable encryption", () => setKey(false), "primary"));
-        else items.push(node("p", "Your public key is registered. Restore the matching backup on this node."));
-        actions.append(button("Restore key", () => setKey(true)));
-        items.push(actions);
-      }
+    if (!library.xid) {
+      return show("Use your xID", node("p", "Choose an xID in EpixNet to comment and share encrypted files."),
+        button("Select xID", async () => {
+          await chooseXid();
+          if (library?.xid) return profile();
+        }, "primary"));
     }
-    show("File profile", ...items);
+    await enableProfiles();
+    const xid = library.xid;
+    if (!xid) return;
+    if (library.profile?.xid && library.profile.xid.name !== xid) {
+      return show("Switch xID", node("p", "This Lockr uses " + library.profile.xid.name + " for encrypted files and comments."),
+        button("Select xID", chooseXid, "primary"));
+    }
+    if (!library.usingXid) {
+      return show("Use " + xid + " on this Lockr?", node("code", library.address),
+        node("p", "Your xID will be publicly linked to your comments and sharing key here. Your private keys stay on this node."),
+        group("actions", button("Use " + xid, async () => {
+          const result = await cmd("localProfileUseXid", { xid });
+          await refresh();
+          if (!library.usingXid) throw new Error("Check your selected xID and refresh.");
+          await profile();
+          return result.publish.status === "local_only" ? "xID linked locally. Waiting for peers." : "xID linked.";
+        }, "primary"), button("Change xID", chooseXid)));
+    }
+    const items = [group("actions", node("strong", xid), button("Change xID", chooseXid)),
+      node("code", library.profile.author), node("h3", "File encryption")];
+    if (library.backup) {
+      items.push(node("p", "Your key fingerprint"), node("code", library.backup.fingerprint));
+      const actions = group("actions", button("Back up key", downloadKey));
+      if (library.seed) {
+        actions.append(button("Announce key", () => library.announceKey()), button("Lock", () => {
+          library.lock();
+          render();
+          return profile();
+        }));
+      } else actions.append(button("Unlock key", () => unlockKey(profile), "primary"));
+      items.push(actions);
+    } else {
+      const actions = group("actions");
+      if (!library.announcements.length) actions.append(button("Enable encryption", () => setKey(false), "primary"));
+      else items.push(node("p", "Your public key is registered. Restore the matching backup on this node."));
+      actions.append(button("Restore key", () => setKey(true)));
+      items.push(actions);
+    }
+    show("xID and encryption", ...items);
   }
 
   const trust = "Only enter a unique passphrase on a Lockr you trust. This xite can read unlocked keys and files.";
@@ -452,7 +471,7 @@
       await profile();
       return result;
     }, node("p", trust, "note"), ...fields, node("small", restore ?
-      "Restore the original profile on this Lockr first. Only the public key will be posted." :
+      "Select the original xID on this Lockr first. Only the public key will be posted." :
       "Use at least 14 characters. Your public key will be posted on this Lockr. Save an encrypted backup and keep your passphrase safe.")));
   }
 
@@ -468,7 +487,7 @@
   }
 
   async function unlockKey(next) {
-    if (!library.profile || !library.backup) return profile();
+    if (!library.usingXid || !library.backup) return profile();
     const phrase = password();
     show("Unlock file key", form("Unlock key", async () => {
       await library.unlock(phrase.value);
@@ -637,7 +656,7 @@
     return picker;
   }
 
-  const verifyKeys = "Compare each profile address and key fingerprint with the reader before sharing. Up to seven readers can have access.";
+  const verifyKeys = "Compare each signing address and key fingerprint with the reader before sharing. Up to seven readers can have access.";
   function grantPicker(policy, rule, folder = false) {
     const destination = folderPicker(policy, folder ? rule.parent : rule.folder, folder ? rule.id : null);
     const people = peoplePicker(rule.people);
@@ -897,7 +916,7 @@
     }
     if (people.size) {
       const identities = node("details");
-      identities.append(node("summary", "Check affected profiles"));
+      identities.append(node("summary", "Check affected readers"));
       for (const id of people) identities.append(node("small", readerName(id)), node("code", id), node("code", plan.policy.pins[id]));
       content.push(identities);
     }
@@ -1075,7 +1094,7 @@
       }));
     } else if (!posts.length) feedback.append(node("small", "No approved comments yet."));
     $("panel-body").append(feedback);
-    if (!lockr.profile) $("panel-body").append(button("Create a profile to comment", profile));
+    if (!lockr.usingXid) $("panel-body").append(button("Use xID to comment", profile));
     else if (!lockr.catalog.blocked.includes(lockr.profile.author)) $("panel-body").append(commentForm(lockr, entry));
   }
 
@@ -1134,9 +1153,132 @@
     render();
   }
 
+  function clearSpace() {
+    clearTimeout(scanTimer);
+    close();
+    library?.lock();
+    library = null;
+    cmd = host;
+    unlocked = new WeakMap();
+    view = "all";
+    folderId = null;
+    filePage = 0;
+    $("query").value = "";
+  }
+
+  function managerNav(active) {
+    const nav = $("navigation");
+    nav.replaceChildren(button("My Lockrs", myLockrs, active === "mine" ? "active" : "", "lockr"),
+      button("Explore Lockrs", explore, active === "explore" ? "active" : "", "lockrs"));
+  }
+
+  function managerPage(active, title, ...actions) {
+    clearSpace();
+    managerNav(active);
+    $("welcome").hidden = $("toolbar").hidden = true;
+    $("library").hidden = false;
+    $("title").textContent = title;
+    $("actions").replaceChildren(...actions);
+    $("account").replaceChildren(button(accountXid || "Select xID", chooseXid, "", "profile"));
+    $("body").replaceChildren();
+    return $("body");
+  }
+
+  async function myLockrs() {
+    const sites = await manager.mine();
+    const body = managerPage("mine", "My Lockrs", button("Refresh", myLockrs));
+    if (!sites) {
+      return empty(body, "Your own space on EpixNet",
+        "Connect to manage Lockrs you own on this node. Your files stay in separate Xites. Exploring other Lockrs is optional.",
+        "Connect my Lockrs", async () => { await manager.connect(); await myLockrs(); });
+    }
+    if (!sites.length) return empty(body, "Create your first Lockr",
+      "Each Lockr has its own address, files and sharing settings. Creating one keeps it out of the public index.",
+      "Create Lockr", createLockr);
+    $("actions").append(button("Create Lockr", createLockr, "primary", "plus"));
+    body.append(node("p", "Only Lockrs you own on this node appear here."));
+    const list = group("rows");
+    for (const site of sites) {
+      const address = site.address;
+      const open = () => openSpace(address);
+      const title = button(site.content.title || "My Lockr", open, "row-title");
+      list.append(group("row", group("tile", icon("lockr")),
+        group("grow", title, node("code", address)), button("Manage", open, "primary")));
+      void manager.localName(site).then(name => {
+        if (name && title.isConnected) title.querySelector("span").textContent = name;
+      });
+    }
+    body.append(list);
+  }
+
+  async function createLockr() {
+    status("Creating your personal Lockr…", false, true);
+    await openSpace(await manager.create());
+  }
+
+  async function openSpace(address) {
+    const next = new Files.Library(manager.forOwner(address));
+    await next.refresh();
+    clearSpace();
+    library = next;
+    cmd = library.cmd;
+    $("toolbar").hidden = false;
+    render();
+  }
+
+  async function explore(add = false) {
+    const body = managerPage("explore", "Explore Lockrs", button("Refresh", explore));
+    const intro = node("p", "The optional index lists public Lockr names and addresses. Only opening a listing visits its Xite.");
+    body.append(intro);
+    if (add) status("Finding peers for the Lockr index…", false, true);
+    const entries = await manager.explore(add);
+    if (!entries) {
+      return empty(body, "Add the Lockr index?",
+        "This downloads a separate directory. It won’t add your Lockrs to the list or download anyone’s files.",
+        "Add index", () => explore(true));
+    }
+    body.append(group("owner", node("span", "Index", "tag"), node("code", manager.directory)));
+    if (!entries.length) return body.append(node("p", "No Lockrs listed yet.", "note"));
+    const search = input(100);
+    search.type = "search";
+    search.placeholder = "Search by name or address";
+    const list = group("rows");
+    function filter() {
+      const text = search.value.toLowerCase().trim();
+      list.replaceChildren();
+      for (const item of entries) {
+        if (!(item.name + " " + item.address).toLowerCase().includes(text)) continue;
+        list.append(group("row", group("tile", icon("lockr")),
+          group("grow", node("strong", item.name), node("code", item.address)), lockrLink(item.address)));
+      }
+      if (!list.childElementCount) list.append(node("p", "No matching Lockrs.", "row"));
+    }
+    search.oninput = filter;
+    body.append(field("Search index", search), list);
+    filter();
+  }
+
+  async function chooseXid() {
+    await host("certXid", {});
+    clearTimeout(identityTimer);
+    accountXid = Files.selectedXid(await host("siteInfo"));
+    if (!library) return myLockrs();
+    close();
+    await refresh();
+  }
+
   async function start() {
-    library = new Files.Library(cmd);
     try {
+      const site = await host("siteInfo");
+      accountXid = Files.selectedXid(site);
+      if (site.content?.lockr_manager === true) {
+        manager = new Spaces.Manager(host, site);
+        await myLockrs();
+        return;
+      }
+      manager = null;
+      cmd = host;
+      library = new Files.Library(cmd);
       await refresh();
     } catch (error) {
       $("hint").textContent = error.message;
@@ -1150,18 +1292,38 @@
       linked = null;
       if (!file) throw new Error("This file is no longer listed.");
       if (file.envelope && !library.backup) {
-        show("Encrypted file", node("p", "This link does not grant access. Use the profile chosen by the sender on this Lockr."),
-          button("Open profile", profile, "primary"));
+        show("Encrypted file", node("p", "This link does not grant access. Use the xID chosen by the sender on this Lockr."),
+          button("Use xID", profile, "primary"));
       } else await openEntry(file);
     }
   }
 
-  function reset(message) {
+  function identityChanged() {
+    clearTimeout(identityTimer);
     activity?.cancel();
-    clearTimeout(scanTimer);
-    unlocked = new WeakMap();
-    close();
     library?.lock();
+    unlocked = new WeakMap();
+    discardPreview();
+    if (busy) {
+      identityTimer = setTimeout(identityChanged, 150);
+      return;
+    }
+    void run(async () => {
+      accountXid = Files.selectedXid(await host("siteInfo"));
+      if (library) {
+        close();
+        await refresh();
+      } else if (manager) {
+        $("account").replaceChildren(button(accountXid || "Select xID", chooseXid, "", "profile"));
+      }
+    });
+  }
+
+  function reset(message) {
+    clearTimeout(identityTimer);
+    activity?.cancel();
+    clearSpace();
+    manager = null;
     $("toolbar").hidden = $("library").hidden = true;
     for (const id of ["navigation", "account", "body", "actions"]) $(id).replaceChildren();
     $("title").textContent = "Epix Lockr";
@@ -1169,7 +1331,7 @@
     $("connect").disabled = true;
     $("hint").textContent = message;
   }
-  $("query").oninput = () => { filePage = 0; render(); };
+  $("query").oninput = () => { filePage = 0; if (library) render(); };
   $("connect").onclick = () => run(start);
   $("refresh").onclick = () => run(refresh);
   $("upload").onclick = () => run(library.own ? upload : clone);
@@ -1177,8 +1339,8 @@
   panel.oncancel = event => { event.preventDefault(); $("close").click(); };
   addEventListener("pagehide", () => { activity?.cancel(); library?.lock(); close(); if (library?.catalog) render(); });
   connectLockr(call => {
-    cmd = call;
+    host = call;
     $("connect").disabled = false;
     void run(start);
-  }, reset);
+  }, reset, window, identityChanged);
 })();

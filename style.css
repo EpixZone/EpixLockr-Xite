@@ -101,6 +101,9 @@ dialog #notice { position: static; transform: none; width: 100%; margin-top: 16p
 #notice:not([hidden]) { display: block }
 video, dialog img { display: block; width: 100%; max-height: 50vh; background: #111; border-radius: 10px; object-fit: contain }
 .preview:not(:empty) ~ div h3 { margin-top: 2px }
+@media (min-width: 821px) {
+  #toolbar[hidden] + #content .heading { padding-right: 52px }
+}
 @media (max-width: 820px) {
   #shell { display: block }
   aside { padding: 13px 16px 8px; display: grid; grid-template-columns: auto minmax(0, 1fr) }

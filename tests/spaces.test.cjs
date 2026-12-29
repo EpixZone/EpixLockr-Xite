@@ -1,0 +1,208 @@
+"use strict";
+
+const { test } = require("node:test");
+const assert = require("node:assert/strict");
+const { createHash } = require("node:crypto");
+const { Manager, parseDirectory } = require("../spaces.js");
+const { legacy, hybrid } = require("./lockrs.cjs");
+const { address: main } = require("../scripts/starter/content.json");
+const template = require("../content.json");
+const index = template.lockr_directory;
+const entries = [{ address: legacy, name: "Café" }, { address: hybrid, name: "Gallery" }];
+const raw = JSON.stringify({ version: 1, lockrs: entries });
+
+function declaration(text) {
+  return {
+    size: Buffer.byteLength(text),
+    sha512: createHash("sha512").update(text).digest("hex").slice(0, 64)
+  };
+}
+
+function personal(address) {
+  return {
+    address, privatekey: true,
+    content: { address, merged_type: "EpixLockr", cloned_from: main },
+    settings: { serving: true, own: true, permissions: ["LOCAL_PROFILE"] }
+  };
+}
+
+function fixture() {
+  const site = { address: main, content: { ...template, address: main }, settings: { permissions: [] } };
+  const sites = { [legacy]: personal(legacy) };
+  const calls = [];
+  const files = {};
+  const settings = new Map();
+
+  function profile({ address, action, params }) {
+    if (action === "status") return { granted: false };
+    if (action === "request") return { granted: true };
+    if (action === "getSetting") return { value: settings.get(address) };
+    if (action === "createSetting") settings.set(address, params.value);
+    return "ok";
+  }
+
+  async function call(command, params) {
+    calls.push([command, params]);
+    switch (command) {
+      case "siteInfo": return structuredClone(site);
+      case "wrapperPermissionAdd": site.settings.permissions.push(params[0]); return "ok";
+      case "mergerSiteList": return structuredClone(sites);
+      case "siteClone": sites[hybrid] = personal(hybrid); return { address: hybrid };
+      case "mergerSiteAdd":
+        sites[index] = {
+          address: index, content: { address: index, merged_type: "EpixLockrIndex" },
+          settings: { serving: true }
+        };
+        return "ok";
+      case "fileGet": return files[params[0]];
+      case "mergerProfile": return profile(params);
+      default: return "ok";
+    }
+  }
+
+  const paramsFor = name => calls.filter(([command]) => command === name).map(([, args]) => args);
+  return { manager: new Manager(call, site), site, sites, files, calls, paramsFor };
+}
+
+test("connecting and creating a personal Lockr never requests or downloads the index", async () => {
+  const { manager, sites, calls, paramsFor } = fixture();
+  sites[hybrid] = personal(hybrid);
+  sites[hybrid].settings.own = false;
+  assert.equal(await manager.mine(), null);
+  assert.deepEqual(calls.map(([name]) => name), ["siteInfo"]);
+  assert.deepEqual(await manager.connect(), [sites[legacy]]);
+  assert.equal(await manager.create(), hybrid);
+  assert.deepEqual(await manager.mine(), [sites[legacy], sites[hybrid]]);
+  assert.deepEqual(paramsFor("wrapperPermissionAdd"), [["Merger:EpixLockr"]]);
+  assert.deepEqual(paramsFor("siteClone"), [{ address: main, redirect: false }]);
+  assert.deepEqual(paramsFor("mergerSiteAdd"), []);
+  assert.deepEqual(paramsFor("fileGet"), []);
+});
+
+test("management requires a serving, owned Lockr and a stored key", async () => {
+  const { manager, sites, paramsFor } = fixture();
+  await manager.connect();
+  assert.throws(() => manager.forOwner(main));
+  const run = manager.forOwner(legacy);
+  await run("siteInfo");
+  for (const change of [
+    site => { site.privatekey = false; },
+    site => { site.settings.own = false; },
+    site => { site.settings.serving = false; },
+    site => { site.content.merged_type = "EpixLockrIndex"; },
+    site => { site.content.address = hybrid; }
+  ]) {
+    sites[legacy] = personal(legacy);
+    change(sites[legacy]);
+    assert.deepEqual(await manager.mine(), []);
+    await assert.rejects(run("siteInfo"), /no longer available/);
+    await assert.rejects(run("fileWrite", ["data/catalog.json", "e30="]), /Open your Lockr/);
+  }
+  assert.deepEqual(paramsFor("fileWrite"), []);
+});
+
+test("personal names come from locally available signed catalogs only", async () => {
+  const { manager, files, paramsFor } = fixture();
+  const [mine] = await manager.connect();
+  const prefix = "merged-EpixLockr/" + mine.address + "/";
+  const catalog = JSON.stringify({ ...require("../data-default/catalog.json"), name: "Photos" });
+  files[prefix + "content.json"] = JSON.stringify({
+    address: mine.address, files: { "data/catalog.json": declaration(catalog) }
+  });
+  assert.equal(await manager.localName(mine), null);
+  files[prefix + "data/catalog.json"] = catalog;
+  assert.equal(await manager.localName(mine), "Photos");
+  files[prefix + "data/catalog.json"] = catalog.replace("Photos", "Drafts");
+  assert.equal(await manager.localName(mine), null);
+  assert.deepEqual(paramsFor("fileNeed"), []);
+  assert.ok(paramsFor("fileGet").every(([path, required]) => path.startsWith(prefix) && required === false));
+});
+
+test("switching Lockrs keeps each file operation and signature bound to its original owner", async () => {
+  const { manager, calls } = fixture();
+  const second = manager.forOwner(await manager.create());
+  const first = manager.forOwner(legacy);
+  await first("siteInfo");
+  await second("siteInfo");
+  const chunk = "data/objects/" + "a".repeat(32) + "/0.bin";
+  const prefix = "merged-EpixLockr/" + legacy + "/";
+  const start = calls.length;
+  await first("fileWrite", ["data/catalog.json", "e30="]);
+  await second("fileWrite", [chunk, "YQ=="]);
+  await first("fileDelete", [chunk]);
+  await first("siteSign", { inner_path: "content.json", privatekey: "stored", keep_missing: true });
+  await first("sitePublish", { inner_path: "content.json", sign: false });
+  await assert.rejects(first("fileWrite", ["../data/catalog.json", "e30="]));
+  await assert.rejects(first("sitePublish", { inner_path: "content.json", sign: true }));
+  assert.deepEqual(calls.slice(start), [
+    ["fileWrite", [prefix + "data/catalog.json", "e30="]],
+    ["fileWrite", ["merged-EpixLockr/" + hybrid + "/" + chunk, "YQ=="]],
+    ["fileDelete", [prefix + chunk]],
+    ["siteSign", { inner_path: prefix + "content.json", privatekey: "stored", keep_missing: true }],
+    ["sitePublish", { inner_path: prefix + "content.json", sign: false }]
+  ]);
+});
+
+test("xID selection, profile consent and the file key apply only to the selected Lockr", async () => {
+  const { manager, calls, paramsFor } = fixture();
+  const run = manager.forOwner(await manager.create());
+  const info = await run("siteInfo");
+  assert.deepEqual(info.settings.permissions, []);
+  const start = calls.length;
+  const fileKey = { scope: hybrid, locked: { data: "test" } };
+  const post = { room: "files", text: "hello" };
+  await run("wrapperPermissionAdd", ["LOCAL_PROFILE"]);
+  await run("localProfileUseXid", { xid: "owner.epix" });
+  await assert.rejects(run("localProfileCreate", { display_name: "Anonymous" }));
+  await run("localProfileList");
+  await run("localProfilePublicPost", post);
+  await run("userSetSettings", { settings: { fileKey, unrelated: true } });
+  assert.deepEqual(await run("userGetSettings"), { fileKey });
+  assert.ok(calls.slice(start).every(([name]) => name === "mergerProfile"));
+  const key = "fileKey";
+  assert.deepEqual(paramsFor("mergerProfile"), [
+    { address: hybrid, action: "status", params: { key } },
+    { address: hybrid, action: "request", params: { key } },
+    { address: hybrid, action: "localProfileUseXid", params: { xid: "owner.epix" } },
+    { address: hybrid, action: "localProfileList", params: {} },
+    { address: hybrid, action: "localProfilePublicPost", params: post },
+    { address: hybrid, action: "createSetting", params: { key, value: fileKey } },
+    { address: hybrid, action: "getSetting", params: { key } }
+  ]);
+});
+
+test("an existing index permission does not cause a download on refresh", async () => {
+  const { manager, site, paramsFor } = fixture();
+  site.settings.permissions.push("Merger:EpixLockrIndex");
+  assert.equal(await manager.explore(), null);
+  assert.deepEqual(paramsFor("mergerSiteAdd"), []);
+  assert.deepEqual(paramsFor("fileGet"), []);
+});
+
+test("only explicit exploration adds the index, verifies its bytes and never adds listed Lockrs", async () => {
+  const { manager, files, paramsFor } = fixture();
+  const prefix = "merged-EpixLockrIndex/" + index + "/";
+  files[prefix + "content.json"] = JSON.stringify({
+    address: index, merged_type: "EpixLockrIndex", files: { "lockrs.json": declaration(raw) }
+  });
+  files[prefix + "lockrs.json"] = raw;
+  assert.equal(await manager.explore(), null);
+  assert.deepEqual(paramsFor("wrapperPermissionAdd"), []);
+  assert.deepEqual(paramsFor("fileGet"), []);
+  assert.deepEqual(await manager.explore(true), entries);
+  assert.deepEqual(paramsFor("fileGet"), [[prefix + "content.json", false], [prefix + "lockrs.json", false]]);
+  files[prefix + "lockrs.json"] = raw.replace("Gallery", "Changed");
+  await assert.rejects(manager.explore(), /Index changed/);
+  assert.deepEqual(paramsFor("wrapperPermissionAdd"), [["Merger:EpixLockrIndex"]]);
+  assert.deepEqual(paramsFor("mergerSiteAdd"), [[index]]);
+});
+
+test("an index contains only unique Lockr addresses and display names", () => {
+  assert.deepEqual(parseDirectory(raw), entries);
+  for (const lockrs of [
+    [entries[0], entries[0]], [{ address: "../" + legacy, name: "Invalid" }],
+    [{ ...entries[0], name: "Hidden\u202e" }], [{ ...entries[0], files: ["image.jpg"] }]
+  ]) {
+    assert.throws(() => parseDirectory(JSON.stringify({ version: 1, lockrs })));
+  }
+});

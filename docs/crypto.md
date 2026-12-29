@@ -1,8 +1,61 @@
 # Encrypted files
 
-Encryption runs inside the xite. A reader needs the correct local profile and its separate file key. The xite publisher controls the JavaScript that receives plaintext and unlocked keys. Only unlock a key on a trusted copy. Use a different passphrase for each xite.
+Encryption runs in the Xite you open. When you choose **Manage** in the
+main Epix Lockr Xite, its JavaScript receives your passphrase, unlocked keys
+and plaintext. When you follow a link to a personal Lockr, the code at
+that address receives them. Only unlock keys in a Xite you trust. Use a
+different passphrase for each Lockr.
 
-The app reads signed local-profile announcements from the Lockr's `epix-files/1/x-wing` room. Each post contains the base64 public key. The node supplies the verified author's address. Repeated announcements of one key are allowed. Profiles with conflicting keys are excluded. Match the full profile address and compare the key fingerprint over a separate trusted channel before sharing. A display name is insufficient. The fingerprint is the first 16 bytes of SHA-256 of the binary X-Wing public key, shown in lowercase hex.
+## Which identity signs what
+
+| Identity | Role |
+| --- | --- |
+| Personal Lockr address | Identifies the Xite whose owner signs the root manifest covering the catalog and optional file chunks. |
+| xID signer | Signs a public link between the selected `.epix` name, the personal Lockr and the user's profile on that Lockr. |
+| Profile author | Signs comments and file key announcements. This 43-character address identifies a recipient in the access policy and key wrapping. |
+
+EpixNet derives the profile author for the current node identity and
+personal Lockr address. Managing that Lockr from the main Xite uses the
+same author and encrypted backup as opening it directly. Another clone
+has its own author and backup even if you select the same xID.
+
+Selecting an xID in the wrapper chooses an identity. Confirming its use
+on a Lockr publishes a signed link to the profile and its history. The
+app checks that the name and signing address match the selected xID and
+that the link has no reported revocation. A **verified** label requires
+a current positive lookup. Stale or unknown results appear as
+**unverified** and can still appear in the sharing list.
+
+The app reads signed key announcements in the personal Lockr's
+`epix-files/1/x-wing` room. Each post contains the base64 public key.
+Repeated announcements of the same key are allowed. Authors with
+conflicting keys or revoked xID links are excluded from new selections.
+Existing grants remain until the owner changes access. Compare the full
+profile signing address and key fingerprint over a separate trusted
+channel before sharing. The fingerprint is the first 16 bytes of SHA-256
+of the binary X-Wing public key, shown in lowercase hex.
+
+## Manager permissions
+
+`Merger:EpixLockr` enables access to merged Lockrs. The manager checks
+that the target is serving locally, belongs to the user and has a stored
+owner key. It addresses files under `merged-EpixLockr/<address>/`.
+Each library keeps its target even if a request finishes after you switch
+Lockrs. The optional `Merger:EpixLockrIndex` permission covers a separate
+directory. A directory entry or recommendation grants no decryption
+rights.
+
+For profile operations the manager requests separate session approval
+via `mergerProfile`. Check the manager, personal Lockr, selected xID
+and setting name in the prompt. This approval lets the manager read
+public profiles and messages, link the selected xID, post as the local
+author, and read or create the personal Lockr's `fileKey` setting.
+It cannot replace an existing setting through this command. Changing
+the selected identity or approving another Lockr requires fresh consent.
+
+A personal Xite opened directly uses its own `LOCAL_PROFILE` grant.
+EpixNet also asks for confirmation before publishing the xID link
+directly. That grant does not authorize the manager.
 
 ## What is protected
 
@@ -62,7 +115,8 @@ supports single byte ranges. The worker asks the initiating browser tab
 for slices of up to 128 KiB. The tab must still have the matching live
 preview. Responses use `Cache-Control: private, no-store`. The worker never
 receives the file key, stores no file registry and uses no persistent cache.
-Worker code can remain installed on this Lockr's content origin.
+Worker code can remain installed on the content origin of the Xite that
+opened the preview.
 
 For PDFs, the local renderer asks the reader for document ranges directly.
 The PDF parser runs in a separate worker. It renders a single selected page
@@ -88,14 +142,19 @@ The owner derives a separate 32-byte policy key using HKDF-SHA-256, the owner's 
 
 The 32-byte X-Wing seed comes from `crypto.getRandomValues`. An encrypted backup is a JSON object with `v` equal to 1, `salt` containing 16 random bytes in base64 and `data` containing the encrypted seed in base64. Scrypt derives a 32-byte key from the UTF-8 passphrase and salt with N = 131072, r = 8 and p = 1. This takes about 128 MiB of working memory. The associated data is `["epix-files/1","backup",scope]`, where `scope` is the exact string produced by `JSON.stringify(["epix-files/1", lockrAddress, profileAuthor])` on this Lockr. The app keeps this encrypted object in the `locked` field of a backup with its scope and fingerprint.
 
-Retain both the encrypted backup and its passphrase separately from the original device. Restoring an EpixNet identity alone cannot regenerate a random file seed.
+Keep the encrypted backup and its passphrase separately. To restore,
+recover the original node identity, open the same personal Lockr, select
+its original xID and choose **Restore key**. The backup scope uses the
+personal Lockr address and its profile author. A new clone changes that
+scope. Restoring an EpixNet identity alone cannot regenerate a random file
+seed.
 
 ## Rebuild and test
 
 The checked-in `vendor/crypto.js` works offline. It exports `FileCrypto` in the browser and via CommonJS in Node. Run the tests against the shipped bundle with Node 22.13 or newer.
 
 ```sh
-node --test tests/crypto.test.cjs
+node --test tests/crypto.test.cjs tests/spaces.test.cjs
 ```
 
 To rebuild from `src/crypto.js` with the locked dependencies, run these commands in the repository root.

@@ -46,6 +46,16 @@ const Files = (() => {
   // The node only rejects control characters in a profile name. Hold names
   // from other profiles to the rule for every other label shown here.
   const displayName = value => validLabel(value, 80) ? value : "Unnamed profile";
+  function selectedXid(site) {
+    const name = site.xid_directory;
+    return matches(address, site.auth_address) && validLabel(name, 80) && name.endsWith(".epix") ? name : null;
+  }
+
+  function accountLabel(name, xid) {
+    if (xid?.status === "verified" && validLabel(xid.name, 80)) return xid.name + " (verified)";
+    const label = displayName(name);
+    return xid || /\.epix\b/i.test(label) ? label + " (unverified)" : label;
+  }
   const chunkPath = (id, index) => "data/objects/" + id + "/" + index + ".bin";
   const chunks = size => Math.ceil(size / CHUNK);
   const skipReport = () => Promise.resolve();
@@ -163,7 +173,7 @@ const Files = (() => {
       let comment;
       try { comment = JSON.parse(post.text); } catch { continue; }
       if (comment?.hub !== lockr.address || !publicFiles.has(comment.file) || !validLabel(comment.text, 500)) continue;
-      const item = { ...post, display_name: displayName(post.display_name), digest,
+      const item = { ...post, display_name: accountLabel(post.display_name, lockr.identities?.get(post.author)), digest,
         text: comment.text, file: comment.file };
       if (comments && approved.includes(digest)) visible.push(item);
       else if (lockr.own && !approved.includes(digest)) pending.push(item);
@@ -199,12 +209,12 @@ const Files = (() => {
       if (!byAuthor.has(post.author)) byAuthor.set(post.author, new Set());
       byAuthor.get(post.author).add(post.text);
     }
-    return profiles.flatMap(({ author, display_name, own }) => {
+    return profiles.flatMap(({ author, display_name, own, xid }) => {
       const keys = byAuthor.get(author);
-      if (own || keys?.size !== 1) return [];
+      if (own || xid?.status === "revoked" || keys?.size !== 1) return [];
       const [key] = keys;
       return cipher.validPublicKey(key) ?
-        [{ author, display_name: displayName(display_name), key, fingerprint: cipher.fingerprint(key) }] : [];
+        [{ author, display_name: accountLabel(display_name, xid), key, fingerprint: cipher.fingerprint(key) }] : [];
     });
   }
 
@@ -226,6 +236,9 @@ const Files = (() => {
       const site = await this.cmd("siteInfo");
       const canonical = site.content?.address || site.address;
       check(cipher.isLockrAddress(canonical) && (!this.address || this.address === canonical), "Reopen this Lockr.");
+      if (this.xid !== selectedXid(site) || this.signer !== site.auth_address) this.lock();
+      this.xid = selectedXid(site);
+      this.signer = site.auth_address;
       this.address = canonical;
       this.parent = cipher.isLockrAddress(site.content?.cloned_from) ? site.content.cloned_from : null;
       this.own = site.settings?.own === true && site.privatekey === true;
@@ -240,7 +253,9 @@ const Files = (() => {
       const view = this.granted ? await this.cmd("localProfileList") : null;
       const previousAuthor = this.profile?.author;
       this.profile = view?.profiles.find(person => person.own);
-      if (previousAuthor !== this.profile?.author || (this.seed && this.activeAuthor !== this.profile?.author)) this.lock();
+      if (previousAuthor !== this.profile?.author || (this.seed && this.activeAuthor !== this.profile?.author) ||
+        (this.xid && !this.usingXid)) this.lock();
+      this.identities = new Map((view?.profiles || []).map(person => [person.author, person.xid]));
       this.messages = view?.public_messages || [];
       this.truncated = view?.truncated;
       this.contacts = contacts(view?.profiles || [], this.messages);
@@ -271,8 +286,13 @@ const Files = (() => {
       return result.address;
     }
 
+    get usingXid() {
+      return !!this.xid && this.profile?.xid?.name === this.xid && this.profile.xid.status !== "revoked" &&
+        this.profile.signed_profile?.xid?.author === this.signer;
+    }
+
     get scope() {
-      check(this.profile?.author, "Create a profile on this Lockr first.");
+      check(this.profile?.author, "Use your xID on this Lockr first.");
       return JSON.stringify(["epix-files/1", this.address, this.profile.author]);
     }
 
@@ -285,7 +305,7 @@ const Files = (() => {
     async saveKey(locked, seed) {
       const scope = this.scope;
       const key = cipher.publicKey(seed);
-      check(this.announcements.every(post => post.text === key), "This profile has a different file key. Restore its backup.");
+      check(this.announcements.every(post => post.text === key), "This account has a different file key. Restore its backup.");
       const current = await this.cmd("userGetSettings");
       check(!current?.fileKey, "A key already exists. Refresh and unlock it.");
       const fileKey = { scope, locked, fingerprint: cipher.fingerprint(key) };
@@ -300,7 +320,7 @@ const Files = (() => {
     }
 
     async createKey(password) {
-      check(!this.backup && !this.announcements.length, "Restore the existing key for this profile.");
+      check(!this.backup && !this.announcements.length, "Restore your existing key for this Lockr.");
       check(password.trim().length >= 14, "Choose a unique passphrase of at least 14 characters.");
       const seed = cipher.newSeed();
       return this.saveKey(await cipher.lock(seed, password, this.scope), seed);
@@ -317,7 +337,7 @@ const Files = (() => {
     }
 
     async announceKey() {
-      check(this.seed && this.profile?.author === this.activeAuthor, "Unlock this profile first.");
+      check(this.seed && this.profile?.author === this.activeAuthor, "Unlock your file key first.");
       const text = cipher.publicKey(this.seed);
       const post = await this.cmd("localProfilePublicPost", { room: KEY_ROOM, text });
       await this.refresh();
@@ -681,7 +701,7 @@ const Files = (() => {
     openReader(entry) {
       const { catalog, activeAuthor } = this;
       check(catalog?.files.includes(entry), "This listing changed. Reopen the file.");
-      check(!entry.envelope || this.granted, "Enable profile access on this Lockr first.");
+      check(!entry.envelope || this.granted, "Allow xID access on this Lockr first.");
       // Authenticate the metadata and reject non-readers before any chunk requests.
       this.details(entry);
       const { size } = entry;
@@ -779,7 +799,7 @@ const Files = (() => {
       }
     }
   }
-  return { Library, commentsFor, dismiss, parseCatalog, parseLink, contacts, address, fileId, media, COMMENT_ROOM, KEY_ROOM };
+  return { Library, selectedXid, commentsFor, dismiss, parseCatalog, parseLink, contacts, address, fileId, media, COMMENT_ROOM, KEY_ROOM };
 })();
 
 if (typeof module !== "undefined") module.exports = Files;

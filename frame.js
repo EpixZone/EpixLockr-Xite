@@ -26,7 +26,7 @@ function wrapperOrigins(location) {
 }
 
 // Only the parent wrapper owns the socket. Never replay a write after disconnect.
-function connectLockr(onOpen, onClose, frame = window) {
+function connectLockr(onOpen, onClose, frame = window, onIdentity = () => {}) {
   const { parent, location } = frame;
   const nonce = new URLSearchParams(location.search).get("wrapper_nonce");
   let origins = wrapperOrigins(location);
@@ -67,6 +67,9 @@ function connectLockr(onOpen, onClose, frame = window) {
         pending.delete(data.to);
         break;
       case "ping": send({ cmd: "response", to: data.id, result: "pong" }); break;
+      case "setSiteInfo":
+        if (data.params?.event?.[0] === "cert_changed") onIdentity();
+        break;
       case "wrapperReady": send({ cmd: "innerReady" }); break;
       case "wrapperOpenedWebsocket": onOpen(cmd); break;
       case "wrapperClosedWebsocket":

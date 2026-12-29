@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 use std::{env, path::Path, sync::Arc};
 
 const CATALOG: &str = "data/catalog.json";
+const CLONE_TEMPLATE: &str = "content.json-default";
 const USERS: &str = "data/users/content.json";
 const MARKER: &str = "data/objects/version.bin";
 const FILE_ID: &str = "0123456789abcdef0123456789abcdef";
@@ -35,6 +36,16 @@ async fn check_blank(state: &AppState, address: &str, template: &Value) {
     assert_eq!(root["address"], address);
     assert!(root["signs"][address].is_string());
     assert_eq!(root["cloneable"], true);
+    let manager = template["address"] == address;
+    if manager {
+        assert_eq!(root["lockr_manager"], true);
+        assert!(root.get("merged_type").is_none());
+        assert!(root["files"][CLONE_TEMPLATE]["sha512"].is_string());
+    } else {
+        assert_eq!(root["merged_type"], "EpixLockr");
+        assert_ne!(root["lockr_manager"], true);
+        assert_eq!(root["autodownloadoptional_default"], false);
+    }
     if let Some(icon) = template["favicon"].as_str() {
         assert_eq!(root["favicon"], icon);
         assert!(root["files"][icon]["sha512"].is_string());
@@ -51,6 +62,11 @@ async fn check_blank(state: &AppState, address: &str, template: &Value) {
         assert_eq!(root[field], template[field], "{field}");
     }
     for (path, file) in template["files"].as_object().unwrap() {
+        // siteClone consumes the root template to create its own signed manifest.
+        if !manager && path == CLONE_TEMPLATE && !storage.exists(path) {
+            assert!(root["files"].get(path).is_none());
+            continue;
+        }
         assert_eq!(root["files"][path]["sha512"], file["sha512"], "{path}");
         assert_eq!(
             XiteStorage::hash_bytes(&storage.read(path).unwrap()),
@@ -196,5 +212,11 @@ async fn main() {
     assert_ne!(&second, source);
     check_blank(&state, &second, &template).await;
     assert_eq!(state.read_file(&first, &object).await.unwrap(), CHUNK);
+    state.add_permission(source, "Merger:EpixLockr").await;
+    let spaces = state.merger_list(source, false).await.unwrap();
+    assert_eq!(
+        spaces,
+        json!({ (first): "EpixLockr", (second): "EpixLockr" })
+    );
     println!("Two siteClone generations preserved signed rules and reset files, profiles and moderation.");
 }

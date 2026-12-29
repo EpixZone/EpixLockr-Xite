@@ -1,0 +1,19 @@
+{
+  "title": "Epix Lockr",
+  "favicon": "favicon.svg",
+  "description": "Clone this xite to create your own Lockr. Store files, share them publicly or with selected readers, and moderate comments.",
+  "merged_type": "EpixLockr",
+  "cloneable": true,
+  "postmessage_nonce_security": true,
+  "autodownloadoptional_default": false,
+  "shared_assets": ["pdf-viewer.js", "vendor/pdf.js", "vendor/pdf-worker.js"],
+  "includes": {
+    "data/users/content.json": { "signers_required": 1, "hybrid_owner": true }
+  },
+  "ignore": "^(data/users/.*|tests/.*|scripts/.*|docs/.*|src/.*|node_modules/.*|dist/.*|package.*\\.json|README\\.md)$",
+  "optional": "^data/objects/(version\\.bin|[0-9a-f]{32}/[0-9]+\\.bin)$",
+  "distribution": {
+    "paths": { "data/objects/": { "unit": "file-refs", "retention": "partial" } }
+  },
+  "files": {}
+}

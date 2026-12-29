@@ -28,7 +28,7 @@ test("Lockr targets only the node's wrapper origins, with its own protocol and p
   assert.deepEqual(wrapperOrigins({ href: "file:///index.html" }), []);
 });
 
-function wrapper(ancestor) {
+function wrapper(ancestor, onIdentity) {
   const sent = [], errors = [];
   const parent = { postMessage(message, origin) { sent.push({ message, origin }); } };
   const frame = {
@@ -39,7 +39,7 @@ function wrapper(ancestor) {
     sent, errors,
     receive(origin, data, source = parent) { frame.message({ source, origin, data }); }
   };
-  connectLockr(cmd => { session.cmd = cmd; }, error => errors.push(error), frame);
+  connectLockr(cmd => { session.cmd = cmd; }, error => errors.push(error), frame, onIdentity);
   return session;
 }
 
@@ -78,4 +78,16 @@ test("disconnect rejects outstanding commands without replaying a write", async 
   await assert.rejects(pending, /Connection lost/);
   assert.equal(session.sent.filter(item => item.message.cmd === "fileWrite").length, 1);
   assert.ok(session.sent.every(item => item.origin === alias));
+});
+
+test("only the bound wrapper can signal an xID switch", () => {
+  let changed = 0;
+  const { receive } = wrapper(local, () => changed++);
+  const event = { cmd: "setSiteInfo", params: { event: ["cert_changed"] } };
+  receive(alias, event);
+  receive(local, event, {});
+  receive(local, { cmd: "setSiteInfo", params: { event: ["file_done"] } });
+  assert.equal(changed, 0);
+  receive(local, event);
+  assert.equal(changed, 1);
 });

@@ -14,6 +14,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = "content.json"
+CLONE_TEMPLATE = "content.json-default"
 CHILD = "data/users/content.json"
 
 
@@ -45,13 +46,21 @@ def validate_sources(sources):
     for src in sources.values():
         if src.is_symlink() or not src.is_file():
             raise ValueError(f"Missing or invalid public asset {src}")
+    manager = json.loads(sources[MANIFEST].read_bytes())
+    clone = json.loads(sources[CLONE_TEMPLATE].read_bytes())
+    if manager.get("lockr_manager") is not True or "merged_type" in manager:
+        raise ValueError("The main Lockr must manage spaces without joining them")
+    if clone.get("merged_type") != "EpixLockr" or clone.get("lockr_manager"):
+        raise ValueError("The clone template must create an EpixLockr space")
+    if clone.get("autodownloadoptional_default") is not False:
+        raise ValueError("Personal Lockrs must default to on-demand file downloads")
 
 
 def public_sources():
     """Map public output names to sources. Only the two public trees recurse."""
     root_files = (
         "index.html", "favicon.svg", "app.js", "access.js", "library.js", "frame.js", "style.css",
-        "preview.js", "preview-worker.js", "pdf-viewer.js", MANIFEST,
+        "spaces.js", "preview.js", "preview-worker.js", "pdf-viewer.js", MANIFEST, CLONE_TEMPLATE,
     )
     sources = {name: ROOT / name for name in root_files}
     for folder in ("vendor", "data-default"):
@@ -76,7 +85,7 @@ def command(server, profile, action, *args):
 
 
 def stage_files(xite, sources, manifests):
-    """Replace the two template manifests while staging public assets."""
+    """Stage the live manifests and copy the personal clone template unchanged."""
     for name, src in sources.items():
         dest = xite / name
         dest.parent.mkdir(parents=True, exist_ok=True)

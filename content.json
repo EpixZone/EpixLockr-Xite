@@ -1,7 +1,9 @@
 {
   "title": "Epix Lockr",
   "favicon": "favicon.svg",
-  "description": "Clone this xite to create your own Lockr. Store files, share them publicly or with selected readers, and moderate comments.",
+  "description": "Create and manage your personal Lockrs. Store files, share them publicly or with selected readers, and moderate comments.",
+  "lockr_manager": true,
+  "lockr_directory": "epix1uv5xhyxsf3d353nxcve53r6928pp9e3qtj3jm50l27fsg6949yys0mld67",
   "cloneable": true,
   "postmessage_nonce_security": true,
   "autodownloadoptional_default": false,

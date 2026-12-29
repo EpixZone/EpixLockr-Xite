@@ -991,3 +991,47 @@ test("cancelling after the last key update still prevents saving the catalog", a
   assert.equal(files.get(catalogPath).toString(), plan.raw);
   assert.ok(!calls.some(([command]) => ["fileWrite", "fileDelete", "siteSign", "sitePublish"].includes(command)));
 });
+
+test("a signed xID must match both the current name and signer, switching accounts locks the key", async () => {
+  const { library, site } = fixture().client(owner);
+  site.xid_directory = "alice.epix";
+  site.auth_address = reader;
+  const command = library.cmd;
+  const linked = { name: "alice.epix", status: "verified" };
+  library.cmd = async (...args) => {
+    const value = await command(...args);
+    if (args[0] === "localProfileList") {
+      value.profiles[0].xid = linked;
+      value.profiles[0].signed_profile = { xid: { author: reader } };
+    }
+    return value;
+  };
+  await library.refresh();
+  assert.equal(library.usingXid, true);
+  library.seed = new Uint8Array(32);
+  library.activeAuthor = owner;
+  site.auth_address = outsider;
+  await library.refresh();
+  assert.equal(library.usingXid, false);
+  assert.equal(library.seed, null);
+  site.auth_address = reader;
+  site.xid_directory = "carol.epix";
+  await library.refresh();
+  assert.equal(library.usingXid, false);
+  site.xid_directory = "alice.epix";
+  linked.status = "revoked";
+  await library.refresh();
+  assert.equal(library.usingXid, false);
+});
+
+test("a display name alone never identifies a verified xID or revives a revoked contact", () => {
+  const key = cipher.publicKey(cipher.newSeed());
+  const profile = { author: reader, display_name: "alice.epix", own: false };
+  const messages = [{ author: reader, room: KEY_ROOM, text: key }];
+  const readers = () => contacts([profile], messages);
+  assert.equal(readers()[0].display_name, "alice.epix (unverified)");
+  profile.xid = { name: "carol.epix", status: "verified" };
+  assert.equal(readers()[0].display_name, "carol.epix (verified)");
+  profile.xid.status = "revoked";
+  assert.deepEqual(readers(), []);
+});
