@@ -378,7 +378,8 @@ function passwordLinkData(entry, password) {
   check(entry.id === envelope.id && entry.size === envelope.size &&
     typeof object === "string" && /^[0-9a-f]{32}$/.test(object));
   check(typeof password === "string" && password.length <= 256 &&
-    !/[\r\n\u0000\ud800-\udfff]/u.test(password) && [...password.trim()].length >= 14,
+    !password.includes("\0") && !/[\r\n\ud800-\udfff]/u.test(password) &&
+    [...password.trim()].length >= 14,
     "Use a password of 14 to 256 characters.");
   return associatedData("password-link-v1", header(envelope), object);
 }
