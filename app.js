@@ -173,6 +173,13 @@
     return library.seed && entry.envelope ? unlocked.get(entry) : null;
   }
 
+  function scanName(entry) {
+    const box = entry.envelope;
+    if (box.boxes.length === 1 && box.author !== library.activeAuthor) return null;
+    try { return library.details(entry); }
+    catch { return null; }
+  }
+
   // Resolve private labels in small batches. Viewing the library never
   // requires decrypting every file synchronously before the first paint.
   function scanNames(body, entries, visible) {
@@ -211,12 +218,7 @@
       const deadline = performance.now() + 14;
       do {
         const entry = queue[cursor++];
-        const box = entry.envelope;
-        if (box.boxes.length === 1 && box.author !== library.activeAuthor) unlocked.set(entry, null);
-        else {
-          try { unlocked.set(entry, library.details(entry)); }
-          catch { unlocked.set(entry, null); }
-        }
+        unlocked.set(entry, scanName(entry));
       } while (cursor < end && performance.now() < deadline);
       draw();
       if (cursor === queue.length || performance.now() - start > 500) render();
