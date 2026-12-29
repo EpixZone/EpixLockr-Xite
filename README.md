@@ -41,18 +41,11 @@ Lockrs. You can replace your picture from the same screen.
    previous file key. **Open Lockr** visits the personal Xite directly.
    Select the **Epix Lockr** logo or name to return to the main Xite.
 
-You can also visit a personal Lockr and choose **Clone**, **Clone to get
-started** or **Clone this Lockr**. Each new clone starts empty. Cloning
-copies the app and defaults. Your source's files, comments and private
-settings stay with the source. To connect a Lockr created before merged
-Xites were supported, [update it in place](#update-an-existing-lockr).
+**Browse folders** searches locally held public folder paths and file
+names across the Lockrs you own. Choose **Open** to manage a folder.
+Unlock encrypted folders inside the corresponding Lockr.
 
 ## Find other Lockrs
-
-**Recommendations** belongs to the personal Lockr you are viewing. It shows
-the source of a clone and public recommendations chosen by its owner.
-Use **Add Lockr** or **Unlist** to edit your own list. **Open link**
-accepts a bare address or an `epix://` link.
 
 **Explore Lockrs** in the main Xite uses a separate public directory.
 Choose **Add index** and approve `Merger:EpixLockrIndex` to download it
@@ -62,17 +55,19 @@ before showing the names and addresses. Search locally and choose
 **Open Lockr** to visit one. Adding the index never downloads the listed
 Lockrs or their file chunks.
 
-The directory signer chooses the entries. Creating a Lockr or adding a
-recommendation never lists it automatically. The starter index is empty.
+The directory signer chooses the entries. Creating a Lockr does not
+list it automatically. The starter index is empty.
 Anyone with your address can still open your Lockr and read its public
 files. Encrypt files you want to restrict.
 
 ## Use your Lockr
 
 - Open **Manage Lockr** to rename **My Lockr** and choose whether to show
-  approved comments. Choose **Upload** to add a public or encrypted file.
+  approved comments. Choose **New public folder** or **New encrypted
+  folder**. Open it and choose **Upload**, or choose a folder when you
+  upload from the top level.
   Only the Lockr owner can upload or remove files. Anyone can browse
-  public files without a profile.
+  public files without an xID.
 - Choose **Share Lockr**, then **Copy link** to copy the Lockr address.
   **Share** in the file dialog gives you a direct link in the form
   `epix://<address>/?file=<id>`.
@@ -119,25 +114,16 @@ for the whole document. A file smaller than one chunk decrypts in full.
 
 ## Use your xID
 
-You can browse public files without an xID. To comment or set up encryption,
-open a personal Lockr and choose **Select xID** or your current name. Select
-a linked `.epix` name in EpixNet. Review the address and permissions in
-the prompt.
+Open a personal Lockr and choose your current name or **Select xID**.
+EpixNet signs comments and public encryption keys with the linked identity
+you select. Selecting a name alone publishes nothing. Posting makes that
+name and signer public and can link your activity across Lockrs.
 
-- In the manager, **Allow for this session** lets the app read public
-  profiles and messages, link your selected xID, post as you and read or
-  create the encrypted `fileKey` setting on the selected Lockr. This
-  approval covers one Lockr and identity in the current wrapper session.
-  You may need to approve again after changing Lockrs or identities.
-- When visiting the personal Xite directly, grant `LOCAL_PROFILE` there.
-  EpixNet asks you to confirm **Publish xID** when linking the name.
-  The manager has its own approval even if you granted access directly.
-
-Choose **Use** with your selected name to link it publicly to your
-profile, including its history, comments and key announcements on this
-Lockr. If it already has a linked xID, select that identity. Your
-per-Lockr signing address stays the same when you manage the same Lockr
-from the main Xite or open it directly.
+Each linked signer has its own encrypted file key backup per Lockr. Use
+the same signer to open it directly or through **My Lockrs**. In the
+manager, check the xID, personal Lockr and setting in the session prompt
+before you approve access to the backup. You can read public comments
+without that approval.
 
 ## Share an encrypted file
 
@@ -150,13 +136,14 @@ from the main Xite or open it directly.
    Lockr and choose **Restore key**. Your master seed alone cannot restore
    the file key.
 3. The public key is announced in a signed post. If the owner cannot see
-   it, wait for sync, use **Announce key** again and refresh. The node
-   returns a limited number of profiles and recent posts.
-4. The owner chooses **Upload**. Outside a folder, the default encrypts
-   for the owner alone. To share, select **Encrypted · folder, groups or
-   people**. Compare each reader's full signing address and key fingerprint
-   with them over another trusted channel. Choose up to seven readers.
-   Sending a link alone grants no access.
+   it, wait for sync, use **Announce key** again and refresh. Lockr checks
+   the signed messages against the current linked identities. A revoked
+   or unverifiable signer cannot receive a new grant.
+4. The owner opens an encrypted folder and chooses **Upload**. To
+   add a reader, enter their xID and choose **Look up**. Select each
+   linked identity that should have access. Compare the full signing
+   address and key fingerprint over another trusted channel. You can
+   also choose a group. Sending a link alone grants no access.
 5. Recipients open the link and unlock their key with their passphrase.
    Choose **Lock** in **xID and encryption** to hide the names and lock
    the file key.
@@ -166,10 +153,11 @@ from the main Xite or open it directly.
 The owner can grant read access to people, groups or both. Only the owner
 can upload, organize, moderate or change permissions.
 
-1. In **Groups**, choose **New group**, name it and select members.
+1. In **Groups**, choose **New group**, name it and look up each member
+   by xID. Verify the address and key before selecting the signer.
    Each group supports up to seven members with file keys on this Lockr.
    Choose **Review changes**, then **Apply changes**. You can also create an empty group.
-2. In **Folders**, choose **New folder**. Select a group or individual
+2. In **Folders**, choose **New encrypted folder**. Select a group or individual
    readers. Folders can be nested up to eight levels, and access flows
    down through every subfolder. Open the folder and choose **Upload**
    to encrypt a new file with those permissions.
@@ -182,11 +170,15 @@ can upload, organize, moderate or change permissions.
    Check the list of affected files and people before applying. Removing
    someone from a group leaves their direct access and other grants intact.
    To remove inherited access, edit the parent grant or move the file.
-5. Readers unlock **Folders** to see the paths of files shared with them.
-   Even a direct file grant reveals that file's full path. Empty folders
-   and membership lists are private to the owner. All public
-   files remain at the root. Choose **Encrypt file** to bring one into a
-   protected folder. Existing public copies and comments may persist.
+5. Readers unlock **My groups** to see only the names of groups shared
+   with their selected signer. Only the owner can see or edit the roster.
+   A direct file grant reveals the path of that file. A folder grant
+   also exposes the folder to its readers when empty.
+
+Public folders work without a file key. Use **Move public files** to
+reorganize them in batches. Choose **Encrypt file** to move a public
+file into an encrypted folder. Earlier public copies and comments
+may persist. Public and encrypted folders have separate trees.
 
 For example, sharing a folder named Workshop with the Coaches group gives
 every coach access to new and existing files under Workshop. A coach who
@@ -253,9 +245,9 @@ See the [file format and security notes](docs/crypto.md).
 
 Use a local EpixNet node with hybrid Xite support. The manager needs
 `siteClone` and the merger commands. For account features, use a version
-that supports `certXid`, `localProfileUseXid` and session approval through
-`mergerProfile`. Older nodes without `mergerProfile` can still manage
-public files. Public gateways cannot grant local profile access.
+that supports `certXid`, `xidResolveName` and xID-signed user documents.
+Managing encrypted backups from **My Lockrs** also needs session approval
+through `mergerSetting`. On older nodes, open the personal Lockr directly.
 
 Run the first command from an unmodified release checkout. It repackages
 the signed manager without a private key. Stop your node before importing
@@ -275,19 +267,34 @@ own address and can be installed separately.
 
 ## Update an existing Lockr
 
-Upgrade a personal Lockr in place to keep its file links, keys and readers.
+An in-place upgrade preserves the Lockr address and file links. Earlier
+test builds used a separate signing address for each Lockr. Those key
+backups, grants and comments are bound to the old address. Before upgrading
+one of those builds, download any encrypted files you need and retain the
+old backup. Set up encryption with the linked signer and share those files
+again. Changing a backup label alone will not migrate it.
 
 1. Back up the Lockr, private node profile and encrypted file key.
 2. Copy the new `index.html`, `favicon.svg`, `style.css`, `app.js`,
-   `access.js`, `library.js`, `spaces.js`, `frame.js`, `preview.js`,
+   `access.js`, `identity.js`, `recipient-picker.js`, `folder-shares.js`,
+   `folder-store.js`, `public-folders.js`, `collection.js`, `library.js`,
+   `spaces.js`, `frame.js`, `preview.js`,
    `preview-worker.js`, `pdf-viewer.js` and `vendor/` to the personal Xite.
 3. Edit its **own** root `content.json` to set `"merged_type": "EpixLockr"`.
    Keep its address, signing policy, include rules, `data/`, defaults
    and keys intact. Leave `lockr_manager` unset. Do not copy the manager's
    `content.json` or `content.json-default` onto the personal Xite.
-4. Sign and publish with the existing owner key. Keep the Xite serving on
+4. Check that `data/users/content.json` and
+   `data-default/users/content.json-default` authorize
+   `"cert_signers": {"xid.epix": ["chain"]}` under `user_contents`.
+   Sign and publish the user directory rules with the Lockr owner key
+   if they changed.
+5. Sign and publish the root with the existing owner key. Keep the Xite serving on
    the same node. Open **My Lockrs** and choose **Refresh**. Check the
-   address before unlocking the file key.
+   address before unlocking the file key. Older single-catalog Lockrs
+   remain readable. To start with on-demand indexes, create a new Lockr
+   through **My Lockrs**. An existing catalog needs its file rows split
+   into indexes before setting `indexed`. Keep a backup.
 
 ## Develop and distribute
 
@@ -302,14 +309,20 @@ and publishes its own catalog and files.
 Files under `data/objects/` are optional 1 MiB chunks with 40 extra
 bytes per encrypted chunk. The small `version.bin` marker gives empty
 clones a fresh optional file list.
-The signed `data/catalog.json` holds metadata, links and moderation decisions.
-The app limits it to 8 MiB, 4,096 files and 64 recommendations. The
-private policy has a separate 512 KiB limit. **Manage Lockr** shows current
-catalog usage. Each reader needs a separate encrypted key per file, so the
-byte limit can apply well before the file limit. In the 2,000-file test
-below, the catalog grew from 4.26 MiB to 7.30 MiB after adding the first
-reader. Adding a second reader would exceed the limit. Node storage and
-manifest limits also apply.
+New Lockrs start with a small signed `data/catalog.json` directory.
+Visitors see the folder tree before downloading file listings. Opening
+a folder requests its optional `data/folders/<token>.json` index. A
+direct file link first requests one `data/lookup/<prefix>.json` to
+locate its folder. These indexes are verified against the signed root.
+Opening or downloading a file retrieves its chunks on demand. Owners
+read their indexes from local storage when managing a Lockr.
+
+Each folder holds up to 4,096 direct files. Subfolders have their own
+limit. Each index and the directory must fit in 8 MiB, and the private
+policy in 512 KiB. Multiple reader keys per file can fill an index
+before the file count limit. Split files into smaller folders when an
+index fills up. EpixNet also limits the signed manifest for the entire
+Xite. Use additional Lockrs when the manifest or private policy fills up.
 
 Use one editing tab at a time. Uploads write chunks, check that the
 catalog is unchanged, write the new catalog, sign and then publish.

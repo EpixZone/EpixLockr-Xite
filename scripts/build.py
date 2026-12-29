@@ -59,8 +59,9 @@ def validate_sources(sources):
 def public_sources():
     """Map public output names to sources. Only the two public trees recurse."""
     root_files = (
-        "index.html", "favicon.svg", "app.js", "access.js", "library.js", "frame.js", "style.css",
-        "spaces.js", "preview.js", "preview-worker.js", "pdf-viewer.js", MANIFEST, CLONE_TEMPLATE,
+        "index.html", "favicon.svg", "app.js", "access.js", "identity.js", "library.js", "frame.js", "style.css",
+        "spaces.js", "recipient-picker.js", "public-folders.js", "collection.js",
+        "folder-shares.js", "folder-store.js", "preview.js", "preview-worker.js", "pdf-viewer.js", MANIFEST, CLONE_TEMPLATE,
     )
     sources = {name: ROOT / name for name in root_files}
     for folder in ("vendor", "data-default"):

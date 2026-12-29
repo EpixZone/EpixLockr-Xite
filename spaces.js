@@ -1,15 +1,17 @@
 "use strict";
 
-// The manager holds no files, profiles or key backups of its own. A library's
+// The manager holds no files or key backups of its own. A library's
 // command handler keeps the same target for its whole lifetime, including any
 // reads still finishing when the user switches Lockrs.
 const Spaces = (() => {
   const cipher = typeof FileCrypto !== "undefined" ? FileCrypto : require("./vendor/crypto.js");
   const acl = typeof Access !== "undefined" ? Access : require("./access.js");
+  const storage = typeof FolderStore !== "undefined" ? FolderStore : require("./folder-store.js");
   const PERSONAL = "EpixLockr";
   const DIRECTORY = "EpixLockrIndex";
   const INDEX_LIMIT = 256 * 1024;
-  const PROFILE_KEY = "fileKey";
+  const SETTING = "fileKey";
+  const USER_FILE = /^data\/users\/([a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?\.epix)\/(data|content)\.json$/;
   const CHUNK = /^data\/objects\/[0-9a-f]{32}\/[0-9]+\.bin$/;
   const encoder = new TextEncoder();
 
@@ -48,19 +50,27 @@ const Spaces = (() => {
     return "merged-" + type + "/" + address + "/" + path;
   }
 
-  function scopedParams(address, command, params) {
+  function scopedParams(address, command, params, xid) {
     const path = Array.isArray(params) ? params[0] : params?.inner_path;
-    const chunk = typeof path === "string" && CHUNK.test(path);
+    const chunk = typeof path === "string" && (CHUNK.test(path) || storage.indexFile.test(path));
     const catalog = path === "data/catalog.json";
     const root = path === "content.json";
+    const user = typeof path === "string" && USER_FILE.exec(path);
+    const data = user?.[2] === "data";
+    const manifest = user?.[2] === "content";
+    const self = user && user[1] === xid;
     const allowed = {
-      fileGet: root || catalog || chunk,
+      dirList: path === "data/users" && params.stats === true,
+      fileRules: manifest,
+      fileGet: root || catalog || chunk || ((data || manifest) && params.required === false),
       fileNeed: chunk,
       optionalFileInfo: chunk,
-      fileWrite: catalog || chunk,
+      fileWrite: catalog || chunk || (data && self),
+      fileWriteSign: data && self && params.privatekey == null && typeof params.expected_base64 === "string",
       fileDelete: chunk,
-      siteSign: root && params.privatekey === "stored" && params.keep_missing === true,
-      sitePublish: root && params.sign === false,
+      siteSign: (root && params.privatekey === "stored" && params.keep_missing === true) ||
+        (manifest && self && params.privatekey == null),
+      sitePublish: (root || (manifest && self)) && params.sign === false,
     };
     check(allowed[command] === true, "Unsupported Lockr command or path.");
     const inner_path = mergedPath(PERSONAL, address, path);
@@ -91,9 +101,9 @@ const Spaces = (() => {
         address !== this.address && owned(site, address)).map(([, site]) => site);
     }
 
-    // Read only locally held names. A missing or unsigned draft must not
+    // Read only locally held catalogs. A missing or unsigned draft must not
     // prevent access to the other spaces or cause a network fetch.
-    async localName(site) {
+    async localCatalog(site) {
       if (!owned(site, site.address)) return null;
       const read = path => this.call("fileGet", [mergedPath(PERSONAL, site.address, path), false]);
       try {
@@ -101,8 +111,30 @@ const Spaces = (() => {
         const file = root.files?.["data/catalog.json"];
         if (root.address !== site.address || !file || file.size > 8 * 1024 * 1024) return null;
         const raw = await read("data/catalog.json");
-        if (typeof raw !== "string" || cipher.sha512(encoder.encode(raw)) !== file.sha512) return null;
-        const name = JSON.parse(raw).name;
+        if (typeof raw !== "string" || raw.length > file.size) return null;
+        const bytes = encoder.encode(raw);
+        if (bytes.length !== file.size || cipher.sha512(bytes) !== file.sha512) return null;
+        return raw;
+      } catch {
+        return null;
+      }
+    }
+
+    async localFiles(site, directory) {
+      check(owned(site, site.address), "Owner required.");
+      const local = (command, params) => this.call(command,
+        scopedParams(site.address, command, params, site.xid_directory));
+      const root = JSON.parse(await local("fileGet", ["content.json", false]));
+      check(root.address === site.address, "Wrong Lockr.");
+      const store = new storage.Store(local, directory, root.files_optional || {});
+      const files = [];
+      for (const token of directory.pages) files.push(...await store.load(token, true));
+      return files;
+    }
+
+    async localName(site) {
+      try {
+        const name = JSON.parse(await this.localCatalog(site))?.name;
         return acl.validLabel(name, 60) ? name : null;
       } catch {
         return null;
@@ -131,34 +163,34 @@ const Spaces = (() => {
 
     forOwner(address) {
       check(cipher.isLockrAddress(address) && address !== this.address, "Invalid Lockr address.");
-      const profile = (action, params = {}) => this.call("mergerProfile", { address, action, params });
-      let active = false;
+      const setting = (action, value) => this.call("mergerSetting", {
+        address, action, params: value === undefined ? { key: SETTING } : { key: SETTING, value }
+      });
+      let current;
       return async (command, params = {}) => {
         if (command === "siteInfo") {
-          active = false;
+          current = null;
           const site = await this.owner(address);
-          // Older nodes can still manage public files. A standalone profile
-          // permission never counts as permission for the manager.
-          const consent = await profile("status", { key: PROFILE_KEY }).catch(() => null);
-          const permissions = consent?.granted ? ["LOCAL_PROFILE"] : [];
-          active = true;
-          return { ...site, settings: { ...site.settings, permissions } };
+          // Reading signed public data needs no private setting access.
+          const consent = site.xid_directory && await setting("status").catch(() => null);
+          current = site;
+          return { ...site, keyAccess: consent?.granted === true };
         }
-        check(active, "Open your Lockr first.");
-        if (command === "wrapperPermissionAdd" && params[0] === "LOCAL_PROFILE") {
-          return profile("request", { key: PROFILE_KEY });
+        check(current, "Open your Lockr first.");
+        const key = SETTING + "-" + current.auth_address;
+        switch (command) {
+          case "requestKeyAccess": return setting("request");
+          case "userGetSettings": return { [key]: (await setting("getSetting")).value };
+          case "userSetSettings":
+            check(params.settings?.[key], "Choose the matching xID first.");
+            return setting("createSetting", params.settings[key]);
+          case "xidResolveName":
+          case "ecdsaVerify":
+          case "ecdsaSign":
+            return this.call(command, params);
+          default:
+            return this.call(command, scopedParams(address, command, params, current.xid_directory));
         }
-        if (["localProfileList", "localProfileUseXid", "localProfilePublicPost"].includes(command)) {
-          return profile(command, params);
-        }
-        if (command === "userGetSettings") {
-          const saved = await profile("getSetting", { key: PROFILE_KEY });
-          return { fileKey: saved.value };
-        }
-        if (command === "userSetSettings") {
-          return profile("createSetting", { key: PROFILE_KEY, value: params.settings.fileKey });
-        }
-        return this.call(command, scopedParams(address, command, params));
       };
     }
 

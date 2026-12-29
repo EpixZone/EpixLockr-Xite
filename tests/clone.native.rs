@@ -91,11 +91,16 @@ async fn check_blank(state: &AppState, address: &str, template: &Value) {
     }
     let rules = read_json(&storage, "data-default/users/content.json-default");
     assert_eq!(users["user_contents"], rules["user_contents"]);
+    assert_eq!(
+        users["user_contents"]["cert_signers"]["xid.epix"],
+        json!(["chain"])
+    );
     let catalog = read_json(&storage, CATALOG);
     assert_eq!(catalog, read_json(&storage, "data-default/catalog.json"));
     assert!(catalog.get("access").is_none());
     assert_eq!(catalog["name"], "");
-    for key in ["files", "links", "approved", "dismissed", "blocked"] {
+    assert!(catalog.get("links").is_none());
+    for key in ["files", "approved", "dismissed", "blocked"] {
         assert_eq!(catalog[key], json!([]), "{key}");
     }
     // Check both the disk and the signed optional map. An evicted file can
@@ -138,22 +143,35 @@ async fn clone_lockr(state: &Arc<AppState>, source: &str) -> String {
 async fn populate(state: &Arc<AppState>, address: &str, object: &str) {
     let page = WsSession::new(state.clone(), Some(address.to_owned()));
     let commands = CommandRegistry::with_defaults();
-    state.add_permission(address, "LOCAL_PROFILE").await;
-    let created = commands
-        .dispatch(
-            &page,
-            "localProfileCreate",
-            &json!({"display_name":"Alice"}),
-            1,
-        )
-        .await
-        .unwrap();
-    assert_eq!(created["publish"]["status"], "local_only");
-    let author = created["record"]["author"].as_str().unwrap();
+    let author = state.test_support_link_identity("lockrclone").await;
+    state.identity_select(address, Some(&author)).await.unwrap();
+    let user_data = "data/users/lockrclone.epix/data.json";
+    let child = "data/users/lockrclone.epix/content.json";
+    let data = json!({"version":1, "xid":"lockrclone.epix","lockr":address,"messages":[]});
+    let content = json!([
+        user_data,
+        STANDARD.encode(serde_json::to_vec(&data).unwrap())
+    ]);
+    assert_eq!(
+        commands
+            .dispatch(&page, "fileWrite", &content, 1)
+            .await
+            .unwrap(),
+        "ok"
+    );
+    let sign = json!({"inner_path": child, "privatekey": null});
+    assert_eq!(
+        commands
+            .dispatch(&page, "siteSign", &sign, 2)
+            .await
+            .unwrap(),
+        "ok"
+    );
     let storage = XiteStorage::new(state.xite_dir(address).unwrap());
-    assert!(storage.exists(&format!("data/users/{author}/data.json")));
-    let profile = format!("data/users/{author}/content.json");
-    assert!(read_json(&storage, &profile)["signs"][author].is_string());
+    assert_eq!(read_json(&storage, user_data), data);
+    let signed_user = read_json(&storage, child);
+    assert!(signed_user["signs"][&author].is_string());
+    assert_eq!(signed_user["cert_user_id"], "lockrclone@xid.epix");
 
     let mut catalog = read_json(&storage, CATALOG);
     catalog["name"] = json!("Alice's Lockr");
@@ -186,7 +204,17 @@ async fn populate(state: &Arc<AppState>, address: &str, object: &str) {
             .unwrap(),
         "ok"
     );
-    let signed = verify_chain(&storage, address, &[USERS, &profile]);
+    let signed = verify_chain(&storage, address, &[USERS]);
+    let mut xite = Xite::new(Address::parse(address.to_owned()).unwrap(), storage.clone());
+    assert!(xite.load_content().unwrap());
+    let signer = epix_content::verify::XidIdentity {
+        address: author,
+        active: true,
+        revoked_at_time: 0,
+    };
+    let linked = epix_content::verify::XidMap::from([("lockrclone.epix".into(), vec![signer])]);
+    xite.verify_child_content(child, &storage.read(child).unwrap(), &linked)
+        .unwrap();
     assert_eq!(
         signed["files_optional"][object]["sha512"],
         XiteStorage::hash_bytes(CHUNK)
@@ -221,5 +249,5 @@ async fn main() {
         spaces,
         json!({ (first): "EpixLockr", (second): "EpixLockr" })
     );
-    println!("Two siteClone generations preserved signed rules and reset files, profiles and moderation.");
+    println!("Two siteClone generations preserved signed rules and reset files, xID documents and moderation.");
 }

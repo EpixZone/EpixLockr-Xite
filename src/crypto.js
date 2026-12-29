@@ -1,5 +1,5 @@
 // Runs entirely in the Lockr page. The caller verifies the signed Lockr
-// catalog and local-profile key announcements before supplying their data.
+// catalog and xID key announcements before supplying their data.
 import { ml_kem768_x25519 as xwing } from "@noble/post-quantum/hybrid.js";
 import { xchacha20poly1305 as aead } from "@noble/ciphers/chacha.js";
 import { hkdf } from "@noble/hashes/hkdf.js";
@@ -17,10 +17,18 @@ const KEY = 32;
 const NONCE = aead.nonceLength;
 export const OVERHEAD = NONCE + aead.tagLength;
 const BOX = xwing.lengths.cipherText + KEY + OVERHEAD;
-const profileAddress = value => typeof value === "string" && /^epix1[023456789acdefghjklmnpqrstuvwxyz]{38}$/.test(value);
+const NOTICE_OVERHEAD = xwing.lengths.cipherText + OVERHEAD;
+const MAX_LABEL = 60;
+// Group names hide their length with three bytes per UTF-16 code unit and
+// one encrypted byte count. Folder notices store compact UTF-8 JSON.
+const MEMBERSHIP_PLAIN = 1 + 3 * MAX_LABEL;
+const MEMBERSHIP = { domain: "membership-v1", min: MEMBERSHIP_PLAIN, max: MEMBERSHIP_PLAIN, parse: readGroup };
+const FOLDER = { domain: "folder-path-v1", min: 54, max: 2048, parse: readFolder };
+export const MEMBERSHIP_SIZE = 4 * Math.ceil((NOTICE_OVERHEAD + MEMBERSHIP_PLAIN) / 3);
+const signerAddress = value => typeof value === "string" && /^epix1[023456789acdefghjklmnpqrstuvwxyz]{38}$/.test(value);
 
 // Lockr addresses are canonical signed fields. Keep the original spelling in
-// links, catalogs and authenticated headers. Local profiles stay 20 bytes.
+// links, catalogs and authenticated headers. Linked signers stay 20 bytes.
 export function isLockrAddress(value) {
   if (typeof value !== "string" || (value.length !== 43 && value.length !== 63) ||
       !value.startsWith("epix1") || value !== value.toLowerCase()) return false;
@@ -134,7 +142,7 @@ export async function unlock(locked, password, scope) {
     secret = read(key, data, associatedData("backup", scope));
     return encode(secret);
   } catch {
-    throw new Error("Could not unlock this backup. Check the passphrase and profile.");
+    throw new Error("Could not unlock this backup. Check the passphrase and identity.");
   } finally {
     key.fill(0);
     secret?.fill(0);
@@ -177,9 +185,123 @@ export function openAccess(seed, scope, sealed) {
   }
 }
 
+function checkNoticeTarget(lockr, author) {
+  check(isLockrAddress(lockr) && signerAddress(author) && isLockrAddress(author),
+    "Invalid Lockr or recipient address.");
+}
+
+function checkLabel(name, kind) {
+  check(typeof name === "string" && name.length <= MAX_LABEL && !["", ".", ".."].includes(name.trim()) &&
+    !/[\\/\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069\ud800-\udfff]/u.test(name),
+    "Invalid " + kind + " name.");
+}
+
+function decodeNotice(type, encoded) {
+  return decode(encoded, NOTICE_OVERHEAD + type.max, NOTICE_OVERHEAD + type.min);
+}
+
+function sealNotice(type, lockr, recipient, plain) {
+  let sharedSecret;
+  try {
+    const { author, key } = recipient;
+    checkNoticeTarget(lockr, author);
+    check(plain.length >= type.min && plain.length <= type.max);
+    const pair = xwing.encapsulate(decode(key, xwing.lengths.publicKey));
+    sharedSecret = pair.sharedSecret;
+    const ad = associatedData(type.domain, lockr, author, key, encode(pair.cipherText));
+    return encode(concatBytes(pair.cipherText, write(sharedSecret, plain, ad)));
+  } finally {
+    sharedSecret?.fill(0);
+    plain.fill(0);
+  }
+}
+
+function openNotice(type, lockr, author, seed, encoded) {
+  let secret, sharedSecret, plain;
+  try {
+    checkNoticeTarget(lockr, author);
+    const data = decodeNotice(type, encoded);
+    const cipherText = data.subarray(0, xwing.lengths.cipherText);
+    secret = decode(seed, xwing.lengths.seed);
+    sharedSecret = xwing.decapsulate(cipherText, secret);
+    const ad = associatedData(type.domain, lockr, author, encode(xwing.getPublicKey(secret)), encode(cipherText));
+    plain = read(sharedSecret, data.subarray(cipherText.length), ad);
+    return type.parse(plain);
+  } catch {
+    // Other readers' notices and unauthenticated data reveal no label.
+    return null;
+  } finally {
+    secret?.fill(0);
+    sharedSecret?.fill(0);
+    plain?.fill(0);
+  }
+}
+
+function readGroup(plain) {
+  const end = 1 + plain[0];
+  check(end <= plain.length && !plain.subarray(end).some(Boolean));
+  const name = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(plain.subarray(1, end));
+  checkLabel(name, "group");
+  return name;
+}
+
+export function validateMembership(encoded) {
+  decodeNotice(MEMBERSHIP, encoded);
+  return true;
+}
+
+export function sealMembership(lockr, recipient, groupName) {
+  checkLabel(groupName, "group");
+  const plain = new Uint8Array(MEMBERSHIP_PLAIN);
+  plain[0] = new TextEncoder().encodeInto(groupName, plain.subarray(1)).written;
+  return sealNotice(MEMBERSHIP, lockr, recipient, plain);
+}
+
+export function openMembership(lockr, author, seed, encoded) {
+  return openNotice(MEMBERSHIP, lockr, author, seed, encoded);
+}
+
+// One node with a one-byte name takes 54 bytes. Eight levels with 60
+// three-byte characters per name fit within 2 KiB. Keep paths free of ACLs.
+function folderPath(path) {
+  check(Array.isArray(path) && path.length >= 1 && path.length <= 8, "Invalid folder depth.");
+  const ids = new Set();
+  const result = [];
+  for (const node of path) {
+    check(fields(node, ["id", "name"]), "Invalid folder entry.");
+    const { id, name } = node;
+    check(typeof id === "string" && /^[0-9a-f]{32}$/.test(id) && !ids.has(id), "Invalid folder ID.");
+    checkLabel(name, "folder");
+    ids.add(id);
+    result.push({ id, name });
+  }
+  return result;
+}
+
+function readFolder(plain) {
+  const raw = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(plain);
+  const path = folderPath(JSON.parse(raw));
+  check(JSON.stringify(path) === raw, "Invalid folder encoding.");
+  return path;
+}
+
+export function validateFolder(encoded) {
+  decodeNotice(FOLDER, encoded);
+  return true;
+}
+
+export function sealFolder(lockr, recipient, path) {
+  const plain = utf8ToBytes(JSON.stringify(folderPath(path)));
+  return sealNotice(FOLDER, lockr, recipient, plain);
+}
+
+export function openFolder(lockr, author, seed, encoded) {
+  return openNotice(FOLDER, lockr, author, seed, encoded);
+}
+
 // The signed format calls the Lockr address "hub" in both envelope versions.
 function header({ kind, hub, id, size, author }) {
-  check((kind === V1 || kind === V2) && isLockrAddress(hub) && profileAddress(author));
+  check((kind === V1 || kind === V2) && isLockrAddress(hub) && signerAddress(author));
   check(typeof id === "string" && /^[0-9a-f]{32}$/.test(id));
   check(Number.isSafeInteger(size) && size > 0 && size <= MAX_SIZE);
   return [kind, hub, id, size, author];
@@ -209,7 +331,7 @@ function wrap(kind, { hub, id, size, author }, key, recipients) {
   const authors = new Set();
   const keys = new Set();
   for (const [slot, person] of recipients.entries()) {
-    check(profileAddress(person?.author) && !authors.has(person.author) && !keys.has(person.key),
+    check(signerAddress(person?.author) && !authors.has(person.author) && !keys.has(person.key),
       "Invalid or duplicate recipient.");
     authors.add(person.author);
     keys.add(person.key);
@@ -252,7 +374,7 @@ export function rewrap(envelope, key, recipients) {
 
 export function recover(envelope, author, seed) {
   validateEnvelope(envelope);
-  check(profileAddress(author), "Invalid local profile.");
+  check(signerAddress(author), "Invalid signer address.");
   const secret = decode(seed, xwing.lengths.seed);
   try {
     const pk = encode(xwing.getPublicKey(secret));

@@ -17,7 +17,7 @@ def compile_test(repo, binary):
     # against another checkout or older build with different features.
     build = subprocess.run(
         ["cargo", "build", "--locked", "--offline", "-p", "epix-ui",
-         "--no-default-features", "--message-format=json-render-diagnostics"],
+         "--no-default-features", "--features", "test-support", "--message-format=json-render-diagnostics"],
         cwd=repo, env=dict(os.environ, CARGO_PROFILE_DEV_DEBUG="0"),
         check=True, stdout=subprocess.PIPE,
     )

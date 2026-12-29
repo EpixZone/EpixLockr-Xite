@@ -5,11 +5,15 @@ const Files = (() => {
   const MAX_BYTES = 256 * CHUNK;
   // fileWrite carries base64 in a single wrapper request.
   const CATALOG_LIMIT = 8 * CHUNK;
-  const MAX_FILES = 4096;
+  const MAX_FILES = 100000;
   const MODERATION_LIMIT = 1024;
-  const capacityError = "This update exceeds the 8 MiB catalog or 4,096 files. Split the library across Lockrs or reduce sharing.";
+  const capacityError = "This update exceeds the 8 MiB catalog. Use another Lockr or reduce sharing.";
   const cipher = typeof FileCrypto !== "undefined" ? FileCrypto : require("./vendor/crypto.js");
   const acl = typeof Access !== "undefined" ? Access : require("./access.js");
+  const storage = typeof FolderStore !== "undefined" ? FolderStore : require("./folder-store.js");
+  const shares = typeof FolderShares !== "undefined" ? FolderShares : require("./folder-shares.js");
+  const publicTree = typeof PublicFolders !== "undefined" ? PublicFolders : require("./public-folders.js");
+  const identities = typeof LockrIdentity !== "undefined" ? LockrIdentity : require("./identity.js");
   const { validLabel } = acl;
   const sealedLength = bytes => 4 * Math.ceil((bytes + cipher.OVERHEAD) / 3);
   const ACCESS_LIMIT = sealedLength(512 * 1024);
@@ -18,7 +22,7 @@ const Files = (() => {
   // Keep protocol names stable so earlier keys, backups and signed posts still work.
   const KEY_ROOM = "epix-files/1/x-wing";
   const COMMENT_ROOM = "epix-files/1/comment";
-  // Local profile authors and block lists use accounts. Lockr addresses are
+  // Linked signers and block lists use account addresses. Lockr addresses are
   // checked separately by the same decoder used for encrypted headers.
   const address = /^epix1[023456789acdefghjklmnpqrstuvwxyz]{38}$/;
   const fileId = /^[a-f0-9]{32}$/;
@@ -43,12 +47,10 @@ const Files = (() => {
     return mediaTypes.has(type) ? type : aliases.get(type) || "application/octet-stream";
   }
   const matches = (pattern, value) => typeof value === "string" && pattern.test(value);
-  // The node only rejects control characters in a profile name. Hold names
-  // from other profiles to the rule for every other label shown here.
-  const displayName = value => validLabel(value, 80) ? value : "Unnamed profile";
+  const displayName = value => validLabel(value, 80) ? value : "Unknown identity";
   function selectedXid(site) {
     const name = site.xid_directory;
-    return matches(address, site.auth_address) && validLabel(name, 80) && name.endsWith(".epix") ? name : null;
+    return matches(address, site.auth_address) && identities.isName(name) ? name : null;
   }
 
   function accountLabel(name, xid) {
@@ -122,12 +124,13 @@ const Files = (() => {
       check(Number.isSafeInteger(entry.size) && entry.size > 0 && entry.size <= MAX_BYTES);
       check(Number.isSafeInteger(entry.created) && entry.created > 0 && entry.created < 8_640_000_000_000_000);
       if (Object.hasOwn(entry, "envelope")) {
-        validateEncryptedEntry(entry, lockrAddress, catalog.access);
+        validateEncryptedEntry(entry, lockrAddress, catalog.access || (catalog.indexed && catalog.protected));
       } else {
         check(!Object.hasOwn(entry, "sealed"));
         metadata(entry);
       }
     }
+    acl.checkFolderCounts(catalog.files.filter(file => !file.envelope));
     if (!Object.hasOwn(catalog, "retired")) return;
     check(Array.isArray(catalog.retired) && catalog.retired.length <= MAX_FILES);
     for (const item of catalog.retired) {
@@ -140,12 +143,15 @@ const Files = (() => {
   // catalog supplies only IDs, sizes and short display fields.
   function parseCatalog(raw, lockrAddress) {
     check(typeof raw === "string" && encoder.encode(raw).length <= CATALOG_LIMIT, capacityError);
-    const catalog = JSON.parse(raw);
+    return validateCatalog(JSON.parse(raw), lockrAddress);
+  }
+
+  function validateCatalog(catalog, lockrAddress) {
     check(catalog?.version === 1 && typeof catalog.comments === "boolean");
     check(Array.isArray(catalog.files) && catalog.files.length <= MAX_FILES, capacityError);
     check(catalog.name === "" || validLabel(catalog.name, 60));
-    check(Array.isArray(catalog.links) && catalog.links.length <= 64 &&
-      catalog.links.every(item => cipher.isLockrAddress(item?.address) && validLabel(item.name, 60)));
+    // Drop the retired public link list when an older catalog is upgraded.
+    if (Object.hasOwn(catalog, "links")) delete catalog.links;
     for (const key of ["approved", "dismissed", "blocked"]) {
       const ids = catalog[key];
       const pattern = key === "blocked" ? address : messageId;
@@ -154,7 +160,13 @@ const Files = (() => {
     if (Object.hasOwn(catalog, "access")) {
       check(catalog.access?.v === 1 && typeof catalog.access.data === "string" && catalog.access.data.length <= ACCESS_LIMIT);
     }
+    if (Object.hasOwn(catalog, "memberships")) {
+      const list = catalog.memberships;
+      check((catalog.access || (catalog.indexed && catalog.protected)) && Array.isArray(list) && new Set(list).size === list.length);
+      for (const notice of list) cipher.validateMembership(notice);
+    }
     validateCatalogFiles(catalog, lockrAddress);
+    publicTree.index(catalog);
     return catalog;
   }
 
@@ -200,7 +212,7 @@ const Files = (() => {
     return { address: url.host, file };
   }
 
-  // Only consider signed key announcements from localProfileList. Never take
+  // Only consider announcements verified by the xID reader. Never take
   // the author's identity from the message text or a display name.
   function contacts(profiles, messages) {
     const byAuthor = new Map();
@@ -211,15 +223,46 @@ const Files = (() => {
     }
     return profiles.flatMap(({ author, display_name, own, xid }) => {
       const keys = byAuthor.get(author);
-      if (own || xid?.status === "revoked" || keys?.size !== 1) return [];
+      if (own || xid?.status !== "verified" || !identities.isName(xid.name) || keys?.size !== 1) return [];
       const [key] = keys;
       return cipher.validPublicKey(key) ?
         [{ author, display_name: accountLabel(display_name, xid), key, fingerprint: cipher.fingerprint(key) }] : [];
     });
   }
 
+  // The mapping from group members to ciphertexts stays in the owner policy.
+  // Public notices contain one padded group name each, in ciphertext order.
+  function memberships(policy) {
+    return policy.groups.flatMap(({ id, name, members }) =>
+      members.map(author => ({ id, name, author })));
+  }
+
+  function privateIndex(before, slots, notices) {
+    const index = new Map();
+    if (!slots.length) return index;
+    const previous = memberships(before);
+    check(slots.length === previous.length && slots.length === notices.length &&
+      new Set(slots).size === slots.length, "Invalid membership index.");
+    previous.forEach(({ id, name, author }, i) => {
+      const slot = slots[i];
+      check(Number.isInteger(slot) && notices[slot], "Invalid membership notice.");
+      index.set(id + author, { name, notice: notices[slot] });
+    });
+    return index;
+  }
+
   class Library {
     #readers = new Set();
+    #folderCache = new WeakMap();
+
+    publicFolders() {
+      if (!this.#folderCache.has(this.catalog)) {
+        this.#folderCache.set(this.catalog, publicTree.index(this.catalog));
+      }
+      return this.#folderCache.get(this.catalog);
+    }
+
+    #lookups = new Set();
 
     #closeReaders() {
       // An abort handler can open a new reader. Only close the original set.
@@ -227,8 +270,9 @@ const Files = (() => {
       for (const close of openReaders) close();
     }
 
-    constructor(cmd) {
+    constructor(cmd, identity = identities) {
       this.cmd = cmd;
+      this.identity = identity;
       this.lock();
     }
 
@@ -242,33 +286,95 @@ const Files = (() => {
       this.address = canonical;
       this.parent = cipher.isLockrAddress(site.content?.cloned_from) ? site.content.cloned_from : null;
       this.own = site.settings?.own === true && site.privatekey === true;
-      this.granted = site.settings?.permissions?.includes("LOCAL_PROFILE") === true;
-      if (!this.granted && this.seed) this.lock();
-      const raw = await this.readCatalog();
-      if (raw !== this.raw) {
-        this.catalog = parseCatalog(raw, canonical);
+      this.site = site;
+      this.keyAccess = site.keyAccess !== false;
+      if (!this.keyAccess && this.seed) this.lock();
+      const snapshot = {};
+      const raw = await this.readCatalog(snapshot);
+      if (raw !== this.raw || this.loadedAsOwner !== this.own) {
+        const directory = parseCatalog(raw, canonical);
+        const store = directory.indexed ? new storage.Store(this.cmd, directory, snapshot.chunks) : null;
+        const catalog = store && this.own ? await store.openOwner() : { ...directory };
+        this.catalog = validateCatalog(catalog, canonical);
+        this.store = store;
+        this.loadedAsOwner = this.own;
+        this.raw = raw;
+        this.#folders = [];
         this.#closeReaders();
       }
-      this.raw = raw;
-      const view = this.granted ? await this.cmd("localProfileList") : null;
-      const previousAuthor = this.profile?.author;
-      this.profile = view?.profiles.find(person => person.own);
-      if (previousAuthor !== this.profile?.author || (this.seed && this.activeAuthor !== this.profile?.author) ||
-        (this.xid && !this.usingXid)) this.lock();
-      this.identities = new Map((view?.profiles || []).map(person => [person.author, person.xid]));
-      this.messages = view?.public_messages || [];
-      this.truncated = view?.truncated;
-      this.contacts = contacts(view?.profiles || [], this.messages);
-      const settings = this.profile ? await this.cmd("userGetSettings") : null;
-      this.backup = settings?.fileKey || null;
+      this.profile = null;
+      this.backup = null;
+      const view = await this.identity.read(this.cmd, this.address, site, this.#lookups);
+      this.profile = view.profiles.find(person => this.isSelected(person));
+      if (this.seed && (!this.usingXid || this.activeAuthor !== this.signer)) this.lock();
+      this.identities = new Map(view.profiles.map(person => [person.author, person.xid]));
+      this.messages = view.public_messages;
+      this.truncated = view.truncated;
+      this.contacts = contacts(view.profiles, this.messages);
+      if (this.usingXid && this.keyAccess) {
+        const settings = await this.cmd("userGetSettings");
+        this.backup = settings?.[this.setting] || null;
+      }
       this.announcements = this.messages.filter(post => post.room === KEY_ROOM && post.author === this.profile?.author);
+      if (this.seed) await this.discoverFolders();
+    }
+
+    #folders = [];
+
+    get indexed() { return !!this.store; }
+    get hasUnfiled() { return this.store?.unfiled === true; }
+
+    async loadPage(token) {
+      const store = this.store;
+      if (!store || this.own || !token) return;
+      const entries = await store.load(token);
+      check(this.store === store, "The folder changed. Refresh and try again.");
+      if (!entries.length) return;
+      const catalog = { ...this.catalog, files: [...this.catalog.files, ...entries] };
+      this.catalog = validateCatalog(catalog, this.address);
+    }
+
+    async loadFolder(folder, type) {
+      if (this.own || !this.store) return;
+      if (folder && type === "encrypted") {
+        check(this.sharedFolders().some(f => f.id === folder), "Unlock this folder first.");
+      } else if (folder) this.publicFolders().path(folder);
+      return this.loadPage(storage.tokenFor(folder, type));
+    }
+
+    async findFile(id) {
+      check(matches(fileId, id));
+      if (this.store && !this.own) await this.loadPage(await this.store.locate(id));
+      return this.catalog.files.find(file => file.id === id);
+    }
+
+    async loadGroups() {
+      if (!this.store || this.own || !this.seed || this.catalog.memberships) return;
+      const store = this.store;
+      const notices = await store.notices("groups");
+      if (store === this.store && this.seed) this.catalog.memberships = notices;
+    }
+
+    sharedFolders() {
+      return this.usingXid && this.seed ? this.#folders : [];
+    }
+
+    async discoverFolders() {
+      if (!this.store || this.own || !this.seed || !this.usingXid) return;
+      const { store, activeAuthor } = this;
+      const boxes = store.boxes ?? await store.notices("paths");
+      if (store !== this.store || activeAuthor !== this.activeAuthor || !this.seed) return;
+      store.boxes = boxes;
+      this.#folders = shares.open(this.address, activeAuthor, this.seed, boxes);
     }
 
     async readCatalog(snapshot) {
       // fileNeed verifies local bytes or fetches the signed version. Never
       // replace an owner's draft by fetching over it.
       if (!this.own) check(await this.cmd("fileNeed", [CATALOG]) === "ok", "Waiting for this Lockr.");
-      const root = JSON.parse(await this.cmd("fileGet", ["content.json", false]));
+      const manifest = await this.cmd("fileGet", ["content.json", false]);
+      const root = JSON.parse(manifest);
+      if (snapshot) snapshot.manifestBytes = encoder.encode(manifest).length;
       const declared = root?.files?.[CATALOG];
       check(root?.address === this.address && Number.isSafeInteger(declared?.size) &&
         declared.size > 0 && declared.size <= CATALOG_LIMIT, "Missing signed catalog.");
@@ -286,31 +392,57 @@ const Files = (() => {
       return result.address;
     }
 
+    isSelected(person) {
+      return !!this.xid && person?.own === true && person.author === this.signer &&
+        person.xid?.name === this.xid && person.xid.status === "verified";
+    }
+
     get usingXid() {
-      return !!this.xid && this.profile?.xid?.name === this.xid && this.profile.xid.status !== "revoked" &&
-        this.profile.signed_profile?.xid?.author === this.signer;
+      return this.isSelected(this.profile);
+    }
+
+    get setting() {
+      return "fileKey-" + this.signer;
     }
 
     get scope() {
-      check(this.profile?.author, "Use your xID on this Lockr first.");
-      return JSON.stringify(["epix-files/1", this.address, this.profile.author]);
+      check(this.usingXid && this.keyAccess, "Select a verified xID on this Lockr first.");
+      return JSON.stringify(["epix-files/1", this.address, this.signer]);
+    }
+
+    async checkSelection() {
+      const site = await this.cmd("siteInfo");
+      if (!this.usingXid || selectedXid(site) !== this.xid || site.auth_address !== this.signer ||
+          (site.content?.address || site.address) !== this.address || site.keyAccess === false) {
+        this.lock();
+        throw new Error("xID changed. Refresh and unlock your key.");
+      }
+      return site;
+    }
+
+    publicPost(message) {
+      check(this.usingXid, "Select a verified xID on this Lockr first.");
+      return this.identity.post(this.cmd, this.address, this.site, message);
     }
 
     lock() {
       this.seed = null;
+      this.#folders = [];
       this.activeAuthor = null;
+      this.#lookups.clear();
       this.#closeReaders();
     }
 
-    async saveKey(locked, seed) {
-      const scope = this.scope;
+    async saveKey(locked, seed, scope) {
+      await this.checkSelection();
+      check(scope === this.scope, "xID changed. Refresh and unlock your key.");
       const key = cipher.publicKey(seed);
       check(this.announcements.every(post => post.text === key), "This account has a different file key. Restore its backup.");
       const current = await this.cmd("userGetSettings");
-      check(!current?.fileKey, "A key already exists. Refresh and unlock it.");
+      check(!current?.[this.setting], "A key already exists. Refresh and unlock it.");
       const fileKey = { scope, locked, fingerprint: cipher.fingerprint(key) };
-      check(await this.cmd("userSetSettings", { settings: { ...current, fileKey } }) === "ok", "Could not save the key.");
-      const saved = (await this.cmd("userGetSettings")).fileKey;
+      check(await this.cmd("userSetSettings", { settings: { ...current, [this.setting]: fileKey } }) === "ok", "Could not save the key.");
+      const saved = (await this.cmd("userGetSettings"))[this.setting];
       check(saved?.scope === scope && saved.fingerprint === fileKey.fingerprint &&
         saved.locked?.data === locked.data && saved.locked?.salt === locked.salt, "Could not verify the saved key.");
       this.backup = saved;
@@ -323,23 +455,26 @@ const Files = (() => {
       check(!this.backup && !this.announcements.length, "Restore your existing key for this Lockr.");
       check(password.trim().length >= 14, "Choose a unique passphrase of at least 14 characters.");
       const seed = cipher.newSeed();
-      return this.saveKey(await cipher.lock(seed, password, this.scope), seed);
+      const scope = this.scope;
+      return this.saveKey(await cipher.lock(seed, password, scope), seed, scope);
     }
 
     async unlock(password, backup = this.backup) {
-      check(backup?.scope === this.scope, "This key belongs to another Lockr or profile.");
+      check(backup?.scope === this.scope, "This key belongs to another Lockr or identity.");
       const seed = await cipher.unlock(backup.locked, password, this.scope);
       check(cipher.fingerprint(cipher.publicKey(seed)) === backup.fingerprint, "Invalid key backup.");
-      if (!this.backup) return this.saveKey(backup.locked, seed);
-      check(backup === this.backup, "A key already exists here.");
+      if (!this.backup) return this.saveKey(backup.locked, seed, backup.scope);
+      await this.checkSelection();
+      check(backup === this.backup && backup.scope === this.scope, "A key already exists here.");
       this.seed = seed;
       this.activeAuthor = this.profile.author;
+      await this.discoverFolders();
     }
 
     async announceKey() {
       check(this.seed && this.profile?.author === this.activeAuthor, "Unlock your file key first.");
       const text = cipher.publicKey(this.seed);
-      const post = await this.cmd("localProfilePublicPost", { room: KEY_ROOM, text });
+      const post = await this.publicPost({ room: KEY_ROOM, text });
       await this.refresh();
       return post.publish.status === "local_only" ? "Key saved locally. Announce again when peers are online." : "Public key announced.";
     }
@@ -362,21 +497,74 @@ const Files = (() => {
       }
     }
 
+    // Only the owner knows which encrypted files sit at the root.
+    // A reader can validate the public tree without any decryption keys.
+    checkRoot(catalog, policy) {
+      if (catalog.files.length <= 4096) return;
+      if (!policy && catalog.access) {
+        if (catalog.files.filter(file => !file.folder).length <= 4096) return;
+        check(this.seed, "Unlock your key to check the remaining space at the root.");
+        policy = this.policy();
+      }
+      const destinations = new Map(policy?.files.map(rule => [rule.id, rule.folder]));
+      const roots = catalog.files.filter(file => destinations.has(file.id) ?
+        destinations.get(file.id) === null : !file.folder);
+      acl.checkFolderSize(roots.length);
+    }
+
+    checkManifest(snapshot, added) {
+      // The root includes a hash declaration for every optional chunk.
+      // Leave space for signatures and the old chunks during a rotation.
+      if (!added) return;
+      check(snapshot.manifestBytes + 320 * added + 16384 <= 8 * CHUNK,
+        "The signed file list is full. Create another Lockr for these files.");
+    }
+
+    async distribution(catalog) {
+      if (!catalog.access || catalog.access === this.catalog.access) return null;
+      const { slots, boxes } = this.store;
+      const scope = JSON.stringify(["folder-slots", this.scope]);
+      const before = this.ownerAccess().policy;
+      const prior = slots ? { policy: before, boxes, slots: cipher.openAccess(this.seed, scope, slots) } : null;
+      const { slots: ignored, ...policy } = cipher.openAccess(this.seed, this.scope, catalog.access);
+      acl.validate(policy, this.activeAuthor);
+      const next = shares.seal(this.address, policy, await this.freshContacts(), prior);
+      return {
+        folders: new Map(policy.files.map(file => [file.id, file.folder])),
+        slots: cipher.sealAccess(this.seed, scope, next.slots), boxes: next.boxes
+      };
+    }
+
     async writeCatalog(catalog, beforeWrite = skipReport) {
       await this.owner();
-      const raw = JSON.stringify(catalog);
+      validateCatalog(catalog, this.address);
+      const next = this.store?.prepare(catalog, await this.distribution(catalog));
+      const raw = JSON.stringify(next?.directory || catalog);
       parseCatalog(raw, this.address);
-      check(await this.readCatalog() === this.raw, "This Lockr changed. Refresh before editing.");
+      const snapshot = {};
+      check(await this.readCatalog(snapshot) === this.raw, "This Lockr changed. Refresh before editing.");
+      if (next) {
+        this.checkManifest(snapshot, [...next.docs.keys()].filter(path => !this.store.docs.has(path)).length);
+        await this.store.checkDrafts(snapshot.chunks);
+      }
       await beforeWrite();
-      check(await this.cmd("fileWrite", [CATALOG, encode(encoder.encode(raw))]) === "ok", "Catalog write failed.");
+      const write = async (path, text) => {
+        check(await this.cmd("fileWrite", [path, encode(encoder.encode(text))]) === "ok", "Catalog write failed.");
+      };
+      const commit = () => write(CATALOG, raw);
+      if (next) await this.store.commit(next, write, commit);
+      else await commit();
+      this.pending = raw;
     }
 
     async save(catalog, remove = null) {
       this.requireClean();
+      const unfiled = files => files.filter(f => !f.envelope && !f.folder).length;
+      if (unfiled(catalog.files) > unfiled(this.catalog.files)) this.checkRoot(catalog);
       if (remove?.envelope?.kind === "file-v2" && this.seed) {
         const policy = this.policy();
         policy.files = policy.files.filter(rule => rule.id !== remove.id);
-        catalog.access = cipher.sealAccess(this.seed, this.scope, acl.pin(policy, []));
+        catalog.access = this.sealPolicy(acl.pin(policy, []));
       }
       await this.writeCatalog(catalog);
       if (remove) {
@@ -392,8 +580,10 @@ const Files = (() => {
       check(await this.cmd("siteSign", {
         inner_path: "content.json", privatekey: "stored", keep_missing: true
       }) === "ok", "Signing failed. Check the drafts in your Lockr.");
-      this.catalog = catalog;
-      this.raw = JSON.stringify(catalog);
+      this.catalog = this.store ? { ...catalog, pages: this.store.directory.pages,
+        protected: this.store.directory.protected, revision: this.store.directory.revision } : catalog;
+      this.raw = this.pending || JSON.stringify(catalog);
+      this.pending = null;
       this.#closeReaders();
       if (publish) return this.publish();
     }
@@ -402,11 +592,50 @@ const Files = (() => {
       check(!this.catalog.retired, "Finish removing old chunks with Publish again in Manage Lockr.");
     }
 
-    policy() {
+    ownerAccess() {
       check(this.own, "Lockr owner required.");
       check(this.seed && this.activeAuthor === this.profile?.author, "Unlock your key on this Lockr first.");
-      if (!this.catalog.access) return acl.empty();
-      const policy = acl.validate(cipher.openAccess(this.seed, this.scope, this.catalog.access), this.activeAuthor);
+      if (!this.catalog.access) return { slots: [], policy: acl.empty() };
+      const { slots = [], ...policy } = cipher.openAccess(this.seed, this.scope, this.catalog.access);
+      check(Array.isArray(slots) && slots.length === (this.catalog.memberships?.length || 0), "Invalid membership index.");
+      return { slots, policy: acl.validate(policy, this.activeAuthor) };
+    }
+
+    sealPolicy(policy, slots = this.ownerAccess().slots) {
+      return cipher.sealAccess(this.seed, this.scope, slots.length ? { ...policy, slots } : policy);
+    }
+
+    async groupNotices(policy, fresh, report) {
+      const { slots, policy: before } = this.ownerAccess();
+      const old = privateIndex(before, slots, this.catalog.memberships || []);
+      const users = new Map(fresh.map(c => [c.author, c]));
+      const grants = memberships(policy);
+      const items = [];
+      for (const { id, name, author } of grants) {
+        const previous = old.get(id + author);
+        if (previous?.name === name && before.pins[author] === policy.pins[author]) {
+          items.push(previous.notice);
+          continue;
+        }
+        const user = users.get(author);
+        check(user && user.fingerprint === policy.pins[author], "Check the pinned key for " + author + ".");
+        items.push(cipher.sealMembership(this.address, user, name));
+        if (items.length % 8 === 0) await report({ phase: "checking" });
+      }
+      const notices = [...items].sort();
+      const positions = new Map(notices.map((notice, i) => [notice, i]));
+      return { access: this.sealPolicy(policy, items.map(item => positions.get(item))), memberships: notices };
+    }
+
+    // Readers only try their own key. A notice is informational and never
+    // grants access to a file or to another member's notice.
+    membershipName(notice) {
+      check(this.usingXid && this.seed && this.activeAuthor === this.signer, "Unlock your file key first.");
+      return cipher.openMembership(this.address, this.activeAuthor, this.seed, notice);
+    }
+
+    policy() {
+      const { policy } = this.ownerAccess();
       // The owner can take down a listing even if the file key is locked.
       // Reconcile such removals before using or saving the private policy.
       const files = this.catalog.files.filter(f => f.envelope?.kind === "file-v2");
@@ -421,10 +650,30 @@ const Files = (() => {
       return acl.pin(policy, []);
     }
 
+    async lookupXid(name) {
+      check(this.own && this.seed && identities.isName(name), "Unlock your key and enter an xID.");
+      const site = await this.checkSelection();
+      const view = await this.identity.lookup(this.cmd, this.address, site, name);
+      check(this.seed && this.activeAuthor === site.auth_address, "xID changed. Reopen this group.");
+      const found = contacts(view.profiles, view.public_messages);
+      check(found.length, name + " has no verified reader key here. Ask them to enable encryption on this Lockr.");
+      for (const user of found) {
+        const known = this.contacts.find(c => c.author === user.author);
+        check(!known || known.fingerprint === user.fingerprint, "Reader key changed. Refresh and verify the fingerprint.");
+      }
+      this.#lookups.delete(name);
+      this.#lookups.add(name);
+      if (this.#lookups.size > 63) this.#lookups.delete(this.#lookups.values().next().value);
+      const updated = new Set(found.map(c => c.author));
+      this.contacts = [...this.contacts.filter(c => !updated.has(c.author)), ...found];
+      return found;
+    }
+
     async freshContacts() {
-      const view = await this.cmd("localProfileList");
-      check(this.seed && view.profiles.some(p => p.own && p.author === this.activeAuthor),
-        "Profile changed. Refresh and unlock your key.");
+      const site = await this.checkSelection();
+      const view = await this.identity.read(this.cmd, this.address, site, this.#lookups);
+      check(this.seed && this.activeAuthor === this.signer && view.profiles.some(p => this.isSelected(p)),
+        "xID changed. Refresh and unlock your key.");
       return contacts(view.profiles, view.public_messages);
     }
 
@@ -465,10 +714,12 @@ const Files = (() => {
       const rules = new Set(policy.files.map(rule => rule.id));
       check(before.files.every(old => rules.has(old.id)), "Missing file rule.");
       const entries = new Map(this.catalog.files.map(file => [file.id, file]));
-      const access = cipher.sealAccess(this.seed, this.scope, policy);
+      const count = memberships(policy).length;
+      const access = this.sealPolicy(policy, Array.from({ length: count }, (_, i) => i));
       // Preflight the expanded key boxes before a long batch. The exact
       // length of a changed encrypted path is only known after opening it.
-      let minimum = encoder.encode(JSON.stringify({ ...this.catalog, access })).length;
+      let minimum = encoder.encode(JSON.stringify({ ...this.catalog, access, memberships: [] })).length;
+      minimum += count * (cipher.MEMBERSHIP_SIZE + 3);
       let bytes = 0, units = 0;
       const changes = acl.changes(before, policy).map(change => {
         const entry = entries.get(change.id);
@@ -486,8 +737,8 @@ const Files = (() => {
         units++;
         return { ...change, mode: change.added.length ? "grant" : "path" };
       });
-      check(minimum <= CATALOG_LIMIT, capacityError);
-      return { raw: this.raw, policy, changes, bytes, units, access };
+      if (!this.store) check(minimum <= CATALOG_LIMIT, capacityError);
+      return { raw: this.raw, policy, changes, bytes, units };
     }
 
     async updateEntry(entry, mode, rule, batch, step) {
@@ -532,14 +783,19 @@ const Files = (() => {
       // otherwise scans the node's inventory once for every chunk.
       const snapshot = {};
       check(plan.raw === this.raw && this.raw === await this.readCatalog(snapshot), "This Lockr changed. Review access again.");
-      const { policy, changes, units, bytes, access } = this.previewAccess(plan.policy);
+      const { policy, changes, units, bytes } = this.previewAccess(plan.policy);
       check(Object.keys(policy.pins).every(id => policy.pins[id] === plan.policy.pins[id]),
         "Recipient key changed. Review access again.");
       const fresh = await this.freshContacts();
       const verified = this.pinEdits(this.policy(), policy, fresh);
       check(Object.keys(policy.pins).every(id => policy.pins[id] === verified.pins[id]),
         "Recipient key changed. Refresh and check the fingerprint.");
-      const catalog = { ...this.catalog, files: [...this.catalog.files], access };
+      const replacements = new Set(changes.filter(item => item.mode === "rotate").map(item => item.id));
+      this.checkManifest(snapshot, this.catalog.files.reduce((sum, file) =>
+        sum + (replacements.has(file.id) ? chunks(file.size) : 0), 0));
+      this.checkRoot(this.catalog, policy);
+      const groups = await this.groupNotices(policy, fresh, report);
+      const catalog = { ...this.catalog, files: [...this.catalog.files], ...groups };
       const byId = new Map(catalog.files.map((file, index) => [file.id, index]));
       const rules = new Map(policy.files.map(rule => [rule.id, rule]));
       const retired = [], staged = [];
@@ -603,8 +859,11 @@ const Files = (() => {
     async upload(file, recipients, progress, options = {}) {
       this.requireClean();
       await this.owner();
+      check(!this.store || options.folder, "Choose a folder before uploading.");
       check(file?.size > 0 && file.size <= MAX_BYTES, "Choose a nonempty file up to 256 MiB.");
-      check(await this.readCatalog() === this.raw, "This Lockr changed. Refresh before uploading.");
+      const snapshot = {};
+      check(await this.readCatalog(snapshot) === this.raw, "This Lockr changed. Refresh before uploading.");
+      this.checkManifest(snapshot, chunks(file.size));
       const id = acl.id();
       const entry = { id, created: Date.now(), size: file.size };
       const details = metadata(file);
@@ -613,8 +872,13 @@ const Files = (() => {
       try {
         // null is the only public mode. An empty array is private to the sender.
         if (recipients === null) {
-          check(!options.folder && !options.groups?.length, "Folder files must be encrypted.");
+          check(!options.groups?.length && !options.people?.length, "Only encrypted files can have private grants.");
+          if (options.folder != null) {
+            this.publicFolders().path(options.folder);
+            entry.folder = options.folder;
+          }
           Object.assign(entry, details);
+          if (!entry.folder) this.checkRoot(catalog);
         } else {
           check(this.seed && this.activeAuthor === this.profile?.author && Array.isArray(recipients) &&
             recipients.length <= 7, "Unlock your key and select up to seven people.");
@@ -626,15 +890,17 @@ const Files = (() => {
           const next = this.policy();
           next.files.push(rule);
           const policy = acl.validate(acl.pin(next, recipients), this.activeAuthor);
+          if (!rule.folder) this.checkRoot(catalog, policy);
           const readers = this.recipients(policy, rule, await this.freshContacts());
-          catalog.access = cipher.sealAccess(this.seed, this.scope, policy);
+          catalog.access = this.sealPolicy(policy);
           if (rule.folder) details.path = acl.path(policy, rule.folder);
           const sealed = cipher.sealV2({ hub: this.address, id, size: entry.size, author: this.activeAuthor }, readers);
           key = sealed.key;
           entry.envelope = sealed.envelope;
           entry.sealed = encode(cipher.encrypt(entry.envelope, key, -1, encoder.encode(JSON.stringify(details))));
         }
-        parseCatalog(JSON.stringify(catalog), this.address);
+        if (this.store) validateCatalog(catalog, this.address);
+        else parseCatalog(JSON.stringify(catalog), this.address);
         await forEachInOrder(fileChunks(file), async (buffer, index) => {
           const bytes = new Uint8Array(buffer);
           const data = entry.envelope ? cipher.encrypt(entry.envelope, key, index, bytes) : bytes;
@@ -661,7 +927,11 @@ const Files = (() => {
     }
 
     metadata(entry, key) {
-      if (!entry.envelope) return metadata(entry);
+      if (!entry.envelope) {
+        const details = metadata(entry);
+        if (entry.folder) details.path = this.publicFolders().path(entry.folder);
+        return details;
+      }
       const raw = JSON.parse(decoder.decode(cipher.decrypt(entry.envelope, key, -1, decode(entry.sealed))));
       const details = metadata(raw);
       if (raw.path) {
@@ -701,7 +971,7 @@ const Files = (() => {
     openReader(entry) {
       const { catalog, activeAuthor } = this;
       check(catalog?.files.includes(entry), "This listing changed. Reopen the file.");
-      check(!entry.envelope || this.granted, "Allow xID access on this Lockr first.");
+      check(!entry.envelope || this.usingXid, "Select a verified xID on this Lockr first.");
       // Authenticate the metadata and reject non-readers before any chunk requests.
       this.details(entry);
       const { size } = entry;
@@ -716,7 +986,7 @@ const Files = (() => {
       };
       const active = () => {
         if (this.catalog !== catalog || !catalog.files.includes(entry) ||
-            (entry.envelope && (!this.granted || !this.seed || this.activeAuthor !== activeAuthor ||
+            (entry.envelope && (!this.usingXid || !this.seed || this.activeAuthor !== activeAuthor ||
               this.profile?.author !== activeAuthor))) close();
         signal.throwIfAborted();
       };

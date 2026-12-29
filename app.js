@@ -5,10 +5,11 @@
   const panel = $("panel");
   const notice = $("notice");
   const query = new URLSearchParams(location.search);
-  const views = { all: "All files", folder: "Folders", audio: "Audio", video: "Videos", image: "Images", pdf: "PDFs", encrypted: "Encrypted", lockrs: "Recommendations" };
+  const views = { folder: "Folders", all: "All files", audio: "Audio", video: "Videos", image: "Images", pdf: "PDFs", encrypted: "Encrypted" };
   let host, manager, accountXid, identityTimer;
-  let library, cmd, busy = false, view = "all", timer, preview, linked = query.get("file");
-  let folderId = null, unlocked = new WeakMap(), scanTimer, activity;
+  let library, cmd, busy = false, view = "folder", timer, preview, linked = query.get("file");
+  let folderId = null, folderType = null, folderPage = 0;
+  let unlocked = new WeakMap(), scanTimer, activity;
   let filePage = 0;
   const pageSize = 40;
   const icons = {
@@ -133,20 +134,35 @@
     if (bytes < 1048576) return Math.ceil(bytes / 1024) + " KiB";
     return bytes < 1073741824 ? (bytes / 1048576).toFixed(1) + " MiB" : (bytes / 1073741824).toFixed(1) + " GiB";
   }
-  function select(next, folder = null) {
-    filePage = 0;
+  function indexedVisitor(lockr) {
+    return lockr.indexed && !lockr.own;
+  }
+
+  async function loadMemberships(next = view) {
+    if (next === "groups" && indexedVisitor(library) && library.seed) await library.loadGroups();
+  }
+
+  async function select(next, folder = null, type = null) {
+    const lockr = library;
+    if (next === "folder" && (folder || type === "unfiled")) {
+      await lockr.loadFolder(folder, folder ? type : null);
+    }
+    if (next === "groups") await loadMemberships(next);
+    if (lockr !== library) return;
+    filePage = folderPage = 0;
     folderId = folder;
+    folderType = folder || type === "unfiled" ? type : null;
     view = next;
     $("query").value = "";
     render();
   }
-  function pager(page, limit, count, open) {
+  function pager(page, limit, count, open, label = fileCount(count)) {
     const previous = button("Previous", () => open(page - 1));
     const next = button("Next", () => open(page + 1));
     previous.disabled = page === 0;
     next.disabled = (page + 1) * limit >= count;
     const range = countText(page * limit + 1) + " to " + countText(Math.min(count, (page + 1) * limit));
-    return group("pager", node("small", range + " of " + fileCount(count)), group("actions", previous, next));
+    return group("pager", node("small", range + " of " + label), group("actions", previous, next));
   }
 
   function detailsFor(entry) {
@@ -205,11 +221,15 @@
     if (manager) managerNav();
     else nav.replaceChildren();
     nav.append(node("div", "Library", "label"));
-    for (const [key, title] of Object.entries(views)) nav.append(tab(key, title, key));
+    for (const [key, title] of Object.entries(views)) {
+      if (indexedVisitor(lockr) && key !== "folder") continue;
+      nav.append(tab(key, title, key));
+    }
     if (lockr.own) {
       nav.append(node("div", "Lockr", "label"));
       nav.append(tab("groups", "Groups", "groups"), button("Manage Lockr", () => manage(lockr), "", "lockr"), tab("moderate", "Moderation", "moderation"));
     }
+    else nav.append(tab("groups", "My groups", "groups"));
     $("account").replaceChildren(button(lockr.xid || "Select xID", profile, "", "profile"));
   }
 
@@ -217,17 +237,16 @@
     const actions = $("actions");
     actions.replaceChildren(button("Share Lockr", () => share(lockr)));
     if (manager) actions.append(lockrLink(lockr.address));
-    else if (lockr.own) actions.append(button("Clone this Lockr", clone));
     const search = $("query");
-    const prompts = { lockrs: "Search Lockrs", folder: "Search this folder", groups: "Search groups" };
+    const prompts = { folder: "Search this folder", groups: "Search groups" };
     search.placeholder = prompts[view] || "Search files";
     search.setAttribute("aria-label", search.placeholder);
     search.parentElement.hidden = view === "moderate";
-    const section = views[view] || (view === "groups" ? "Groups" : "Moderation");
-    $("title").textContent = view === "all" ? lockrName(lockr) : section;
+    const section = views[view] || (view === "groups" ? (lockr.own ? "Groups" : "My groups") : "Moderation");
+    $("title").textContent = view === "all" || (view === "folder" && !folderType) ? lockrName(lockr) : section;
     const main = $("upload");
-    main.hidden = !lockr.own && !lockr.catalog.files.length && view === "all" && !$("query").value;
-    main.replaceChildren(icon(lockr.own ? "upload" : "plus"), node("span", lockr.own ? "Upload" : "Clone"));
+    main.hidden = !lockr.own;
+    if (lockr.own) main.replaceChildren(icon("upload"), node("span", "Upload"));
   }
 
   function render() {
@@ -242,18 +261,17 @@
     if (lockr.truncated) body.append(node("p", "Only part of the signed account history was loaded.", "note"));
     if (view === "moderate" && lockr.own) return moderation(lockr, body);
     const text = $("query").value.toLowerCase().trim();
-    if (view === "lockrs") return discover(body, text);
     if (view === "folder" || view === "groups") return renderAccess(lockr, body, text);
     renderFiles(lockr, body, text);
   }
 
   function renderAccess(lockr, body, text) {
-    $("actions").replaceChildren();
-    if (!lockr.seed) return empty(body, "Unlock " + (view === "groups" ? "groups" : "folders"),
+    if (view !== "folder" || folderType) $("actions").replaceChildren();
+    if (view === "folder") return folderList(body, text);
+    if (!lockr.seed) return empty(body, "Unlock groups",
       "Use your file key on this Lockr to see encrypted names and access.",
       lockr.backup ? "Unlock key" : "Set up encryption", () => unlockKey(render));
-    if (view === "groups") return groupList(body, text);
-    return folderList(body, text);
+    return lockr.own ? groupList(body, text) : myGroups(lockr, body, text);
   }
 
   function fileCategory(type) {
@@ -295,8 +313,7 @@
     if (text || view !== "all") return empty(body, "No matching files", "Try another name or filter.", "All files", () => select("all"));
     if (lockr.own) return empty(body, "Your Lockr is ready", "Upload your first file or choose Manage Lockr to set a name.",
       "Upload a file", upload);
-    return empty(body, "Create your own Lockr", "Clone this xite to get your own address and an empty library. You control uploads, sharing and comments.",
-      "Clone to get started", clone);
+    body.append(node("p", "No files to show yet.", "note"));
   }
 
   function fileRows(body, items) {
@@ -304,17 +321,18 @@
     const start = filePage * pageSize;
     for (const { entry, label, kind } of items.slice(start, start + pageSize)) {
       const open = () => openEntry(entry);
-      const row = group("row", group("tile " + kind, icon(kind)),
+      const row = group(view === "folder" ? "row folder-file" : "row", group("tile " + kind, icon(kind)),
         group("grow", button(label, open, "row-title"), node("small", size(entry.size))),
-        node("span", entry.envelope ? "Encrypted" : "Public", "tag"),
+        visibility(entry.envelope ? "encrypted" : "public"),
         node("small", new Date(entry.created).toLocaleDateString(), "date"),
         button(entry.envelope && !detailsFor(entry) ? "Unlock" : "Open", open));
       if (entry.envelope && library.own) row.append(button("Remove", () => removeFile(library, entry), "danger"));
       list.append(row);
     }
     const flip = next => { filePage = next; render(); };
-    body.append(items.length > pageSize ? pager(filePage, pageSize, items.length, flip) :
-      node("small", fileCount(items.length)), list);
+    if (items.length > pageSize) body.append(pager(filePage, pageSize, items.length, flip));
+    else if (view !== "folder" || !library.own || $("query").value.trim()) body.append(node("small", fileCount(items.length)));
+    body.append(list);
   }
 
   function empty(body, title, detail, action, fn) {
@@ -322,53 +340,13 @@
       node("h2", title), node("p", detail), button(action, fn, "primary")));
   }
 
-  async function clone() {
-    const address = await library.clone();
-    return "Opening your new Lockr at " + address;
-  }
-
-  function lockrLink(address, file) {
+  function lockrLink(address) {
     const anchor = node("a", "Open Lockr", "button");
-    anchor.href = "/" + address + "/" + (file ? "?file=" + file : "");
+    anchor.href = "/" + address + "/";
     anchor.target = "_top";
     return anchor;
   }
 
-  function discover(body, text) {
-    const { links } = library.catalog;
-    $("actions").replaceChildren(button("Open link", () => {
-      const entry = input(1024);
-      show("Open a Lockr", form("Check link", () => {
-        const target = Files.parseLink(entry.value.trim());
-        show("Open this Lockr?", node("code", target.address), node("p", "Each Lockr runs its own code. Only unlock keys on a Lockr you trust."),
-          lockrLink(target.address, target.file));
-      }, field("Lockr address or epix:// link", entry)));
-    }));
-    if (library.own) $("actions").append(button("Add Lockr", addLockr));
-    body.append(node("p", "The owner chooses the Lockrs listed here. Following a link opens a separate xite."));
-    const list = group("rows");
-    for (const item of links) {
-      if (!(item.name + " " + item.address).toLowerCase().includes(text)) continue;
-      const row = group("row", group("grow", node("strong", item.name), node("code", item.address)), lockrLink(item.address));
-      if (library.own) row.append(button("Unlist", () => update(library, { links: links.filter(link => link !== item) })));
-      list.append(row);
-    }
-    if (library.parent && !links.some(link => link.address === library.parent) && !text) {
-      list.append(group("row", group("grow", node("strong", "Cloned from"), node("code", library.parent)), lockrLink(library.parent)));
-    }
-    body.append(list.childElementCount ? list : node("p", "No Lockrs listed.", "note"));
-  }
-
-  function addLockr() {
-    const name = input(60);
-    const entry = input(1024);
-    show("Recommend a Lockr", form("Add to Discover", () => {
-      const { address } = Files.parseLink(entry.value.trim());
-      const links = library.catalog.links;
-      if (address === library.address || links.some(link => link.address === address)) throw new Error("Choose a different Lockr.");
-      return update(library, { links: [...links, { address, name: name.value.trim() }] });
-    }, field("Lockr name", name), field("Lockr address or link", entry), node("small", "This recommendation will be public.")));
-  }
   function share(lockr, entry) {
     const link = "epix://" + lockr.address + "/" + (entry ? "?file=" + entry.id : "");
     const value = Object.assign(input(1024, link), { readOnly: true });
@@ -389,14 +367,6 @@
     value.select();
   }
 
-  async function enableProfiles() {
-    if (!library.granted) {
-      await cmd("wrapperPermissionAdd", ["LOCAL_PROFILE"]);
-      await refresh();
-      if (!library.granted) throw new Error("Allow account access to use this feature.");
-    }
-  }
-
   async function profile() {
     if (!library.xid) {
       return show("Use your xID", node("p", "Choose an xID in EpixNet to comment and share encrypted files."),
@@ -405,23 +375,21 @@
           if (library?.xid) return profile();
         }, "primary"));
     }
-    await enableProfiles();
     const xid = library.xid;
-    if (!xid) return;
-    if (library.profile?.xid && library.profile.xid.name !== xid) {
-      return show("Switch xID", node("p", "This Lockr uses " + library.profile.xid.name + " for encrypted files and comments."),
-        button("Select xID", chooseXid, "primary"));
-    }
     if (!library.usingXid) {
-      return show("Use " + xid + " on this Lockr?", node("code", library.address),
-        node("p", "Your xID will be publicly linked to your comments and sharing key here. Your private keys stay on this node."),
-        group("actions", button("Use " + xid, async () => {
-          const result = await cmd("localProfileUseXid", { xid });
+      return show("Verify your xID", node("p", "Could not verify the selected identity for " + xid +
+        ". Check your connection and linked identities in EpixNet."),
+        group("actions", button("Try again", async () => {
           await refresh();
-          if (!library.usingXid) throw new Error("Check your selected xID and refresh.");
-          await profile();
-          return result.publish.status === "local_only" ? "xID linked locally. Waiting for peers." : "xID linked.";
+          return profile();
         }, "primary"), button("Change xID", chooseXid)));
+    }
+    if (!library.keyAccess) {
+      await cmd("requestKeyAccess");
+      await refresh();
+      if (!library.keyAccess || !library.usingXid || library.xid !== xid) {
+        throw new Error("Open the personal Lockr directly or allow access to its encrypted key backup.");
+      }
     }
     const items = [group("actions", node("strong", xid), button("Change xID", chooseXid)),
       node("code", library.profile.author), node("h3", "File encryption")];
@@ -467,12 +435,13 @@
         if (phrase.value !== confirm.value) throw new Error("The passphrases differ.");
         result = await library.createKey(phrase.value);
       }
+      await loadMemberships();
       render();
       await profile();
       return result;
     }, node("p", trust, "note"), ...fields, node("small", restore ?
-      "Select the original xID on this Lockr first. Only the public key will be posted." :
-      "Use at least 14 characters. Your public key will be posted on this Lockr. Save an encrypted backup and keep your passphrase safe.")));
+      "Select the original xID on this Lockr first. Your xID and public key will be posted." :
+      "Use at least 14 characters. Your xID and public key will be posted on this Lockr. Save an encrypted backup and keep your passphrase safe.")));
   }
 
   function downloadKey() {
@@ -492,6 +461,7 @@
     show("Unlock file key", form("Unlock key", async () => {
       await library.unlock(phrase.value);
       close();
+      await loadMemberships();
       render();
       if (next !== render) return next();
     }, node("p", trust), field("Passphrase", phrase)));
@@ -516,8 +486,8 @@
     show("Manage Lockr", form("Save changes", () => update(lockr, { name: title.value.trim(), comments: enabled.checked }),
       field("Lockr name", title), group("choice", enabled, node("span", "Show approved comments on public files"))),
       group("note", node("strong", "Catalog · " + size(used) + " of 8 MiB"), meter,
-        node("small", countText(lockr.catalog.files.length) + " of 4,096 files. Each reader adds a key copy per shared file. File data is stored separately.")),
-      node("small", "Your files, Lockr name and moderation decisions stay with this address. New clones start empty."),
+        node("small", countText(lockr.catalog.files.length) + " files in this Lockr. Each folder holds up to 4,096 files. Shared keys also use catalog space.")),
+      node("small", "Your files, Lockr name and moderation decisions stay with this address. Only the owner can change them."),
       group("actions", button("Publish again", retryPublish)));
   }
 
@@ -527,9 +497,40 @@
     return user ? "\u2068" + user.display_name + "\u2069 (" + author.slice(-7) + ")" : author;
   }
 
-  function grantSummary(policy, rule, resolved) {
-    const readers = resolved ? resolved.people(rule) : Access.people(policy, rule);
+  function grantSummary(readers) {
     return readers.length ? "You and " + readers.map(readerName).join(", ") : "Only you";
+  }
+
+  function myGroups(lockr, body, text) {
+    const { catalog, activeAuthor } = lockr;
+    const notices = catalog.memberships || [];
+    const list = group("rows");
+    const progress = node("progress");
+    progress.max = notices.length || 1;
+    progress.setAttribute("aria-label", "Checking your memberships");
+    body.append(node("p", "Only groups shared with your unlocked identity appear here. Member lists stay private."), progress);
+    let index = 0;
+    function batch() {
+      if (!progress.isConnected || library !== lockr || catalog !== lockr.catalog ||
+          !lockr.usingXid || activeAuthor !== lockr.activeAuthor || !lockr.seed) return;
+      const stop = performance.now() + 14;
+      while (index < notices.length && performance.now() < stop) {
+        const name = lockr.membershipName(notices[index++]);
+        if (name && name.toLowerCase().includes(text)) {
+          list.append(group("row", group("tile", icon("groups")), group("grow", node("strong", name),
+            node("small", "Member · " + lockr.xid))));
+          if (!list.isConnected) body.append(list);
+        }
+      }
+      progress.value = index;
+      if (index < notices.length) scanTimer = setTimeout(batch, 0);
+      else {
+        progress.remove();
+        if (!list.childElementCount) body.append(node("p", text ? "No matching groups." :
+          "No groups shared with this identity.", "note"));
+      }
+    }
+    batch();
   }
 
   function groupList(body, text) {
@@ -553,83 +554,152 @@
     else body.append(node("p", text ? "No matching groups." : "Create a group to start sharing.", "note"));
   }
 
-  // Owners can filter by folder before decrypting names. Readers discover
-  // folders only from the paths in files shared with them.
-  function folderContents(policy, folders) {
+  // A public and an encrypted folder can share an ID. Their trees meet
+  // only at the root. Readers discover private paths only in shared files.
+  function folderContents(policy, encrypted) {
+    const files = [], candidates = [];
+    if (indexedVisitor(library) && !folderType) return { files, candidates };
     const parents = policy && new Map(policy.files.map(rule => [rule.id, rule.folder]));
-    const files = [];
-    const candidates = [];
     for (const entry of library.catalog.files) {
-      if (!entry.envelope) continue;
+      if (!entry.envelope) {
+        if (folderType !== "encrypted" && (entry.folder ?? null) === folderId) {
+          const category = fileCategory(Files.media(entry.type, entry.name));
+          files.push({ entry, label: entry.name, kind: icons[category] ? category : "file" });
+        }
+        continue;
+      }
+      if (!library.seed || folderType === "public") continue;
       if (parents && (parents.get(entry.id) ?? null) !== folderId) continue;
       candidates.push(entry);
       const details = detailsFor(entry);
       if (!details) continue;
       let parent = null;
       for (const part of details.path || []) {
-        if (!policy) folders.set(part.id, { ...part, parent });
+        if (!policy && !indexedVisitor(library)) encrypted.set(part.id, { ...part, parent });
         parent = part.id;
       }
-      files.push({ entry, label: details.name, kind: "encrypted", parent });
+      if (parent === folderId) files.push({ entry, label: details.name, kind: "encrypted" });
     }
     return { files, candidates };
+  }
+
+  function visibility(type) {
+    return type === "public" ? node("span", "Public", "tag") : node("span", "Encrypted", "tag encrypted");
   }
 
   function folderHeader(body, folders, policy, resolved) {
     const here = folders.get(folderId);
     const trail = [];
     for (let item = here; item && !trail.includes(item); item = folders.get(item.parent)) trail.unshift(item);
-    const crumbs = group("actions crumbs", button("All folders", () => select("folder"), "plain", "folder"));
-    for (const item of trail) crumbs.append(node("small", "/"), button(item.name, () => select("folder", item.id), "plain"));
-    body.append(crumbs);
-    if (!policy) return;
-    if (here) $("actions").append(button("Manage access", () => editFolder(here.id)));
-    if (trail.length < 8) $("actions").append(button("New folder", () => editFolder(), "primary", "plus"));
-    body.append(node("p", here ? "Readers here and in subfolders · " + grantSummary(policy, here, resolved) :
-      "Encrypted files inherit access from every folder above them. Use Manage access on a file to move it here."));
+    if (here || folderType === "unfiled") {
+      const crumbs = group("actions crumbs", button("All folders", () => select("folder"), "plain", "folder"));
+      for (const item of trail) {
+        crumbs.append(node("small", "/"), button(item.name, () => select("folder", item.id, folderType), "plain"));
+      }
+      if (here) crumbs.append(visibility(folderType));
+      else crumbs.append(node("small", "/"), node("strong", "Unfiled"));
+      body.append(crumbs);
+    }
+    if (!here && !library.seed) {
+      body.append(group("note folder-lock", node("p", "Unlock your file key to see encrypted folders and files."),
+        button(library.backup ? "Unlock key" : "Set up encryption", () => unlockKey(render))));
+    }
+    if (!library.own) return;
+    const actions = $("actions");
+    if (folderType === "public") {
+      actions.append(button("Edit public folder", () => editPublicFolder(here)));
+      body.append(node("p", "Anyone can see this folder and download its files."));
+    } else if (here && policy) {
+      actions.append(button("Manage access", () => editFolder(here.id)));
+      body.append(node("p", "Readers here and in subfolders · " + grantSummary(resolved.people(here))));
+    }
+    if (trail.length >= 8) return;
+    if (folderType !== "encrypted") {
+      actions.append(button("New public folder", () => editPublicFolder(), "", "plus"));
+    }
+    if (folderType !== "public" && (policy || !library.seed)) {
+      const create = () => editFolder();
+      actions.append(button("New encrypted folder", () => library.seed ? create() : unlockKey(create), "primary", "plus"));
+    }
   }
 
-  function subfolderRows(folders, text, policy, resolved) {
-    const list = group("rows");
-    for (const folder of folders.values()) {
-      if (folder.parent !== folderId || !folder.name.toLowerCase().includes(text)) continue;
-      const open = () => select("folder", folder.id);
-      const info = group("grow", button(folder.name, open, "row-title"));
-      if (policy) info.append(node("small", grantSummary(policy, folder, resolved)));
-      list.append(group("row", group("tile", icon("folder")), info, button("Open", open)));
+  function subfolderRows(body, folders, text, resolved) {
+    const matches = [];
+    for (const [type, tree] of Object.entries(folders)) {
+      if (folderType && type !== folderType) continue;
+      for (const folder of tree.values()) {
+        if (folder.parent === folderId && folder.name.toLowerCase().includes(text)) matches.push({ type, folder });
+      }
     }
-    return list;
+    if (!matches.length) return false;
+    matches.sort((a, b) => a.folder.name.localeCompare(b.folder.name));
+    folderPage = Math.min(folderPage, Math.ceil(matches.length / pageSize) - 1);
+    if (matches.length > pageSize) {
+      const flip = next => { folderPage = next; render(); };
+      body.append(pager(folderPage, pageSize, matches.length, flip, countText(matches.length) + " folders"));
+    }
+    const list = group("rows");
+    const start = folderPage * pageSize;
+    for (const { type, folder } of matches.slice(start, start + pageSize)) {
+      const open = () => select("folder", folder.id, type);
+      const info = group("grow", button(folder.name, open, "row-title"));
+      if (type === "encrypted" && resolved) info.append(node("small", grantSummary(resolved.people(folder))));
+      list.append(group("row folder-row", group(type === "public" ? "tile" : "tile encrypted", icon("folder")),
+        info, visibility(type), button("Open", open)));
+    }
+    body.append(list);
+    return true;
   }
 
   function folderList(body, text) {
-    const policy = library.own ? library.policy() : null;
+    let policy = null;
+    if (library.own && library.seed && folderType !== "public") {
+      try { policy = library.policy(); }
+      catch { body.append(node("p", "Unlock the original file key to manage encrypted folders.", "note")); }
+    }
+    const privateFolders = indexedVisitor(library) && library.seed ? library.sharedFolders() : policy?.folders || [];
+    const folders = {
+      public: new Map((library.catalog.folders || []).map(folder => [folder.id, folder])),
+      encrypted: new Map(privateFolders.map(folder => [folder.id, folder]))
+    };
+    const { files, candidates } = folderContents(policy, folders.encrypted);
+    const tree = folders[folderType] || folders.public;
+    if (folderId && !tree.has(folderId)) return select("folder");
     const resolved = policy && Access.resolve(policy);
-    const folders = new Map(policy?.folders.map(folder => [folder.id, folder]));
-    if (policy && !folders.has(folderId)) folderId = null;
-    const { files, candidates } = folderContents(policy, folders);
-    if (!folders.has(folderId)) folderId = null;
-
-    folderHeader(body, folders, policy, resolved);
-    const list = subfolderRows(folders, text, policy, resolved);
-    if (list.childElementCount) body.append(list);
+    folderHeader(body, tree, policy, resolved);
+    const unfiled = indexedVisitor(library) && library.hasUnfiled && !folderType;
+    if (unfiled) $("actions").append(button("Unfiled", () => select("folder", null, "unfiled"), "", "file"));
+    if (library.own) {
+      const publicFiles = files.filter(item => !item.entry.envelope).map(item => item.entry);
+      if (publicFiles.length && folders.public.size) {
+        $("actions").append(button("Move public files", () => movePublicFiles(publicFiles)));
+      }
+      // Only the unlocked policy tells us which encrypted files are at root.
+      const exact = folderType === "public" || policy || !library.catalog.files.some(file => file.envelope);
+      const count = countText(publicFiles.length + candidates.length);
+      if (exact) body.append(node("small", count + " of 4,096 files directly in this folder.", "folder-count"));
+      else if (!folderId) body.append(node("small", fileCount(publicFiles.length) + " visible at the top level.", "folder-count"));
+    }
+    const hasFolders = subfolderRows(body, folders, text, resolved);
     const scanning = scanNames(body, candidates, []);
-    const items = files.filter(item => item.parent === folderId && item.label.toLowerCase().includes(text));
+    const items = files.filter(item => item.label.toLowerCase().includes(text));
     if (items.length) {
       filePageItems(items);
       return fileRows(body, items);
     }
-    if (list.childElementCount || scanning) return;
-    const emptyMessage = policy ? "This folder is empty." : "No encrypted files are shared with this key.";
-    body.append(node("p", text ? "No matches in this folder." : emptyMessage, "note"));
+    if (hasFolders || scanning || (unfiled && !text)) return;
+    const message = folderType ? "This folder is empty." :
+      (library.own ? "Create a folder to upload your first file." : "No folders to show yet.");
+    body.append(node("p", text ? "No matches in this folder." : message, "note"));
   }
 
-  function folderPicker(policy, current, exclude) {
+  function folderPicker(folders, index, current, exclude) {
     const select = node("select");
     select.add(new Option("No folder", ""));
-    const resolved = Access.resolve(policy);
-    for (const item of policy.folders) {
-      const path = resolved.path(item.id);
-      if (!path.some(f => f.id === exclude)) select.add(new Option(path.map(f => f.name).join(" / "), item.id));
+    for (const item of folders) {
+      const path = index.path(item.id);
+      if (exclude && (path.length >= 8 || path.some(f => f.id === exclude))) continue;
+      select.add(new Option(path.map(f => f.name).join(" / "), item.id));
     }
     select.value = current || "";
     return select;
@@ -647,23 +717,18 @@
   }
 
   function peoplePicker(selected) {
-    const options = library.contacts.map(c => [c.author, c.display_name, c.author, c.fingerprint]);
-    for (const id of selected) {
-      if (!options.some(([author]) => author === id)) options.push([id, "Key unavailable", id]);
-    }
-    const picker = choices(options, selected);
-    if (!options.length) picker.list.append(node("small", "Ask readers to enable encryption on this Lockr, then refresh after syncing."));
-    return picker;
+    return RecipientPicker.create(library, selected);
   }
 
   const verifyKeys = "Compare each signing address and key fingerprint with the reader before sharing. Up to seven readers can have access.";
   function grantPicker(policy, rule, folder = false) {
-    const destination = folderPicker(policy, folder ? rule.parent : rule.folder, folder ? rule.id : null);
+    const destination = folderPicker(policy.folders, Access.resolve(policy),
+      folder ? rule.parent : rule.folder, folder ? rule.id : null);
     const people = peoplePicker(rule.people);
     const groups = choices(policy.groups.map(g => [g.id, g.name, g.members.map(readerName).join(", ") || "No members"]), rule.groups);
     const inherited = node("small");
     const summary = node("p", null, "note");
-    const content = group("grants", field(folder ? "Parent folder" : "Folder", destination), inherited);
+    const content = group("grants", field(folder ? "Encrypted parent folder" : "Encrypted folder", destination), inherited);
     if (policy.groups.length) content.append(node("strong", "Groups"), groups.list);
     content.append(node("strong", "Direct readers"), people.list, node("small", verifyKeys), summary);
     function value() {
@@ -673,13 +738,13 @@
     function updateSummary() {
       const parent = policy.folders.find(f => f.id === destination.value);
       inherited.hidden = !parent;
-      if (parent) inherited.textContent = "Inherited access · " + grantSummary(policy, parent) + ". Edit the parent folder to change it.";
-      try { summary.textContent = "Can read · " + grantSummary(policy, value()); }
+      if (parent) inherited.textContent = "Inherited access · " + grantSummary(Access.people(policy, parent)) + ". Edit the parent folder to change it.";
+      try { summary.textContent = "Can read · " + grantSummary(Access.people(policy, value())); }
       catch (error) { summary.textContent = error.message; }
     }
     content.onchange = updateSummary;
     updateSummary();
-    return { content, value };
+    return { content, value, destination };
   }
 
   const countText = n => n.toLocaleString("en-US");
@@ -901,7 +966,7 @@
         if (change.pathChanged) {
           card.append(node("small", "Folder · " + (view.path(file.folder).map(f => f.name).join(" / ") || "No folder")));
         }
-        card.append(node("small", "Can read after this change · " + grantSummary(plan.policy, file, view)));
+        card.append(node("small", "Can read after this change · " + grantSummary(view.people(file))));
         items.append(card);
       }
       items.scrollTop = 0;
@@ -939,7 +1004,8 @@
       if (next.groups.some(g => g.id !== id && g.name === updated.name)) throw new Error("Choose a different group name.");
       next.groups = [...next.groups.filter(g => g.id !== id), updated];
       reviewAccess(next, (id ? "Update " : "Create ") + updated.name);
-    }, field("Group name", name), node("strong", "Members"), people.list, node("small", verifyKeys));
+    }, field("Group name", name), node("strong", "Members"), people.list,
+      node("small", "Members can see the group name. Only you can see the roster. " + verifyKeys));
     show(id ? "Edit group" : "New group", editor);
     if (id) $("panel-body").append(button("Delete group", () => {
       const next = structuredClone(policy);
@@ -947,6 +1013,104 @@
       for (const grant of [...next.folders, ...next.files]) grant.groups = grant.groups.filter(g => g !== id);
       reviewAccess(next, "Delete " + item.name + " from all files and folders");
     }, "danger"));
+  }
+
+  function publicPicker(current, exclude) {
+    return folderPicker(library.catalog.folders || [], library.publicFolders(), current, exclude);
+  }
+
+  function editPublicFolder(existing) {
+    const lockr = library;
+    const folders = lockr.catalog.folders || [];
+    const folder = existing || { id: Access.id(), parent: folderId };
+    const name = input(60, folder.name);
+    const parent = publicPicker(folder.parent, folder.id);
+    const editor = form(existing ? "Save changes" : "Create public folder", () => {
+      const updated = { id: folder.id, name: name.value.trim(), parent: parent.value || null };
+      if (folders.some(f => f.id !== updated.id && f.name === updated.name && f.parent === updated.parent)) {
+        throw new Error("A public folder with that name already exists here.");
+      }
+      return update(lockr, { folders: [...folders.filter(f => f.id !== updated.id), updated] });
+    }, field("Folder name", name), field("Public parent folder", parent),
+      node("small", "Anyone can see the name and location of this folder."));
+    show(existing ? "Edit public folder" : "New public folder", editor);
+    if (!existing) return;
+    const used = folders.some(f => f.parent === folder.id) || lockr.catalog.files.some(f => f.folder === folder.id);
+    if (used) $("panel-body").append(node("small", "Move the files and subfolders out before deleting this folder."));
+    else $("panel-body").append(button("Delete empty folder", () => {
+      show("Delete public folder?", node("p", folder.name), button("Delete folder", () =>
+        updatePublicLocation(lockr, { folders: folders.filter(f => f.id !== folder.id) }, folder.parent), "danger"));
+    }, "danger"));
+  }
+
+  async function updatePublicLocation(lockr, changes, folder) {
+    const result = await lockr.save({ ...lockr.catalog, ...changes });
+    close();
+    await select("folder", folder, "public");
+    return result;
+  }
+
+  function savePublicFiles(lockr, chosen, destination, name) {
+    if (!chosen.size) throw new Error("Select at least one public file.");
+    const folder = destination.value || null;
+    if (name === undefined && folder === folderId) throw new Error("Choose a different public destination.");
+    const files = lockr.catalog.files.map(entry => {
+      if (entry.envelope || !chosen.has(entry.id)) return entry;
+      return { ...entry, folder, name: name ?? entry.name };
+    });
+    return updatePublicLocation(lockr, { files }, folder);
+  }
+
+  function editPublicFile(lockr, entry) {
+    const destination = publicPicker(entry.folder);
+    const name = input(255, entry.name);
+    const save = () => savePublicFiles(lockr, new Set([entry.id]), destination, name.value.trim());
+    show("Move or rename public file", form("Save changes", save,
+      field("File name", name), field("Public folder", destination),
+      node("small", "This file stays public. To restrict future access, choose Encrypt file instead.")));
+  }
+
+  function movePublicFiles(entries) {
+    const lockr = library;
+    const destination = publicPicker(folderId);
+    const selected = new Set();
+    const search = Object.assign(node("input"), { type: "search", value: $("query").value, placeholder: "Search by name" });
+    const count = node("small");
+    const options = group("choices");
+    const pages = group("");
+    function filtered() {
+      const text = search.value.trim().toLowerCase();
+      return entries.filter(file => file.name.toLowerCase().includes(text));
+    }
+    function draw(page = 0) {
+      const matches = filtered();
+      count.textContent = fileCount(selected.size) + " selected";
+      options.replaceChildren();
+      if (!matches.length) options.append(node("small", "No matches in this folder."));
+      for (const file of matches.slice(page * pageSize, (page + 1) * pageSize)) {
+        const box = Object.assign(node("input"), { type: "checkbox", checked: selected.has(file.id) });
+        box.onchange = () => {
+          if (box.checked) selected.add(file.id);
+          else selected.delete(file.id);
+          count.textContent = fileCount(selected.size) + " selected";
+        };
+        const row = node("label", null, "choice");
+        row.append(box, group("grow", node("strong", file.name), node("small", size(file.size))));
+        options.append(row);
+      }
+      pages.replaceChildren();
+      if (matches.length > pageSize) pages.append(pager(page, pageSize, matches.length, draw));
+    }
+    const all = button("Select all matches", () => {
+      for (const file of filtered()) selected.add(file.id);
+      draw();
+    }, "plain");
+    const clear = button("Clear", () => { selected.clear(); draw(); }, "plain");
+    search.oninput = () => draw();
+    draw();
+    show("Move public files", form("Move selected files", () => savePublicFiles(lockr, selected, destination),
+      field("Files in this folder", search), group("actions", all, clear, count), options, pages,
+      field("Public destination", destination), node("small", "These files stay public.")));
   }
 
   function editFolder(id) {
@@ -963,7 +1127,7 @@
       next.folders = [...next.folders.filter(f => f.id !== id), updated];
       reviewAccess(next, (id ? "Update folder · " : "Create folder · ") + updated.name);
     }, field("Folder name", name), picker.content);
-    show(id ? "Manage folder access" : "New folder", editor);
+    show(id ? "Manage encrypted folder" : "New encrypted folder", editor);
     if (id && !policy.files.some(f => f.folder === id) && !policy.folders.some(f => f.parent === id)) {
       $("panel-body").append(button("Delete empty folder", () => {
         reviewAccess({ ...policy, folders: policy.folders.filter(f => f.id !== id) }, "Delete " + folder.name);
@@ -986,46 +1150,70 @@
     show("Manage file access", editor);
   }
 
+  function chooseUploadFolder() {
+    const lockr = library;
+    const destination = node("select");
+    destination.required = true;
+    const prompt = new Option("Choose a folder", "", true, true);
+    prompt.disabled = true;
+    destination.add(prompt);
+    function add(type, folders, index) {
+      for (const folder of folders) {
+        const path = index.path(folder.id).map(item => item.name).join(" / ");
+        const label = type === "public" ? "Public" : "Encrypted";
+        destination.add(new Option(label + " · " + path, type + ":" + folder.id));
+      }
+    }
+    add("public", lockr.catalog.folders || [], lockr.publicFolders());
+    const content = [];
+    if (lockr.seed) {
+      try {
+        const policy = lockr.policy();
+        add("encrypted", policy.folders, Access.resolve(policy));
+      } catch {
+        content.push(node("p", "Unlock the original file key to upload to encrypted folders.", "note"));
+      }
+    } else {
+      content.push(group("note", node("p", "Unlock your file key to choose encrypted folders."),
+        button(lockr.backup ? "Unlock key" : "Set up encryption", () => unlockKey(chooseUploadFolder))));
+    }
+    if (destination.options.length > 1) {
+      content.unshift(form("Continue", async () => {
+        const [type, id] = destination.value.split(":");
+        if (!id) throw new Error("Choose a folder.");
+        await select("folder", id, type);
+        upload();
+      }, field("Destination", destination)));
+    } else content.unshift(node("p", "Create a folder before uploading a file. Then open it and choose Upload."));
+    content.push(group("actions", button("New public folder", () => editPublicFolder(), "", "plus"),
+      button("New encrypted folder", () => lockr.seed ? editFolder() : unlockKey(() => editFolder()), "", "plus")));
+    show("Choose an upload folder", ...content);
+  }
+
   function upload() {
     const lockr = library;
-    const destination = view === "folder" ? folderId : null;
+    if (view !== "folder" || !folderId) return chooseUploadFolder();
+    const isPublic = folderType === "public";
+    if (!isPublic && !lockr.seed) return unlockKey(upload);
     const file = Object.assign(node("input"), { type: "file", required: true });
-    const access = node("select");
-    if (!destination) access.add(new Option("Encrypted · only me", "self"));
-    access.add(new Option("Encrypted · folder, groups or people", "shared"));
-    if (!destination) access.add(new Option("Public · everyone", "public"));
-    const sharing = group("");
-    let picker;
-    const note = node("small");
-    const enable = button(lockr.backup ? "Unlock key" : "Set up encryption", () => unlockKey(upload), "primary");
-    const fileField = field("File · up to 256 MiB", file);
-    const editor = form("Upload file", async () => {
-      const options = access.value === "shared" ? picker.value() : { folder: null, groups: [], people: [] };
-      if (access.value === "shared" && !options.folder && !options.groups.length && !options.people.length) {
-        throw new Error("Choose a folder, group or reader.");
-      }
-      const recipients = access.value === "public" ? null :
-        options.people.map(author => library.contacts.find(user => user.author === author));
-      const result = await library.upload(file.files[0], recipients, progress, options);
+    const picker = isPublic ? null : grantPicker(lockr.policy(), { folder: folderId, groups: [], people: [] });
+    const destination = isPublic ? publicPicker(folderId) : picker.destination;
+    // Existing listings may be unfiled. A new upload always belongs to a folder.
+    destination.remove(0);
+    destination.required = true;
+    const note = isPublic ? "Anyone can download this file and see its original name." :
+      "Readers inherit folder access. Size, sender and recipient count are public.";
+    const editor = form(isPublic ? "Upload public file" : "Upload encrypted file", async () => {
+      const options = isPublic ? { folder: destination.value } : picker.value();
+      if (!options.folder) throw new Error("Choose a folder.");
+      const recipients = isPublic ? null :
+        options.people.map(author => lockr.contacts.find(user => user.author === author));
+      const result = await lockr.upload(file.files[0], recipients, progress, options);
       close();
-      if (options.folder) select("folder", options.folder);
-      else select("all");
+      await select("folder", options.folder, isPublic ? "public" : "encrypted");
       return result;
-    }, field("Access", access), note, enable, sharing, fileField);
-    access.onchange = () => {
-      const isPublic = access.value === "public";
-      const ready = isPublic || !!library.seed;
-      enable.hidden = ready;
-      fileField.hidden = editor.lastElementChild.hidden = !ready;
-      sharing.hidden = access.value !== "shared" || !ready;
-      if (!sharing.hidden && !picker) {
-        picker = grantPicker(lockr.policy(), { folder: destination, groups: [], people: [] });
-        sharing.append(picker.content);
-      }
-      note.textContent = isPublic ? "Anyone can download this file, including its original name." :
-        "X-Wing encrypts a file key for each reader. Size, sender and recipient count are public.";
-    };
-    access.onchange();
+    }, node("small", note), isPublic ? field("Public folder", destination) : picker.content,
+    field("File · up to 256 MiB", file));
     show("Upload to " + lockrName(lockr), editor);
   }
 
@@ -1073,12 +1261,16 @@
     }, action ? "" : "primary"), button("Share", () => share(lockr, entry)));
     if (lockr.own) {
       const edit = () => editFile(entry);
+      if (!entry.envelope) actions.append(button("Move or rename", () => editPublicFile(lockr, entry)));
       actions.append(button(entry.envelope ? "Manage access" : "Encrypt file", () => lockr.seed ? edit() : unlockKey(edit)),
         button("Remove", () => removeFile(lockr, entry), "danger"));
     }
     show(title, node("p", lockrName(lockr) + " · " + size(entry.size) + (entry.envelope ? " · Encrypted" : " · Public")),
-      node("code", lockr.address), ...(details.path ? [button(details.path.map(f => f.name).join(" / "),
-        () => { close(); select("folder", details.path.at(-1).id); }, "plain", "folder")] : []), content, actions);
+      node("code", lockr.address), ...(details.path?.length ? [button(details.path.map(f => f.name).join(" / "), () => {
+        if (entry.envelope) unlocked.set(entry, details);
+        close();
+        return select("folder", details.path.at(-1).id, entry.envelope ? "encrypted" : "public");
+      }, "plain", "folder")] : []), content, actions);
     if (!entry.envelope && lockr.catalog.comments) showComments(lockr, entry);
   }
 
@@ -1087,12 +1279,7 @@
     const { visible } = Files.commentsFor(lockr, lockr.messages);
     const posts = visible.filter(item => item.file === entry.id);
     for (const item of posts) feedback.append(comment(lockr, item, true));
-    if (!lockr.granted) {
-      feedback.append(button("Load signed comments", async () => {
-        await enableProfiles();
-        await filePanel(library, entry);
-      }));
-    } else if (!posts.length) feedback.append(node("small", "No approved comments yet."));
+    if (!posts.length) feedback.append(node("small", "No approved comments yet."));
     $("panel-body").append(feedback);
     if (!lockr.usingXid) $("panel-body").append(button("Use xID to comment", profile));
     else if (!lockr.catalog.blocked.includes(lockr.profile.author)) $("panel-body").append(commentForm(lockr, entry));
@@ -1103,13 +1290,13 @@
     return form("Submit comment", async () => {
       const value = text.value.trim();
       if (!value) throw new Error("Type a comment first.");
-      const post = await cmd("localProfilePublicPost", {
+      const post = await lockr.publicPost({
         room: Files.COMMENT_ROOM, text: JSON.stringify({ hub: lockr.address, file: entry.id, text: value })
       });
       close();
       await refresh();
       return post.publish.status === "local_only" ? "Comment saved locally. Waiting for peers." : "Submitted for review.";
-    }, field("Public comment", text), node("small", "Your signed comment is public immediately. The Lockr owner chooses which comments appear here."));
+    }, field("Public comment", text), node("small", "Your xID and signed comment are public immediately. The Lockr owner chooses which comments appear here."));
   }
 
   function comment(lockr, item, approved) {
@@ -1128,7 +1315,6 @@
   }
   function moderation(lockr, body) {
     $("actions").replaceChildren(button("Manage Lockr", () => manage(lockr)));
-    if (!lockr.granted) return body.append(button("Load signed comments", enableProfiles, "primary"));
     const { pending, visible } = Files.commentsFor(lockr, library.messages);
     body.append(node("p", "Only approved comments appear on your public files. Blocking an author hides their comments across your Lockr. The underlying signed posts remain public."));
     if (!lockr.catalog.comments) body.append(node("p", "Comments are disabled.", "note"));
@@ -1148,8 +1334,16 @@
   }
 
   async function refresh() {
+    const previous = library.catalog;
     await library.refresh();
-    if (["groups", "moderate"].includes(view) && !library.own) view = "all";
+    if (indexedVisitor(library) && view === "folder" && previous !== library.catalog && folderType) {
+      if (!folderId) return select("folder");
+      const folders = folderType === "public" ? library.catalog.folders : library.seed && library.sharedFolders();
+      if (!folders || !folders.some(folder => folder.id === folderId)) return select("folder");
+      await library.loadFolder(folderId, folderType);
+    }
+    if (view === "moderate" && !library.own) return select("folder");
+    await loadMemberships();
     render();
   }
 
@@ -1160,9 +1354,10 @@
     library = null;
     cmd = host;
     unlocked = new WeakMap();
-    view = "all";
+    view = "folder";
     folderId = null;
-    filePage = 0;
+    folderType = null;
+    filePage = folderPage = 0;
     $("query").value = "";
   }
 
@@ -1195,7 +1390,8 @@
     if (!sites.length) return empty(body, "Create your first Lockr",
       "Each Lockr has its own address, files and sharing settings. Creating one keeps it out of the public index.",
       "Create Lockr", createLockr);
-    $("actions").append(button("Create Lockr", createLockr, "primary", "plus"));
+    $("actions").append(button("Browse folders", browseFolders, "", "folder"),
+      button("Create Lockr", createLockr, "primary", "plus"));
     body.append(node("p", "Only Lockrs you own on this node appear here."));
     const list = group("rows");
     for (const site of sites) {
@@ -1209,6 +1405,66 @@
       });
     }
     body.append(list);
+  }
+
+  function folderResult(item) {
+    const open = async () => {
+      await openSpace(item.address);
+      if (item.id && !library.catalog.folders?.some(f => f.id === item.id)) {
+        throw new Error("That folder changed. Refresh to see the latest folders.");
+      }
+      await select("folder", item.id, item.id ? "public" : null);
+    };
+    const title = button(item.title, open, "row-title");
+    const files = fileCount(item.publicNames.length);
+    const encrypted = item.encrypted ? " · " + countText(item.encrypted) + " encrypted in this Lockr" : "";
+    return group("row", group("tile", icon("folder")), group("grow", title,
+      node("small", item.name + " · " + files + " here" + encrypted),
+      node("code", item.address)), button("Open", open));
+  }
+
+  async function browseFolders() {
+    const sites = await manager.mine();
+    if (!sites?.length) return myLockrs();
+    const body = managerPage("mine", "Browse folders", button("Refresh", browseFolders));
+    const search = input(255);
+    search.type = "search";
+    search.placeholder = "Search Lockrs, public folders and file names";
+    search.setAttribute("aria-label", search.placeholder);
+    const detail = node("small");
+    const bar = node("progress");
+    bar.max = sites.length;
+    bar.setAttribute("aria-label", "Reading local catalogs");
+    const list = group("rows"), controls = group("actions");
+    body.append(node("p", "Open a folder to organize files. Unlock encrypted folders inside their Lockr."),
+      search, detail, bar, list, controls);
+    const index = new OwnedFolders.Collection();
+    let results = [];
+    function draw(page) {
+      const start = page * pageSize;
+      list.replaceChildren(...results.slice(start, start + pageSize).map(folderResult));
+      if (!results.length) list.append(node("p", "No matching folders.", "row"));
+      controls.replaceChildren();
+      if (results.length > pageSize) {
+        controls.append(button("Previous", () => draw(page - 1)),
+          node("small", countText(start + 1) + " to " + countText(start + list.childElementCount) +
+            " of " + countText(results.length) + " folders"), button("Next", () => draw(page + 1)));
+        controls.firstElementChild.disabled = page === 0;
+        controls.lastElementChild.disabled = start + pageSize >= results.length;
+      }
+    }
+    search.oninput = () => { results = index.search(search.value); draw(0); };
+    const active = () => bar.isConnected;
+    const progress = (done, total) => {
+      bar.value = done;
+      detail.textContent = fileCount(index.count) + " across " + done + " of " + total + " Lockrs" +
+        (index.skipped ? " · " + index.skipped + " catalogs unavailable" : "");
+      if (done === total) bar.hidden = true;
+      if (done === total || done === 1 || done % 10 === 0) search.oninput();
+    };
+    void index.scan(manager, sites, active, progress).catch(error => {
+      if (active()) detail.textContent = error.message;
+    });
   }
 
   async function createLockr() {
@@ -1288,7 +1544,7 @@
     $("welcome").hidden = true;
     $("library").hidden = $("toolbar").hidden = false;
     if (Files.fileId.test(linked)) {
-      const file = library.catalog.files.find(entry => entry.id === linked);
+      const file = await library.findFile(linked);
       linked = null;
       if (!file) throw new Error("This file is no longer listed.");
       if (file.envelope && !library.backup) {
@@ -1331,10 +1587,10 @@
     $("connect").disabled = true;
     $("hint").textContent = message;
   }
-  $("query").oninput = () => { filePage = 0; if (library) render(); };
+  $("query").oninput = () => { filePage = folderPage = 0; if (library) render(); };
   $("connect").onclick = () => run(start);
   $("refresh").onclick = () => run(refresh);
-  $("upload").onclick = () => run(library.own ? upload : clone);
+  $("upload").onclick = () => { if (library?.own) void run(upload); };
   $("close").onclick = () => { if (!busy) { close(); status(""); } };
   panel.oncancel = event => { event.preventDefault(); $("close").click(); };
   addEventListener("pagehide", () => { activity?.cancel(); library?.lock(); close(); if (library?.catalog) render(); });

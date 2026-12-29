@@ -37,11 +37,26 @@ const Access = (() => {
 
   function unique(list, pattern) {
     check(Array.isArray(list) && new Set(list).size === list.length, "Invalid or duplicate grant.");
-    for (const item of list) check(matches(pattern, item), "Invalid profile or group ID.");
+    for (const item of list) check(matches(pattern, item), "Invalid signer or group ID.");
   }
 
   function limit(count) {
     check(count <= 7, "Share with at most seven people, including inherited access.");
+  }
+
+  function checkFolderSize(count) {
+    check(count <= 4096, "This folder is full. Choose another folder or create one. Each holds up to 4,096 files.");
+  }
+
+  function checkFolderCounts(items) {
+    if (items.length <= 4096) return;
+    const counts = new Map();
+    for (const item of items) {
+      const folder = item.folder ?? null;
+      const total = (counts.get(folder) || 0) + 1;
+      checkFolderSize(total);
+      counts.set(folder, total);
+    }
   }
 
   // Resolve by ID regardless of display order. One namespace prevents a folder,
@@ -49,7 +64,8 @@ const Access = (() => {
   function index(policy) {
     fields(policy, ["v", "groups", "folders", "files", "pins"]);
     check(policy.v === 1 && record(policy.pins));
-    check(Array.isArray(policy.files) && policy.files.length <= 4096, "Too many file rules.");
+    check(Array.isArray(policy.files) && policy.files.length <= 100000, "Too many file rules.");
+    checkFolderCounts(policy.files);
     const ids = new Set();
     const authors = new Set();
     function collect(items, keys) {
@@ -146,7 +162,7 @@ const Access = (() => {
 
   function validate(policy, ownerAuthor) {
     const { authors } = inspect(policy);
-    check(matches(address, ownerAuthor), "Invalid owner profile.");
+    check(matches(address, ownerAuthor), "Invalid owner signer.");
     check(!authors.has(ownerAuthor), "The owner already has access.");
     check(Object.keys(policy.pins).length === authors.size &&
       [...authors].every(author => Object.hasOwn(policy.pins, author)), "Missing or unused key pin.");
@@ -190,7 +206,7 @@ const Access = (() => {
 
   const people = (policy, grant) => effective(index(policy), grant);
   const path = (policy, folderId) => route(index(policy), folderId);
-  return { empty, id, validLabel, validate, resolve, people, path, changes, pin };
+  return { empty, id, validLabel, checkFolderSize, checkFolderCounts, validate, resolve, people, path, changes, pin };
 })();
 
 if (typeof module !== "undefined") module.exports = Access;

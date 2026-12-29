@@ -5,17 +5,22 @@ const assert = require("node:assert/strict");
 const { createHash } = require("node:crypto");
 const { File } = require("node:buffer");
 const { readFileSync } = require("node:fs");
+const { createContext, runInContext } = require("node:vm");
 const {
   Library, commentsFor, contacts, dismiss, media, parseCatalog, parseLink, COMMENT_ROOM, KEY_ROOM
 } = require("../library.js");
 const cipher = require("../vendor/crypto.js");
 const Access = require("../access.js");
-const template = require("../data-default/catalog.json");
+// Exercise the original single-catalog wire format. Indexed storage has a separate suite.
+const { indexed, pages, ...template } = require("../data-default/catalog.json");
 
-const epix = char => "epix1" + char.repeat(38);
 const { legacy: lockr, hybrid } = require("./lockrs.cjs");
 const parent = "epix1dashanwfts3qcflekhmkvcz66ss4kxz2tr2k6g";
-const [owner, reader, outsider] = [..."qnc"].map(epix);
+const owner = "epix1qyqszqgpqyqszqgpqyqszqgpqyqszqgp8c0t28";
+const reader = "epix1qgpqyqszqgpqyqszqgpqyqszqgpqyqszkufwp3";
+const outsider = "epix1qvpsxqcrqvpsxqcrqvpsxqcrqvpsxqcrhvg0ts";
+const names = new Map([[owner, "owner.epix"], [reader, "alice.epix"], [outsider, "bob.epix"]]);
+const setting = author => "fileKey-" + author;
 const catalogPath = "data/catalog.json";
 const chunk = 1024 * 1024;
 const video = new File([Buffer.alloc(chunk, 99), Buffer.from([1, 2, 3])], "clip.webm", { type: "video/webm" });
@@ -27,8 +32,20 @@ const declaration = bytes => ({
   size: bytes.length, sha512: createHash("sha512").update(bytes).digest("hex").slice(0, 64)
 });
 
-// Keep accepted hashes separate from disk bytes. The stock node returns verified
-// local profile posts, and each profile has its own private user settings.
+function selectXid(site, author) {
+  const name = names.get(author);
+  site.auth_address = author;
+  site.xid_directory = name ?? null;
+  site.cert_user_id = name ? name.replace(".epix", "@xid.epix") : null;
+}
+
+function verified(author, own = false) {
+  const name = names.get(author);
+  return { author, display_name: name, own, xid: { name, status: "verified" } };
+}
+
+// Keep signed catalog hashes separate from draft bytes. Each node has its
+// own private settings and reads the same public xID announcements.
 function fixture(address = lockr, source = parent) {
   const files = new Map([[catalogPath, Buffer.from(JSON.stringify(template))]]);
   const messages = [];
@@ -45,12 +62,36 @@ function fixture(address = lockr, source = parent) {
   }
   sign();
 
-  function client(author, granted = true) {
+  const identity = {
+    async read(cmd, target, site) {
+      assert.equal(target, address);
+      assert.equal(site.content.address, target);
+      return {
+        profiles: [...names.keys()]
+          .filter(id => id === site.auth_address || messages.some(post => post.author === id))
+          .map(id => verified(id, id === site.auth_address)),
+        public_messages: messages.map(post => ({ ...post, own: post.author === site.auth_address })),
+        truncated: false
+      };
+    },
+    async post(cmd, target, site, { room, text }) {
+      assert.equal(target, address);
+      const author = site.auth_address;
+      assert.ok(names.has(author));
+      assert.equal(site.xid_directory, names.get(author));
+      messages.push({ room, text, author, display_name: names.get(author), sent_at: Date.now(),
+        id: messages.length.toString(16).padStart(64, "0") });
+      return { publish: { status: "local_only" } };
+    }
+  };
+
+  function client(author, linked = true) {
     const own = author === owner;
     const site = {
       address: "alias.epix", content: { address, cloned_from: source },
-      settings: { own, permissions: granted ? ["LOCAL_PROFILE"] : [] }, privatekey: own
+      settings: { own, permissions: [] }, privatekey: own
     };
+    selectXid(site, linked ? author : null);
     let settings = { theme: "dark" };
     const calls = [];
     function command(cmd, args) {
@@ -75,21 +116,14 @@ function fixture(address = lockr, source = parent) {
         case "sitePublish": return "ok";
         case "userGetSettings": return structuredClone(settings);
         case "userSetSettings": settings = structuredClone(args.settings); return "ok";
-        case "localProfileList": return {
-          profiles: [owner, reader, outsider].map(id => ({ author: id, display_name: "Alex", own: id === author })),
-          public_messages: messages.map(post => ({ ...post, own: post.author === author }))
-        };
-        case "localProfilePublicPost":
-          messages.push({ ...args, author, display_name: "Alex", sent_at: Date.now(),
-            id: messages.length.toString(16).padStart(64, "0") });
-          return { publish: { status: "local_only" } };
         default: throw new Error("Unexpected command " + cmd);
       }
     }
-    const library = new Library((cmd, args) => Promise.resolve().then(() => command(cmd, args)));
+    const dispatch = (cmd, args) => Promise.resolve().then(() => command(cmd, args));
+    const library = new Library(dispatch, identity);
     return { library, site, calls, get settings() { return settings; } };
   }
-  return { files, root, messages, sign, client };
+  return { files, root, messages, sign, client, identity };
 }
 
 async function sharingFixture() {
@@ -98,7 +132,7 @@ async function sharingFixture() {
   const alice = state.client(reader).library;
   const bob = state.client(outsider).library;
   // Backup and passphrase handling have separate tests. Start with three
-  // unlocked profiles and announce real keys through the profile API.
+  // unlocked xIDs and announce real keys through the identity adapter.
   for (const library of [alice, bob, sender.library]) {
     await library.refresh();
     library.seed = cipher.newSeed();
@@ -288,7 +322,8 @@ test("public video uploads in bounded chunks, opens in a separate client and can
     ["siteSign", { inner_path: "content.json", privatekey: "stored", keep_missing: true }]
   ]);
   assert.deepEqual(calls.at(-1), ["sitePublish", { inner_path: "content.json", sign: false }]);
-  assert.ok(!calls.some(([cmd]) => cmd === "localProfileList" || cmd === "fileNeed"));
+  assert.equal(library.usingXid, false);
+  assert.ok(!calls.some(([cmd]) => ["userGetSettings", "userSetSettings", "fileNeed"].includes(cmd)));
 
   const guest = client(reader, false);
   await guest.library.refresh();
@@ -315,9 +350,11 @@ test("only the selected reader and sender open encrypted video, including after 
     assert.match(await library.createKey(password), /locally/);
   }
   const selected = sender.library.contacts.find(c => c.author === reader);
-  assert.equal(selected.fingerprint, recipient.settings.fileKey.fingerprint);
+  assert.equal(selected.fingerprint, recipient.settings[setting(reader)].fingerprint);
+  assert.equal(recipient.settings[setting(reader)].scope, JSON.stringify(["epix-files/1", lockr, reader]));
   await sender.library.upload(video, [selected], noop);
   const [entry] = sender.library.catalog.files;
+  assert.equal(entry.envelope.author, owner);
   assert.equal(entry.envelope.boxes.length, 2);
   assert.equal(files.get(pathFor(entry)).length, chunk + cipher.OVERHEAD);
   assert.equal(files.get(pathFor(entry, 1)).length, 3 + cipher.OVERHEAD);
@@ -332,15 +369,15 @@ test("only the selected reader and sender open encrypted video, including after 
   await other.library.refresh();
   await assert.rejects(other.library.download(other.library.catalog.files[0], noop), /not shared/);
   assert.ok(!other.calls.some(([cmd]) => cmd === "optionalFileInfo"));
-  const backup = structuredClone(recipient.settings.fileKey);
+  const backup = structuredClone(recipient.settings[setting(reader)]);
   assert.equal(recipient.settings.theme, "dark");
   for (const secret of [recipient.library.seed, password]) {
     assert.ok(!JSON.stringify([recipient.settings, messages]).includes(secret));
   }
   recipient.library.lock();
   assert.throws(() => recipient.library.details(entry), /Unlock/);
-  await assert.rejects(other.library.unlock(password, backup), /another Lockr or profile/);
-  await assert.rejects(recipient.library.unlock(password, { ...backup, scope: parent }), /another Lockr or profile/);
+  await assert.rejects(other.library.unlock(password, backup), /another Lockr or identity/);
+  await assert.rejects(recipient.library.unlock(password, { ...backup, scope: parent }), /another Lockr or identity/);
   const restored = client(reader).library;
   await restored.refresh();
   await assert.rejects(restored.createKey(password), /Restore/);
@@ -363,16 +400,16 @@ test("only the selected reader and sender open encrypted video, including after 
   assert.equal(await (await sender.library.download(selfOnly, noop)).text(), await note.text());
 });
 
-test("contacts require an unambiguous key announcement by the verified profile", () => {
+test("contacts require an unambiguous key announcement by the verified xID signer", () => {
   const key = cipher.publicKey(cipher.newSeed());
   const second = cipher.publicKey(cipher.newSeed());
-  const profiles = [owner, reader, outsider].map(author => ({ author, display_name: "Alex", own: author === owner }));
+  const profiles = [verified(owner, true), verified(reader), verified(outsider)];
   const announcement = { author: reader, text: key, room: KEY_ROOM };
   const messages = [announcement, { ...announcement }, { ...announcement, author: owner },
     { ...announcement, author: parent }, { ...announcement, room: COMMENT_ROOM, text: second },
     { ...announcement, author: outsider, text: JSON.stringify({ author: reader, key }) }];
   assert.deepEqual(contacts(profiles, messages), [
-    { author: reader, key, display_name: "Alex", fingerprint: cipher.fingerprint(key) }
+    { author: reader, key, display_name: "alice.epix (verified)", fingerprint: cipher.fingerprint(key) }
   ]);
   assert.deepEqual(contacts(profiles, [...messages, { ...announcement, text: second }]), []);
 });
@@ -391,10 +428,12 @@ test("locked, stale or fabricated recipient choices never fall back to a public 
   for (const recipients of [undefined, [stale], [{ ...contact }], [contact, contact], new Array(8).fill(contact)]) {
     await assert.rejects(library.upload(note, recipients, noop));
   }
-  site.settings.permissions = [];
+  selectXid(site, null);
   await library.refresh();
   assert.equal(library.seed, null);
-  assert.deepEqual(library.contacts, []);
+  assert.equal(library.usingXid, false);
+  assert.equal(library.backup, null);
+  assert.deepEqual(library.announcements, []);
   await assert.rejects(library.upload(note, [contact], noop), /Unlock/);
   assert.ok(!calls.some(([cmd]) => cmd === "fileWrite" || cmd === "siteSign"));
 });
@@ -423,6 +462,20 @@ test("the cloneable starter uses Epix Lockr in the dashboard and browser tab", (
   assert.equal(manifest.cloneable, true);
   assert.equal(manifest.title, "Epix Lockr");
   assert.ok(page.includes(`<title>${manifest.title}</title>`));
+});
+
+test("the browser loads the xID adapter before the library without CommonJS globals", () => {
+  const page = readFileSync(require.resolve("../index.html"), "utf8");
+  const browser = createContext({ FileCrypto: cipher, Access, TextEncoder, TextDecoder });
+  for (const [, name] of page.matchAll(/<script defer src="(identity|public-folders|folder-store|folder-shares|library)\.js">/g)) {
+    const filename = require.resolve("../" + name + ".js");
+    runInContext(readFileSync(filename, "utf8"), browser, { filename });
+  }
+  const adapter = runInContext("LockrIdentity", browser);
+  const library = runInContext("new Files.Library(() => {})", browser);
+  assert.equal(library.identity, adapter);
+  assert.equal(typeof adapter.read, "function");
+  assert.equal(typeof adapter.post, "function");
 });
 
 test("visitors can clone the canonical xite, and edits recheck ownership and the stored key", async () => {
@@ -496,7 +549,7 @@ test("range reads fetch only requested chunks, reuse overlaps and wipe the bound
   const handle = library.openReader(entry);
   assert.equal(handle.size, file.size);
   await library.refresh();
-  assert.equal(handle.signal.aborted, false, "a public reader survives an unchanged refresh without a profile");
+  assert.equal(handle.signal.aborted, false, "a public reader survives an unchanged refresh without an xID");
   calls.length = 0;
   for (const range of [[-1, 1], [0, 0], [1, 0], [0.5, 1], [0, Number.NaN], [0, chunk + 1], [file.size - 1, file.size + 1]]) {
     await assert.rejects(handle.read(...range), /range/);
@@ -601,7 +654,7 @@ test("signing and refreshing a revoked grant invalidate open ranges, including c
   assert.throws(() => alice.openReader(alice.catalog.files[0]), /not shared/);
 });
 
-test("changing the active profile closes an encrypted reader even when the catalog is unchanged", async () => {
+test("switching the selected xID closes an encrypted reader even when the catalog is unchanged", async () => {
   const { library, alice, client } = await sharingFixture();
   await library.upload(note, [library.contacts.find(contact => contact.author === reader)], noop);
   await alice.refresh();
@@ -688,7 +741,7 @@ test("legacy and hybrid Lockrs preserve links, clone destinations and source add
     const links = [{ name: "Another Lockr", address: other }];
     await library.save({ ...template, links });
     await library.refresh();
-    assert.deepEqual(library.catalog.links, links);
+    assert.equal(Object.hasOwn(library.catalog, "links"), false);
     const file = "ab".repeat(16);
     assert.deepEqual(parseLink(address), { address, file: null });
     assert.deepEqual(parseLink("epix://" + address + "/?file=" + file), { address, file });
@@ -707,7 +760,7 @@ test("links, catalogs and clone results reject invalid checksums, encodings and 
   ]) {
     assert.throws(() => parseLink(value));
     assert.throws(() => parseLink("epix://" + value + "/"));
-    assert.throws(() => parseCatalog(JSON.stringify({ ...template, links: [{ name: "Lockr", address: value }] }), lockr));
+    assert.ok(!Object.hasOwn(parseCatalog(JSON.stringify({ ...template, links: [{ address: value }] }), lockr), "links"));
     await assert.rejects(new Library(() => Promise.resolve({ address: value })).clone(), /cancelled/);
   }
   assert.throws(() => parseCatalog(JSON.stringify({ ...template, blocked: [hybrid] }), lockr));
@@ -750,25 +803,27 @@ test("approval binds the full verified comment and ignores private files, other 
   }
 });
 
-test("names from other profiles cannot carry direction overrides into contact or comment labels", () => {
+test("untrusted names cannot carry direction overrides into contact or comment labels", () => {
   const key = cipher.publicKey(cipher.newSeed());
   const file = "a".repeat(32);
   const source = { own: true, address: lockr, catalog: { ...template, files: [{ id: file }] } };
   const text = JSON.stringify({ hub: lockr, file, text: "Nice clip" });
   for (const name of ["Lockr owner\u202e", "\u2066Alex", "Alex\nOwner", "x".repeat(81), "", 7]) {
-    const profiles = [{ author: reader, display_name: name, own: false }];
-    const [contact] = contacts(profiles, [{ author: reader, room: KEY_ROOM, text: key }]);
-    assert.equal(contact.display_name, "Unnamed profile");
+    const messages = [{ author: reader, room: KEY_ROOM, text: key }];
+    const profile = { ...verified(reader), display_name: name };
+    assert.equal(contacts([profile], messages)[0].display_name, "alice.epix (verified)");
+    profile.xid.name = typeof name === "string" ? name + ".epix" : name;
+    assert.deepEqual(contacts([profile], messages), []);
     const post = { id: "c".repeat(64), author: reader, room: COMMENT_ROOM, display_name: name, sent_at: 1, text };
     const [shown] = commentsFor(source, [post]).pending;
-    assert.equal(shown.display_name, "Unnamed profile");
+    assert.equal(shown.display_name, "Unknown identity");
     // Approval still binds the signed name, not the label shown in its place.
     const approved = { ...source, catalog: { ...source.catalog, approved: [shown.digest] } };
     assert.equal(commentsFor(approved, [post]).visible.length, 1);
     assert.equal(commentsFor(approved, [{ ...post, display_name: "Alex" }]).visible.length, 0);
   }
-  const profiles = [{ author: reader, display_name: "אלכס Alex", own: false }];
-  assert.equal(contacts(profiles, [{ author: reader, room: KEY_ROOM, text: key }])[0].display_name, "אלכס Alex");
+  const post = { id: "c".repeat(64), author: reader, room: COMMENT_ROOM, display_name: "אלכס Alex", sent_at: 1, text };
+  assert.equal(commentsFor(source, [post]).pending[0].display_name, "אלכס Alex");
 });
 
 test("a full dismissal list drops its oldest entry and never blocks moderation", async () => {
@@ -992,46 +1047,193 @@ test("cancelling after the last key update still prevents saving the catalog", a
   assert.ok(!calls.some(([command]) => ["fileWrite", "fileDelete", "siteSign", "sitePublish"].includes(command)));
 });
 
-test("a signed xID must match both the current name and signer, switching accounts locks the key", async () => {
-  const { library, site } = fixture().client(owner);
-  site.xid_directory = "alice.epix";
-  site.auth_address = reader;
-  const command = library.cmd;
-  const linked = { name: "alice.epix", status: "verified" };
-  library.cmd = async (...args) => {
-    const value = await command(...args);
-    if (args[0] === "localProfileList") {
-      value.profiles[0].xid = linked;
-      value.profiles[0].signed_profile = { xid: { author: reader } };
-    }
-    return value;
-  };
+test("a verified xID must match the current name and signer before key access", async () => {
+  const { client, identity } = fixture();
+  const { library, site, calls } = client(owner);
+  const account = verified(owner, true);
+  identity.read = async () => ({ profiles: [account], public_messages: [], truncated: false });
   await library.refresh();
   assert.equal(library.usingXid, true);
-  library.seed = new Uint8Array(32);
+  library.seed = cipher.newSeed();
   library.activeAuthor = owner;
+  calls.length = 0;
   site.auth_address = outsider;
   await library.refresh();
   assert.equal(library.usingXid, false);
   assert.equal(library.seed, null);
-  site.auth_address = reader;
-  site.xid_directory = "carol.epix";
+  site.auth_address = owner;
+  site.xid_directory = names.get(reader);
   await library.refresh();
   assert.equal(library.usingXid, false);
-  site.xid_directory = "alice.epix";
-  linked.status = "revoked";
+  site.xid_directory = names.get(owner);
+  account.own = false;
   await library.refresh();
   assert.equal(library.usingXid, false);
+  account.own = true;
+  account.xid.status = "revoked";
+  await library.refresh();
+  assert.equal(library.usingXid, false);
+  assert.throws(() => library.scope, /verified xID/);
+  assert.ok(!calls.some(([cmd]) => cmd === "userGetSettings"));
 });
 
-test("a display name alone never identifies a verified xID or revives a revoked contact", () => {
+test("an xID change during key creation prevents a save or announcement", async () => {
+  const { client, messages } = fixture();
+  const { library, site, calls } = client(reader);
+  await library.refresh();
+  const pending = library.createKey(password);
+  selectXid(site, outsider);
+  await assert.rejects(pending, /xID changed/);
+  assert.equal(library.seed, null);
+  assert.deepEqual(messages, []);
+  assert.ok(!calls.some(([cmd]) => cmd === "userSetSettings"));
+});
+
+test("two xIDs on one node keep separate key backups and preserve previous settings", async () => {
+  const node = fixture().client(reader);
+  const { library, site, calls } = node;
+  const previous = { scope: "legacy", locked: { data: "saved" } };
+  node.settings.fileKey = structuredClone(previous);
+  await library.refresh();
+  assert.equal(library.backup, null);
+  await library.createKey(password);
+  const first = structuredClone(node.settings[setting(reader)]);
+  selectXid(site, outsider);
+  await library.refresh();
+  assert.equal(library.backup, null);
+  assert.equal(library.seed, null);
+  await assert.rejects(library.unlock(password, first), /another Lockr or identity/);
+  await library.createKey(password);
+  assert.notEqual(node.settings[setting(outsider)].fingerprint, first.fingerprint);
+  assert.deepEqual(node.settings[setting(reader)], first);
+  assert.deepEqual(node.settings.fileKey, previous);
+  selectXid(site, reader);
+  await library.refresh();
+  assert.deepEqual(library.backup, first);
+  await library.unlock(password);
+  assert.equal(library.activeAuthor, reader);
+  calls.length = 0;
+  site.keyAccess = false;
+  await library.refresh();
+  assert.equal(library.usingXid, true);
+  assert.equal(library.seed, null);
+  assert.equal(library.backup, null);
+  await assert.rejects(library.unlock(password, first), /verified xID/);
+  assert.ok(!calls.some(([cmd]) => ["userGetSettings", "userSetSettings"].includes(cmd)));
+});
+
+test("a display name alone never identifies an xID or revives a revoked contact", () => {
   const key = cipher.publicKey(cipher.newSeed());
   const profile = { author: reader, display_name: "alice.epix", own: false };
   const messages = [{ author: reader, room: KEY_ROOM, text: key }];
   const readers = () => contacts([profile], messages);
-  assert.equal(readers()[0].display_name, "alice.epix (unverified)");
+  assert.deepEqual(readers(), []);
   profile.xid = { name: "carol.epix", status: "verified" };
   assert.equal(readers()[0].display_name, "carol.epix (verified)");
-  profile.xid.status = "revoked";
-  assert.deepEqual(readers(), []);
+  for (const status of ["unknown", "stale", "revoked"]) {
+    profile.xid.status = status;
+    assert.deepEqual(readers(), []);
+  }
+});
+
+test("group notices reveal only the unlocked reader's group names, including groups without files", async () => {
+  const { library, alice, bob } = await sharingFixture();
+  const policy = library.policy();
+  policy.groups.push(
+    { id: Access.id(), name: "Private group", members: [reader, outsider] },
+    { id: Access.id(), name: "Solo team", members: [reader] },
+    { id: Access.id(), name: "Owners draft", members: [] }
+  );
+  const mine = async client => {
+    await client.refresh();
+    return client.catalog.memberships.map(m => client.membershipName(m)).filter(Boolean).sort();
+  };
+  await library.applyAccess(library.previewAccess(policy));
+  assert.deepEqual(library.policy().groups, policy.groups);
+  for (const value of [reader, outsider, ...policy.groups.flatMap(g => [g.id, g.name])]) {
+    assert.ok(!library.raw.includes(value));
+  }
+  assert.deepEqual(await mine(alice), ["Private group", "Solo team"]);
+  assert.deepEqual(await mine(bob), ["Private group"]);
+  assert.throws(() => bob.ownerAccess(), /owner/);
+  const old = library.catalog.memberships;
+  assert.equal(new Set(old).size, 3);
+  assert.ok(old.every(notice => notice.length === cipher.MEMBERSHIP_SIZE));
+  await library.upload(note, [], noop, { groups: [policy.groups[0].id] });
+  const update = library.policy();
+  update.groups[0].members = [reader];
+  update.groups[1].name = "New name";
+  await library.applyAccess(library.previewAccess(update));
+  assert.deepEqual(await mine(alice), ["New name", "Private group"]);
+  assert.deepEqual(await mine(bob), []);
+  assert.throws(() => bob.details(bob.catalog.files[0]), /not shared/);
+  assert.equal(alice.details(alice.catalog.files[0]).name, note.name);
+  alice.lock();
+  assert.throws(() => alice.membershipName(old[0]), /Unlock/);
+  const remove = library.policy();
+  remove.groups.splice(1, 1);
+  await library.applyAccess(library.previewAccess(remove));
+  assert.deepEqual(library.catalog.memberships.length, 1);
+  assert.deepEqual(await mine(bob), []);
+});
+
+test("removing a member from an empty group works when another reader's key is offline", async () => {
+  const { library, messages, alice, bob } = await sharingFixture();
+  const policy = library.policy();
+  policy.groups.push({ id: Access.id(), name: "Invites", members: [reader, outsider] });
+  await library.applyAccess(library.previewAccess(policy));
+  messages.length = 0;
+  await library.refresh();
+  const update = library.policy();
+  update.groups[0].members = [reader];
+  await library.applyAccess(library.previewAccess(update));
+  assert.equal(library.catalog.memberships.length, 1);
+  assert.equal(alice.membershipName(library.catalog.memberships[0]), "Invites");
+  assert.equal(bob.membershipName(library.catalog.memberships[0]), null);
+});
+
+test("public folder paths need no key, moves leave chunks intact and encryption removes the public path", async () => {
+  const { client, files } = fixture();
+  const { library, calls } = client(owner);
+  const anonymous = client(reader, false).library;
+  await library.refresh();
+  const parent = { id: Access.id(), name: "Downloads", parent: null };
+  const child = { id: Access.id(), name: "April", parent: parent.id };
+  await library.save({ ...library.catalog, folders: [parent, child] });
+  await library.upload(note, null, noop, { folder: parent.id });
+  const [file] = library.catalog.files;
+  const bytes = Buffer.from(files.get(pathFor(file)));
+  const start = calls.length;
+  await library.save({ ...library.catalog, files: [{ ...file, folder: child.id }] });
+  assert.deepEqual(files.get(pathFor(file)), bytes);
+  assert.ok(!calls.slice(start).some(([cmd, args]) => cmd === "fileWrite" && args[0] !== catalogPath));
+  await anonymous.refresh();
+  assert.equal(anonymous.usingXid, false);
+  assert.deepEqual(anonymous.details(anonymous.catalog.files[0]).path.map(f => f.name), ["Downloads", "April"]);
+  assert.equal(await (await anonymous.download(anonymous.catalog.files[0], noop)).text(), await note.text());
+  await assert.rejects(library.upload(note, null, noop, { folder: Access.id() }), /Unknown public folder/);
+  await assert.rejects(library.save({ ...library.catalog, folders: [parent] }), /Unknown public folder/);
+  library.seed = cipher.newSeed();
+  library.activeAuthor = owner;
+  const next = library.policy();
+  const folder = Access.id();
+  next.folders.push({ id: folder, name: "Encrypted folder", groups: [], people: [], parent: null });
+  next.files.push({ id: file.id, folder, groups: [], people: [] });
+  await library.applyAccess(library.previewAccess(next));
+  const [encrypted] = library.catalog.files;
+  assert.equal(encrypted.id, file.id);
+  assert.equal(encrypted.folder, undefined);
+  assert.deepEqual(library.details(encrypted).path, [{ id: folder, name: "Encrypted folder" }]);
+  assert.ok(!library.raw.includes("Encrypted folder") && !library.raw.includes(note.name));
+  assert.ok(!files.has(pathFor(file)));
+  await anonymous.refresh();
+  assert.throws(() => anonymous.details(anonymous.catalog.files[0]), /Unlock/);
+});
+
+test("personal Lockrs have no directory or cloning controls and the manager retains creation and discovery", () => {
+  const app = readFileSync(require.resolve("../app.js"), "utf8");
+  assert.doesNotMatch(app, /Recommendations|Add Lockr|Unlist|Cloned from|Clone this Lockr|Clone to get started|"Clone"/);
+  assert.match(app, /button\("Create Lockr", createLockr/);
+  assert.match(app, /button\("Explore Lockrs", explore/);
+  assert.equal(Object.hasOwn(template, "links"), false);
 });

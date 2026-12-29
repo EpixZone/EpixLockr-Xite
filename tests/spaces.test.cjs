@@ -22,7 +22,8 @@ function personal(address) {
   return {
     address, privatekey: true,
     content: { address, merged_type: "EpixLockr", cloned_from: main },
-    settings: { serving: true, own: true, permissions: ["LOCAL_PROFILE"] }
+    auth_address: legacy, xid_directory: "owner.epix",
+    settings: { serving: true, own: true, permissions: [] }
   };
 }
 
@@ -33,7 +34,7 @@ function fixture() {
   const files = {};
   const settings = new Map();
 
-  function profile({ address, action, params }) {
+  function setting({ address, action, params }) {
     if (action === "status") return { granted: false };
     if (action === "request") return { granted: true };
     if (action === "getSetting") return { value: settings.get(address) };
@@ -55,7 +56,7 @@ function fixture() {
         };
         return "ok";
       case "fileGet": return files[params[0]];
-      case "mergerProfile": return profile(params);
+      case "mergerSetting": return setting(params);
       default: return "ok";
     }
   }
@@ -143,32 +144,47 @@ test("switching Lockrs keeps each file operation and signature bound to its orig
   ]);
 });
 
-test("xID selection, profile consent and the file key apply only to the selected Lockr", async () => {
-  const { manager, calls, paramsFor } = fixture();
+test("only the selected signer’s backup is requested from the personal Lockr", async () => {
+  const { manager, paramsFor } = fixture();
   const run = manager.forOwner(await manager.create());
-  const info = await run("siteInfo");
-  assert.deepEqual(info.settings.permissions, []);
-  const start = calls.length;
+  assert.equal((await run("siteInfo")).keyAccess, false);
   const fileKey = { scope: hybrid, locked: { data: "test" } };
-  const post = { room: "files", text: "hello" };
-  await run("wrapperPermissionAdd", ["LOCAL_PROFILE"]);
-  await run("localProfileUseXid", { xid: "owner.epix" });
-  await assert.rejects(run("localProfileCreate", { display_name: "Anonymous" }));
-  await run("localProfileList");
-  await run("localProfilePublicPost", post);
-  await run("userSetSettings", { settings: { fileKey, unrelated: true } });
-  assert.deepEqual(await run("userGetSettings"), { fileKey });
-  assert.ok(calls.slice(start).every(([name]) => name === "mergerProfile"));
   const key = "fileKey";
-  assert.deepEqual(paramsFor("mergerProfile"), [
+  const scoped = key + "-" + legacy;
+  await run("requestKeyAccess");
+  await assert.rejects(run("userSetSettings", { settings: { fileKey } }));
+  await run("userSetSettings", { settings: { [scoped]: fileKey, unrelated: true } });
+  assert.deepEqual(await run("userGetSettings"), { [scoped]: fileKey });
+  assert.deepEqual(paramsFor("mergerSetting"), [
     { address: hybrid, action: "status", params: { key } },
     { address: hybrid, action: "request", params: { key } },
-    { address: hybrid, action: "localProfileUseXid", params: { xid: "owner.epix" } },
-    { address: hybrid, action: "localProfileList", params: {} },
-    { address: hybrid, action: "localProfilePublicPost", params: post },
     { address: hybrid, action: "createSetting", params: { key, value: fileKey } },
     { address: hybrid, action: "getSetting", params: { key } }
   ]);
+});
+
+test("xID signatures use the selected signer and user documents stay on the personal Lockr", async () => {
+  const { manager, paramsFor } = fixture();
+  const run = manager.forOwner(await manager.create());
+  await run("siteInfo");
+  const prefix = "merged-EpixLockr/" + hybrid + "/";
+  const path = "data/users/owner.epix/";
+  const inner_path = path + "content.json";
+  await run("dirList", { inner_path: "data/users", stats: true });
+  await run("fileRules", [inner_path]);
+  await run("ecdsaSign", ["message"]);
+  await run("fileWrite", [path + "data.json", "e30="]);
+  await run("siteSign", { inner_path, privatekey: null });
+  await run("sitePublish", { inner_path, sign: false });
+  await assert.rejects(run("siteSign", { inner_path, privatekey: "stored" }));
+  await assert.rejects(run("fileWrite", ["data/users/other.epix/data.json", "e30="]));
+  await assert.rejects(run("fileWrite", [path + "../data.json", "e30="]));
+  assert.deepEqual(paramsFor("dirList"), [{ inner_path: prefix + "data/users", stats: true }]);
+  assert.deepEqual(paramsFor("fileRules"), [[prefix + inner_path]]);
+  assert.deepEqual(paramsFor("fileWrite"), [[prefix + path + "data.json", "e30="]]);
+  assert.deepEqual(paramsFor("siteSign"), [{ inner_path: prefix + inner_path, privatekey: null }]);
+  assert.deepEqual(paramsFor("ecdsaSign"), [["message"]]);
+  assert.deepEqual(paramsFor("mergerSetting").map(x => x.action), ["status"]);
 });
 
 test("an existing index permission does not cause a download on refresh", async () => {

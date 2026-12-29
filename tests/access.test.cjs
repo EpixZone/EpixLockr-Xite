@@ -108,8 +108,10 @@ test("a batch resolves 4096 rules without scanning the policy for each file", ()
     assert.deepEqual(change, { id: hex(10 + i * 2), added: [eva], removed: [alice], pathChanged: false });
   }
   files.push(rule(hex(5000), null));
-  assert.throws(() => Access.validate(policy, owner), /Too many/);
-  assert.throws(() => Access.resolve(policy), /Too many/);
+  assert.equal(Access.validate(policy, owner), policy);
+  for (let i = 0; i < 2048; i++) files.push(rule(hex(5001 + i), null));
+  assert.throws(() => Access.validate(policy, owner), /4,096/);
+  assert.throws(() => Access.resolve(policy), /4,096/);
 });
 
 test("pinning prunes obsolete contacts, preserves offline keys and rejects substitution", () => {
