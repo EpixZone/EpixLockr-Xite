@@ -814,8 +814,9 @@
     const folder = mode === "folder";
     const index = Access.resolve(policy);
     const location = folder ? "parent" : "folder";
+    const excludeFolder = folder ? rule.id : null;
     const destination = mode === "upload" ? null :
-      folderPicker(policy.folders, index, rule[location], folder ? rule.id : null);
+      folderPicker(policy.folders, index, rule[location], excludeFolder);
     const people = peoplePicker(rule.people);
     const grants = RecipientPicker.grants(policy.groups, rule, readerName);
     const parentInfo = node("small");
