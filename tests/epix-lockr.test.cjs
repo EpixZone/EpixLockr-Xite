@@ -670,16 +670,18 @@ test("switching the selected xID closes an encrypted reader even when the catalo
   await assert.rejects(handle.read(0, 1), { name: "AbortError" });
 });
 
-test("legacy generic audio and PDF metadata use safe extensions and never infer active formats", async () => {
+test("legacy generic files use media and ZIP extensions without inferring active formats", async () => {
   const generic = "application/octet-stream";
   for (const [extension, type] of Object.entries({
     MP3: "audio/mpeg", m4a: "audio/mp4", ogg: "audio/ogg", wav: "audio/wav",
     flac: "audio/flac", weba: "audio/webm", aac: "audio/aac", PDF: "application/pdf",
-    mp4: "video/mp4", jpg: "image/jpeg"
+    mp4: "video/mp4", jpg: "image/jpeg", ZIP: "application/zip"
   })) {
     assert.equal(media(type), type);
     assert.equal(media(generic, "file." + extension), type);
   }
+  assert.equal(media("application/x-zip-compressed"), "application/zip");
+  assert.equal(media("application/x-zip"), "application/zip");
   assert.equal(media("audio/x-wav"), "audio/wav");
   assert.equal(media("audio/webm", "song.webm"), "audio/webm");
   assert.equal(media("image/svg+xml", "script.jpg"), generic);
@@ -1230,12 +1232,13 @@ test("public folder paths need no key, moves leave chunks intact and encryption 
   assert.throws(() => anonymous.details(anonymous.catalog.files[0]), /Unlock/);
 });
 
-async function uploadView(library, bindFilePicker) {
+async function libraryView(library, bindFilePicker) {
   const buttons = new Map();
   const elements = Object.create(null);
   function element(tag) {
     return {
-      tag, children: [], value: "", parentElement: {}, setAttribute: noop,
+      tag, children: [], value: "", parentElement: {}, isConnected: true,
+      setAttribute(name, value) { this[name] = String(value); },
       showModal() { this.open = true; },
       close() { this.open = false; },
       replaceChildren(...items) { this.children = items; },
@@ -1254,7 +1257,7 @@ async function uploadView(library, bindFilePicker) {
   const host = (cmd, params) => cmd === "xitePrerequisite" ? { address: params.address, status: "ready" } : {};
   host.bindFilePicker = bindFilePicker;
   const browser = createContext({
-    Access, document, setTimeout, clearTimeout, URL, URLSearchParams, location: {}, window: {}, addEventListener: noop,
+    Access, document, performance, setTimeout, clearTimeout, URL, URLSearchParams, location: {}, window: {}, addEventListener: noop,
     FilePreview: { close: noop }, LockrIdentity: require("../identity.js"),
     Files: { ...require("../library.js"), Library: function () { return library; } },
     requireXid: require("../frame.js").requireXid,
@@ -1266,12 +1269,143 @@ async function uploadView(library, bindFilePicker) {
   return { buttons, elements };
 }
 
+function controls(node) {
+  return node.hidden ? [] : [node, ...node.children.flatMap(controls)];
+}
+
+function rowNames(body) {
+  return controls(body).filter(node => node.className === "row-title")
+    .map(button => button.children.find(child => child.tag === "span").textContent);
+}
+
+test("All files pages 100,000 entries across folders without rescanning names on each turn", async () => {
+  const folders = Array.from({ length: 25 }, (_, i) => ({ id: Access.id(), name: "Photos " + i, parent: null }));
+  const files = Array.from({ length: 100_000 }, (_, i) => ({
+    id: i.toString(16).padStart(32, "0"), folder: folders[Math.floor(i / 4000)].id,
+    name: "Photo " + i + ".png", type: "image/png", size: 10, created: i
+  }));
+  // A file far from the tested pages should stay untouched when paging.
+  let reads = 0;
+  const middle = files[50_000];
+  files[50_000] = { ...middle, get name() { reads++; return middle.name; } };
+  const library = { catalog: { folders, files }, indexed: true, own: true, refresh: noop };
+  const { buttons, elements } = await libraryView(library);
+  const page = () => controls(elements.body).find(node => node["aria-label"] === "Page number");
+  const disabled = label => controls(elements.body)
+    .filter(node => node.tag === "button" && node.children.some(child => child.textContent === label))
+    .map(node => node.disabled);
+  const names = () => rowNames(elements.body);
+  await buttons.get("All files").onclick();
+  assert.equal(names().length, 40);
+  assert.equal(names()[0], "Photo 99999.png");
+  assert.equal(page().type, "number");
+  assert.equal(Number(page().max), 2500);
+  assert.deepEqual(disabled("Previous"), [true, true]);
+  assert.equal(reads, 0);
+  await buttons.get("Next").onclick();
+  assert.equal(names()[0], "Photo 99959.png");
+  const jump = page();
+  for (const invalid of ["", "0", "1.5", "2501"]) {
+    jump.value = invalid;
+    await jump.onchange();
+    assert.equal(Number(jump.value), 2);
+  }
+  jump.value = "2500";
+  await jump.onchange();
+  assert.equal(names().at(-1), "Photo 0.png");
+  assert.deepEqual(disabled("Next"), [true, true]);
+  await buttons.get("Previous").onclick();
+  assert.equal(names()[0], "Photo 79.png");
+  assert.equal(reads, 0);
+  await buttons.get("Images").onclick();
+  assert.equal(Number(page().value), 1);
+  reads = 0;
+  await buttons.get("Next").onclick();
+  assert.equal(reads, 0);
+  elements.query.value = "photo 999";
+  elements.query.oninput();
+  assert.equal(Number(page().value), 1);
+  assert.equal(names()[0], "Photo 99999.png");
+  // Prefix 999 includes 999 itself, ten four-digit and a hundred five-digit names.
+  assert.equal(Number(page().max), 3);
+  await buttons.get("Next").onclick();
+  library.catalog = { folders, files: [files[999]] };
+  await elements.refresh.onclick();
+  assert.deepEqual(names(), ["Photo 999.png"]);
+  assert.equal(page(), undefined);
+});
+
+test("All files expands into type filters, including generic ZIP files", async () => {
+  const kinds = { Audio: "Song.mp3", Video: "Clip.webm", Images: "Photo.png", PDF: "Paper.pdf", ZIP: "Backup.ZIP" };
+  const files = [...Object.values(kinds), "Backup.zip.txt"].map((name, i) => ({
+    name, type: "application/octet-stream", created: i, size: 10
+  }));
+  const { buttons, elements } = await libraryView({ catalog: { files }, own: true, refresh: noop });
+  const labels = () => controls(elements.navigation).map(node => node.textContent);
+  const toggle = () => controls(elements.navigation).find(node => node.tag === "button" && node["aria-label"] === "File types");
+  assert.equal(toggle()["aria-expanded"], "false");
+  assert.ok(labels().includes("Encrypted"));
+  assert.ok(!labels().includes("Audio"));
+  await buttons.get("All files").onclick();
+  assert.equal(rowNames(elements.body).length, files.length);
+  assert.equal(toggle()["aria-expanded"], "true");
+  for (const [label, name] of Object.entries(kinds)) {
+    assert.ok(labels().includes(label));
+    await buttons.get(label).onclick();
+    assert.deepEqual(rowNames(elements.body), [name]);
+  }
+  await toggle().onclick();
+  assert.equal(toggle()["aria-expanded"], "false");
+  assert.ok(!labels().includes("ZIP"));
+  assert.ok(labels().includes("Encrypted"));
+  assert.deepEqual(rowNames(elements.body), [kinds.ZIP]);
+});
+
+test("All files reads only visible private names until filtering and drops ZIP matches on lock", async () => {
+  const files = Array.from({ length: 41 }, (_, i) => ({
+    id: Access.id(), created: i, size: 10, envelope: { author: owner, boxes: [{}] }
+  }));
+  const firstPage = Promise.withResolvers(), archive = Promise.withResolvers();
+  const opened = new Set();
+  const library = {
+    catalog: { files }, own: true, activeAuthor: owner, refresh: noop, prepareKeys: noop,
+    details(entry) {
+      opened.add(entry);
+      if (opened.size === 40) firstPage.resolve();
+      if (entry === files[0]) archive.resolve();
+      const name = entry === files[0] ? "Private.zip" : "Photo " + entry.created + ".png";
+      return { name, type: "application/octet-stream" };
+    }
+  };
+  const { buttons, elements } = await libraryView(library);
+  library.seed = cipher.newSeed();
+  await buttons.get("All files").onclick();
+  await firstPage.promise;
+  assert.deepEqual(opened, new Set(files.slice(1)));
+  assert.equal(rowNames(elements.body)[0], "Photo 40.png");
+  await buttons.get("ZIP").onclick();
+  await archive.promise;
+  assert.deepEqual(rowNames(elements.body), ["Private.zip"]);
+  library.seed = null;
+  await elements.refresh.onclick();
+  assert.deepEqual(rowNames(elements.body), []);
+  assert.ok(!controls(elements.body).some(item => item.textContent === "Private.zip"));
+});
+
+test("indexed visitors have folder navigation without All files or type filters", async () => {
+  const library = { catalog: { files: [] }, own: false, indexed: true, refresh: noop };
+  const { buttons } = await libraryView(library);
+  assert.ok(buttons.has("Folders"));
+  assert.ok(!buttons.has("All files"));
+  assert.ok(!buttons.has("ZIP"));
+});
+
 test("Upload follows the open folder and disappears when the owner leaves it or loses access", async () => {
   const policy = Access.empty();
   policy.folders.push({ id: Access.id(), name: "Private", parent: null, people: [], groups: [] });
   const catalog = { folders: [{ id: Access.id(), name: "Photos", parent: null }], files: [] };
   const library = { catalog, own: true, seed: cipher.newSeed(), policy: () => policy, refresh: noop, loadFolder: noop };
-  const { buttons, elements } = await uploadView(library);
+  const { buttons, elements } = await libraryView(library);
   assert.equal(elements.upload.hidden, true);
   await buttons.get("Photos").onclick();
   assert.equal(elements.upload.hidden, false);
@@ -1309,11 +1443,10 @@ test("a wrapper-picked file inherits its encrypted folder group unless unchecked
     policy: () => policy, refresh: noop, loadFolder: noop,
     upload(file, recipients, progress, options) { uploads.push({ file, recipients, options }); }
   };
-  const { buttons, elements } = await uploadView(library, (button, select) => {
+  const { buttons, elements } = await libraryView(library, (button, select) => {
     button.onclick = () => select(note);
   });
   await buttons.get("Drafts").onclick();
-  const controls = node => [node, ...node.children.flatMap(controls)];
   for (const optOut of [false, true]) {
     await elements.upload.onclick();
     const [form] = elements["panel-body"].children;

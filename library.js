@@ -33,11 +33,13 @@ const Files = (() => {
     webm: "video/webm", mp4: "video/mp4", ogv: "video/ogg", mov: "video/quicktime",
     webp: "image/webp", jpg: "image/jpeg", jpeg: "image/jpeg", png: "image/png", gif: "image/gif", avif: "image/avif",
     mp3: "audio/mpeg", m4a: "audio/mp4", ogg: "audio/ogg", oga: "audio/ogg", opus: "audio/ogg",
-    wav: "audio/wav", flac: "audio/flac", weba: "audio/webm", aac: "audio/aac", pdf: "application/pdf"
+    wav: "audio/wav", flac: "audio/flac", weba: "audio/webm", aac: "audio/aac", pdf: "application/pdf",
+    zip: "application/zip"
   };
   const mediaTypes = new Set(Object.values(extensions));
   const aliases = new Map([["audio/mp3", "audio/mpeg"], ["audio/x-m4a", "audio/mp4"],
-    ["audio/x-wav", "audio/wav"], ["audio/x-flac", "audio/flac"], ["audio/x-aac", "audio/aac"]]);
+    ["audio/x-wav", "audio/wav"], ["audio/x-flac", "audio/flac"], ["audio/x-aac", "audio/aac"],
+    ["application/x-zip-compressed", "application/zip"], ["application/x-zip", "application/zip"]]);
   function media(type, name = "") {
     // Older catalogs saved unsupported audio and documents as generic bytes.
     if (!type || type === "application/octet-stream") {

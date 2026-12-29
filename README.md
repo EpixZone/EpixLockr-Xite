@@ -87,11 +87,28 @@ files. Encrypt files you want to restrict.
   controls how the Lockr displays it. An approval binds the comment text,
   author, display name, timestamp, Lockr address, room and message ID.
 
+## Browse all files
+
+In a Lockr you own, **All files** lists files across folders, newest first.
+It uses the local folder indexes. Browsing does not download file contents.
+Visitors to an indexed Lockr open individual folders so they only need
+the indexes they choose.
+
+Each page shows up to 40 files. Use **Previous** or **Next** above or below
+the list, or enter a page number and press Enter. Search covers all pages
+of the current view. A new search or filter starts on the first page.
+
+Select **All files** or its arrow to reveal **Audio**, **Video**, **Images**,
+**PDF** and **ZIP**. The arrow also hides those filters without changing
+the results. **Encrypted** stays separate. Unlock your key to include
+private names in searches and type filters. Browsing reads encrypted names
+on the current page. Searching or filtering by type checks names across
+the Lockr in batches. ZIP archives are available for download.
+
 ## Play or preview a file
 
 Open a file and choose **Play audio**, **Play video**, **View image** or
-**Read PDF**. Use **Close preview** to stop. After unlocking, the Audio,
-Videos, Images and PDFs filters include files shared with your key.
+**Read PDF**. Use **Close preview** to stop.
 Existing encrypted files can use these previews without a new upload.
 
 | Format | What the preview reads |

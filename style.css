@@ -39,6 +39,17 @@ aside button span { overflow: hidden; white-space: nowrap; text-overflow: ellips
 aside button:hover { background: #215149; border-color: transparent }
 aside button.active { background: #2f5a50; color: #d3fa91 }
 aside .label { color: #a2c7ba; margin: 28px 12px 10px }
+.file-root { display: flex; align-items: stretch; gap: 2px }
+.file-root > :first-child { flex: 1; min-width: 0 }
+.file-root .type-toggle { width: 38px; padding: 0; justify-content: center; flex: none }
+.type-toggle .icon { width: 17px; height: 17px }
+.type-toggle[aria-expanded=true] .icon { transform: rotate(90deg) }
+.file-types { margin: 3px 0 6px 21px; border-left: 1px solid #407268; padding-left: 9px }
+.file-types button { padding: 8px 10px; font-size: 14px }
+.file-types .icon { width: 17px; height: 17px }
+@media (prefers-reduced-motion: no-preference) {
+  .type-toggle .icon { transition: transform .15s ease }
+}
 #account { margin-top: auto; padding-top: 24px; border-top: 1px solid #376058 }
 #account:empty, .preview:empty { display: none }
 #account button { padding-block: 5px }
@@ -78,6 +89,7 @@ small { display: block; font-size: 14px }
 .tile { background: #e7f3ed; color: #247561; padding: 11px; border-radius: 11px; display: flex; flex: none }
 .tile.video { background: #eeeafa; color: #7253b2 }
 .tile.image { background: #e6effa; color: #3c69a2 }
+.tile.zip { background: #f4eddc; color: #855b1e }
 .tile.encrypted { background: #fff2d9; color: #986324 }
 .tile .icon { height: 22px; width: 22px }
 .tag { color: #445f56; background: #edf3ef; font-size: 12px; border-radius: 30px; padding: 4px 9px }
@@ -122,6 +134,11 @@ video, dialog img { display: block; width: 100%; max-height: 50vh; background: #
   nav { grid-column: span 2; display: flex; flex-wrap: wrap; margin-top: 8px }
   nav .label { display: none }
   nav button { width: auto; flex: none; padding: 8px; max-width: 210px }
+  .file-types:not([hidden]) {
+    display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); flex-basis: 100%; grid-column: 1 / -1;
+    border: 0; border-radius: 10px; background: #0e322e; padding: 2px; margin: 3px 0;
+  }
+  .file-types button { justify-content: center; padding-inline: 2px; font-size: 13px }
   header { padding: 12px 4%; min-height: 58px }
   #content { padding-inline: 4% }
   #welcome { margin: 0 auto }
@@ -132,10 +149,12 @@ video, dialog img { display: block; width: 100%; max-height: 50vh; background: #
   dialog { padding: 20px; max-height: calc(100dvh - 140px) }
 }
 @media (max-width: 700px) {
-  nav { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)) }
+  nav { display: grid; grid-auto-flow: row dense; grid-template-columns: repeat(3, minmax(0, 1fr)) }
   nav button { justify-content: center; padding: 9px 1px; font-size: 13px }
 
   nav .icon { display: none }
+  .file-root .type-toggle { width: 32px }
+  .type-toggle .icon { display: block }
   nav button span { white-space: normal; overflow-wrap: anywhere }
 }
 @media (max-width: 430px) {
@@ -143,7 +162,7 @@ video, dialog img { display: block; width: 100%; max-height: 50vh; background: #
   .folder-file { flex-wrap: wrap }
   .folder-file .grow { flex-basis: 100px }
   #account .icon { display: none }
-  #account button, nav button { font-size: 12px }
+  #account button, nav button, .file-types button { font-size: 12px }
 }
 .empty .art { max-width: 225px; margin: 0 }
 a.button { text-decoration: none; display: block; white-space: nowrap; color: var(--green) }
@@ -201,6 +220,20 @@ progress[value]::-moz-progress-bar { background: var(--green); border-radius: 99
 .pager { flex-wrap: wrap; margin: 12px 0 }
 .pager button { font-size: 13px; padding: 6px 12px }
 .pager button:disabled { cursor: default }
+.pager, .page-number { font-variant-numeric: tabular-nums }
+#file-pager { scroll-margin-top: 70px }
+#file-pager .actions { gap: 8px }
+.page-number { display: flex; align-items: center; gap: 6px; color: var(--muted); font-weight: 500 }
+.page-number input {
+  width: 7ch; text-align: center; padding: 6px 2px; border: 1px solid #bdcdc5; background: white;
+  font-weight: 600; color: var(--green); border-radius: 8px; appearance: textfield;
+}
+.page-number input::-webkit-inner-spin-button, .page-number input::-webkit-outer-spin-button { appearance: none; margin: 0 }
+@media (max-width: 430px) {
+  #file-pager .actions { width: 100%; justify-content: space-between; gap: 4px }
+  #file-pager button { padding-inline: 7px }
+  .page-number { font-size: 13px; gap: 4px }
+}
 .scan { margin: 12px 0 }
 .scan progress { max-width: 420px; height: 5px; margin-top: 5px }
 @media (max-width: 430px) {

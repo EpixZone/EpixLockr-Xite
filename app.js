@@ -5,12 +5,13 @@
   const panel = $("panel");
   const notice = $("notice");
   const query = new URLSearchParams(location.search);
-  const views = { folder: "Folders", all: "All files", audio: "Audio", video: "Videos", image: "Images", pdf: "PDFs", encrypted: "Encrypted" };
+  const fileTypes = { audio: "Audio", video: "Video", image: "Images", pdf: "PDF", zip: "ZIP" };
+  const views = { folder: "Folders", all: "All files", ...fileTypes, encrypted: "Encrypted" };
   let host, manager, accountXid, identityTimer, guest;
   let library, cmd, busy = false, view = "folder", timer, preview, linked = query.get("file");
   let folderId = null, folderType = null, folderPage = 0;
-  let unlocked = new WeakMap(), scanTimer, activity;
-  let filePage = 0;
+  let unlocked, scanTimer, activity;
+  let filePage = 0, fileIndex, typesExpanded = false;
   const pageSize = 40;
   const icons = {
     groups: "M6 7a3 3 0 1 0 6 0 3 3 0 1 0-6 0M2 20a7 6 0 0 1 14 0M16 4a3 3 0 0 1 0 6M18 14q4 1 4 6",
@@ -18,6 +19,8 @@
     file: "M5 3h9l5 5v13H5zM13 3v6h6M9 13h6M9 17h4",
     audio: "M9 17V5l11-2v12M9 9l11-2M9 17a3 3 0 1 1-6 0 3 3 0 1 1 6 0M20 15a3 3 0 1 1-6 0 3 3 0 1 1 6 0",
     pdf: "M5 3h9l5 5v13H5zM14 3v6h5M8 13h8M8 17h5",
+    zip: "M5 3h10l4 4v14H5zM10 3v2h2v2h-2v2h2v2h-2v2M9 13h4v4H9z",
+    chevron: "M9 6l6 6-6 6",
     video: "M3 5h18v14H3zM10 9l5 3-5 3z",
     image: "M3 3h18v18H3zM3 17l6-6 4 4 3-3 5 5M15 8h1",
     encrypted: "M5 10h14v11H5zM8 10V7a4 4 0 0 1 8 0v3M12 14v3",
@@ -159,20 +162,51 @@
     folderId = folder;
     folderType = folder || type === "unfiled" ? type : null;
     view = next;
+    if (next === "all" || Object.hasOwn(fileTypes, next)) typesExpanded = true;
     $("query").value = "";
     render();
   }
-  function pager(page, limit, count, open, label = fileCount(count)) {
+  function pageNumber(page, pages, open) {
+    const value = Object.assign(node("input"), {
+      type: "number", min: 1, max: pages, value: page + 1, inputMode: "numeric"
+    });
+    value.setAttribute("aria-label", "Page number");
+    value.onchange = () => {
+      const target = Number(value.value);
+      if (Number.isInteger(target) && target >= 1 && target <= pages && target !== page + 1) {
+        return run(() => open(target - 1));
+      }
+      value.value = page + 1;
+    };
+    value.onkeydown = event => {
+      if (event.key === "Enter") value.blur();
+    };
+    const label = node("label", "Page", "page-number");
+    label.append(value, node("span", "of " + countText(pages)));
+    return label;
+  }
+
+  function pager(page, limit, count, open, label = fileCount(count), jump = false) {
     const previous = button("Previous", () => open(page - 1));
     const next = button("Next", () => open(page + 1));
     previous.disabled = page === 0;
     next.disabled = (page + 1) * limit >= count;
     const range = countText(page * limit + 1) + " to " + countText(Math.min(count, (page + 1) * limit));
-    return group("pager", node("small", range + " of " + label), group("actions", previous, next));
+    const controls = group("actions", previous);
+    if (jump) controls.append(pageNumber(page, Math.ceil(count / limit), open));
+    controls.append(next);
+    return group("pager", node("small", range + " of " + label), controls);
   }
 
   function detailsFor(entry) {
     return library.seed && entry.envelope ? unlocked.get(entry) : null;
+  }
+
+  // Do not retain a key or reuse private results across unlock sessions.
+  function syncNames(key) {
+    if (!!key === !!unlocked) return;
+    unlocked = key ? new WeakMap() : null;
+    fileIndex = null;
   }
 
   function scanName(entry) {
@@ -184,15 +218,14 @@
 
   // Resolve private labels in small batches. Viewing the library never
   // requires decrypting every file synchronously before the first paint.
-  function scanNames(body, entries, visible) {
+  function scanNames(body, entries) {
     if (!library.seed) return;
-    const pending = entries.filter(entry => entry.envelope && !unlocked.has(entry));
-    if (!pending.length) return;
-    const queue = [...new Set([...visible.filter(entry => entry.envelope && !unlocked.has(entry)), ...pending])];
+    const queue = entries.filter(entry => !unlocked.has(entry));
+    if (!queue.length) return;
     const bar = node("progress");
     bar.setAttribute("aria-label", "Reading encrypted file names");
     const caption = node("small");
-    const total = entries.filter(entry => entry.envelope).length;
+    const total = entries.length;
     bar.max = total;
     const line = group("scan", caption, bar);
     body.append(line);
@@ -208,7 +241,7 @@
     const current = () => line.isConnected && library === lockr && lockr.seed === key;
     async function batch() {
       if (!current()) return;
-      if (panel.open) { scanTimer = setTimeout(batch, 250); return; }
+      if (panel.open || document.activeElement?.type === "number") { scanTimer = setTimeout(batch, 250); return; }
       const end = Math.min(cursor + 16, queue.length);
       try {
         await lockr.prepareKeys(queue.slice(cursor, end));
@@ -220,7 +253,7 @@
       const deadline = performance.now() + 14;
       do {
         const entry = queue[cursor++];
-        unlocked.set(entry, scanName(entry));
+        rememberName(entry, scanName(entry));
       } while (cursor < end && performance.now() < deadline);
       draw();
       if (cursor === queue.length || performance.now() - start > 500) render();
@@ -234,15 +267,42 @@
     return lockr.catalog.name || (lockr.own ? "My Lockr" : "Epix Lockr");
   }
 
+  function fileNavigation(nav, tab) {
+    const types = group("file-types");
+    types.id = "file-types";
+    types.setAttribute("role", "group");
+    types.setAttribute("aria-label", "File types");
+    for (const [key, title] of Object.entries(fileTypes)) types.append(tab(key, title, key));
+
+    const toggle = node("button", null, "type-toggle");
+    toggle.type = "button";
+    toggle.setAttribute("aria-label", "File types");
+    toggle.setAttribute("aria-controls", types.id);
+    toggle.append(icon("chevron"));
+    function expand(show) {
+      typesExpanded = show;
+      types.hidden = !show;
+      toggle.setAttribute("aria-expanded", String(show));
+    }
+    toggle.onclick = () => expand(!typesExpanded);
+    expand(typesExpanded);
+    const all = tab("all", views.all, "all");
+    nav.append(group("file-root", all, toggle), types);
+  }
+
   function renderNavigation(lockr) {
     const nav = $("navigation");
-    const tab = (key, text, symbol) => button(text, () => select(key), key === view ? "active" : "", symbol);
+    const tab = (key, text, symbol) => {
+      const item = button(text, () => select(key), key === view ? "active" : "", symbol);
+      if (key === view) item.setAttribute("aria-current", "page");
+      return item;
+    };
     if (manager) managerNav();
     else nav.replaceChildren();
-    nav.append(node("div", "Library", "label"));
-    for (const [key, title] of Object.entries(views)) {
-      if (indexedVisitor(lockr) && key !== "folder") continue;
-      nav.append(tab(key, title, key));
+    nav.append(node("div", "Library", "label"), tab("folder", views.folder, "folder"));
+    if (!indexedVisitor(lockr)) {
+      fileNavigation(nav, tab);
+      nav.append(tab("encrypted", views.encrypted, "encrypted"));
     }
     if (lockr.own) {
       nav.append(node("div", "Lockr", "label"));
@@ -277,7 +337,8 @@
   function render() {
     clearTimeout(scanTimer);
     const lockr = library;
-    if (!lockr.seed) unlocked = new WeakMap();
+    syncNames(lockr.seed);
+    if (fileIndex && fileIndex.files !== lockr.catalog.files) fileIndex = null;
     renderNavigation(lockr);
     renderToolbar(lockr);
     const body = $("body");
@@ -299,39 +360,67 @@
     return lockr.own ? groupList(body, text) : myGroups(lockr, body, text);
   }
 
-  function fileCategory(type) {
-    return type === "application/pdf" ? "pdf" : type?.split("/")[0];
+  function fileCategory(details) {
+    if (!details) return;
+    const type = Files.media(details.type, details.name);
+    if (type === "application/zip") return "zip";
+    return type === "application/pdf" ? "pdf" : type.split("/")[0];
   }
 
-  function matchingFiles(files, text) {
-    const items = [];
-    for (const entry of files) {
-      const details = detailsFor(entry);
-      const type = entry.envelope ? details?.type : Files.media(entry.type, entry.name);
-      const category = fileCategory(type);
-      const fileIcon = icons[category] ? category : "file";
-      const kind = entry.envelope ? "encrypted" : fileIcon;
-      if (view !== "all" && view !== kind && view !== category) continue;
-      const label = entry.envelope ? details?.name || "Encrypted file · " + entry.id.slice(0, 6) : entry.name;
-      if (label.toLowerCase().includes(text)) items.push({ entry, label, kind });
-    }
-    return items;
+  function rememberName(entry, details) {
+    unlocked.set(entry, details);
+    if (fileIndex) fileIndex.results = null;
   }
 
-  function filePageItems(items) {
-    items.sort((a, b) => b.entry.created - a.entry.created);
-    filePage = Math.min(filePage, Math.max(0, Math.ceil(items.length / pageSize) - 1));
-    return items.slice(filePage * pageSize, (filePage + 1) * pageSize);
+  function fileLabel(entry) {
+    if (!entry.envelope) return entry.name;
+    return detailsFor(entry)?.name || "Encrypted file · " + entry.id.slice(0, 6);
+  }
+
+  function fileItem(entry) {
+    const category = entry.envelope ? "encrypted" : fileCategory(entry);
+    return { entry, label: fileLabel(entry), kind: icons[category] ? category : "file" };
+  }
+
+  // Keep the signed order intact. The index holds references to entries only.
+  function indexFiles(files) {
+    const ordered = files.slice().sort((a, b) => b.created - a.created);
+    return { files, ordered, encrypted: ordered.filter(entry => entry.envelope) };
+  }
+
+  function matchingFiles(index, text) {
+    const source = view === "encrypted" ? index.encrypted : index.ordered;
+    if (!text && (view === "all" || view === "encrypted")) return source;
+    const prior = index.results;
+    if (prior?.view === view && prior.text === text) return prior.matches;
+    const byType = Object.hasOwn(fileTypes, view);
+    const matches = source.filter(entry => {
+      if (byType && fileCategory(entry.envelope ? detailsFor(entry) : entry) !== view) return false;
+      return !text || fileLabel(entry).toLowerCase().includes(text);
+    });
+    index.results = { view, text, matches };
+    return matches;
+  }
+
+  function filePageItems(entries) {
+    filePage = Math.min(filePage, Math.max(0, Math.ceil(entries.length / pageSize) - 1));
+    return entries.slice(filePage * pageSize, (filePage + 1) * pageSize);
   }
 
   function renderFiles(lockr, body, text) {
     body.append(group("owner", node("span", lockr.own ? "Your Lockr" : "Lockr address", "tag"), node("code", lockr.address)));
-    const items = matchingFiles(lockr.catalog.files, text);
-    const visible = filePageItems(items);
-    const scanning = scanNames(body, lockr.catalog.files, visible.map(item => item.entry));
-    if (items.length) return fileRows(body, items);
+    fileIndex ??= indexFiles(lockr.catalog.files);
+    const matches = matchingFiles(fileIndex, text);
+    const visible = filePageItems(matches);
+    // Only a name or type filter needs private metadata from other pages.
+    const byType = Object.hasOwn(fileTypes, view);
+    const scanAll = byType || !!text;
+    const candidates = scanAll ? fileIndex.encrypted : visible.filter(entry => entry.envelope);
+    const scanning = !fileIndex.namesComplete && scanNames(body, candidates);
+    if (scanAll && lockr.seed && !scanning) fileIndex.namesComplete = true;
+    if (matches.length) return fileRows(body, visible.map(fileItem), matches.length);
     if (scanning) return;
-    if (!lockr.seed && ["audio", "video", "pdf", "image"].includes(view) && lockr.catalog.files.some(f => f.envelope)) {
+    if (!lockr.seed && byType && fileIndex.encrypted.length) {
       return empty(body, "No matching public files", "Unlock your key to include encrypted files shared with you.",
         unlockLabel(lockr), () => unlockKey(render));
     }
@@ -341,10 +430,9 @@
     body.append(node("p", "No files to show yet.", "note"));
   }
 
-  function fileRows(body, items) {
+  function fileRows(body, visible, count) {
     const list = group("rows");
-    const start = filePage * pageSize;
-    for (const { entry, label, kind } of items.slice(start, start + pageSize)) {
+    for (const { entry, label, kind } of visible) {
       const open = () => openEntry(entry);
       const row = group(view === "folder" ? "row folder-file" : "row", group("tile " + kind, icon(kind)),
         group("grow", button(label, open, "row-title"), node("small", size(entry.size))),
@@ -354,10 +442,20 @@
       if (entry.envelope && library.own) row.append(button("Remove", () => removeFile(library, entry), "danger"));
       list.append(row);
     }
-    const flip = next => { filePage = next; render(); };
-    if (items.length > pageSize) body.append(pager(filePage, pageSize, items.length, flip));
-    else if (view !== "folder" || !library.own || $("query").value.trim()) body.append(node("small", fileCount(items.length)));
+    const flip = next => {
+      filePage = next;
+      render();
+      $("file-pager")?.scrollIntoView?.({ block: "nearest" });
+    };
+    if (count > pageSize) {
+      const controls = pager(filePage, pageSize, count, flip, fileCount(count), true);
+      controls.id = "file-pager";
+      controls.setAttribute("aria-label", "File pages");
+      controls.setAttribute("role", "group");
+      body.append(controls);
+    } else if (view !== "folder" || !library.own || $("query").value.trim()) body.append(node("small", fileCount(count)));
     body.append(list);
+    if (count > pageSize) body.append(pager(filePage, pageSize, count, flip));
   }
 
   function empty(body, title, detail, action, fn) {
@@ -732,8 +830,7 @@
 
   function addPublicFile(files, entry) {
     if (folderType === "encrypted" || (entry.folder ?? null) !== folderId) return;
-    const category = fileCategory(Files.media(entry.type, entry.name));
-    files.push({ entry, label: entry.name, kind: icons[category] ? category : "file" });
+    files.push(fileItem(entry));
   }
 
   function addEncryptedFile(files, entry, discovered) {
@@ -887,11 +984,11 @@
     if (unfiled) $("actions").append(button("Unfiled", () => select("folder", null, "unfiled"), "", "file"));
     if (library.own) ownerFolderSummary(body, files, candidates, folders, policy);
     const hasFolders = subfolderRows(body, folders, text, resolved);
-    const scanning = scanNames(body, candidates, []);
+    const scanning = scanNames(body, candidates);
     const items = files.filter(item => item.label.toLowerCase().includes(text));
     if (items.length) {
-      filePageItems(items);
-      return fileRows(body, items);
+      items.sort((a, b) => b.entry.created - a.entry.created);
+      return fileRows(body, filePageItems(items), items.length);
     }
     if (hasFolders || scanning || (unfiled && !text)) return;
     body.append(node("p", emptyFolderMessage(text), "note"));
@@ -1439,7 +1536,7 @@
 
   function fileActions(lockr, entry, details, content) {
     const actions = group("actions");
-    const action = { audio: "Play audio", video: "Play video", image: "View image", pdf: "Read PDF" }[fileCategory(details.type)];
+    const action = { audio: "Play audio", video: "Play video", image: "View image", pdf: "Read PDF" }[fileCategory(details)];
     if (action) {
       let opened;
       const toggle = button(action, () => {
@@ -1486,7 +1583,7 @@
     }
     show(title, node("p", lockrName(lockr) + " · " + size(entry.size) + (entry.envelope ? " · Encrypted" : " · Public")),
       node("code", lockr.address), ...(details.path?.length ? [button(details.path.map(f => f.name).join(" / "), () => {
-        if (entry.envelope) unlocked.set(entry, details);
+        if (entry.envelope) rememberName(entry, details);
         close();
         return select("folder", details.path.at(-1).id, entry.envelope ? "encrypted" : "public");
       }, "plain", "folder")] : []), content, actions);
@@ -1571,8 +1668,10 @@
     close();
     library?.lock();
     library = null;
+    fileIndex = null;
+    typesExpanded = false;
     cmd = host;
-    unlocked = new WeakMap();
+    syncNames(null);
     view = "folder";
     folderId = null;
     folderType = null;
@@ -1825,7 +1924,8 @@
     clearTimeout(identityTimer);
     activity?.cancel();
     library?.lock();
-    unlocked = new WeakMap();
+    fileIndex = null;
+    syncNames(null);
     discardPreview();
     if (busy) {
       identityTimer = setTimeout(identityChanged, 150);
