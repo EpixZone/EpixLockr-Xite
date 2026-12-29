@@ -1338,7 +1338,10 @@
   $("close").onclick = () => { if (!busy) { close(); status(""); } };
   panel.oncancel = event => { event.preventDefault(); $("close").click(); };
   addEventListener("pagehide", () => { activity?.cancel(); library?.lock(); close(); if (library?.catalog) render(); });
-  connectLockr(call => {
+  connectLockr((call, origin) => {
+    // The content iframe can have a different host from the node wrapper.
+    const home = $("home");
+    home.href = new URL(home.pathname, origin).href;
     host = call;
     $("connect").disabled = false;
     void run(start);

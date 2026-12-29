@@ -84,6 +84,16 @@ def command(server, profile, action, *args):
     return result.stdout.strip()
 
 
+def manager_page(source, address):
+    """Keep the home link pointed at this manager across generations of clones."""
+    html = source.read_text(encoding="utf-8")
+    page, count = re.subn(r'(<a id="home"[^>]* href="/)epix1[a-z0-9]+(/")',
+                          rf'\g<1>{address}\g<2>', html)
+    if count != 1:
+        raise ValueError("Expected one Epix Lockr home link")
+    return page
+
+
 def stage_files(xite, sources, manifests):
     """Stage the live manifests and copy the personal clone template unchanged."""
     for name, src in sources.items():
@@ -91,6 +101,8 @@ def stage_files(xite, sources, manifests):
         dest.parent.mkdir(parents=True, exist_ok=True)
         if name in manifests:
             dest.write_text(json.dumps(manifests[name], indent=1) + "\n", encoding="utf-8")
+        elif name == "index.html":
+            dest.write_text(manager_page(src, xite.name), encoding="utf-8")
         else:
             shutil.copyfile(src, dest)
 

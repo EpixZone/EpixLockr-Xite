@@ -39,6 +39,7 @@ Lockrs. You can replace your picture from the same screen.
 4. Return to **My Lockrs** to create another or choose **Manage** beside
    an existing one. Switching Lockrs closes the preview and locks the
    previous file key. **Open Lockr** visits the personal Xite directly.
+   Select the **Epix Lockr** logo or name to return to the main Xite.
 
 You can also visit a personal Lockr and choose **Clone**, **Clone to get
 started** or **Clone this Lockr**. Each new clone starts empty. Cloning

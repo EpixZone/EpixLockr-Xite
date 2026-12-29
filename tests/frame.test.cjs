@@ -39,7 +39,7 @@ function wrapper(ancestor, onIdentity) {
     sent, errors,
     receive(origin, data, source = parent) { frame.message({ source, origin, data }); }
   };
-  connectLockr(cmd => { session.cmd = cmd; }, error => errors.push(error), frame, onIdentity);
+  connectLockr((cmd, origin) => { session.cmd = cmd; session.origin = origin; }, error => errors.push(error), frame, onIdentity);
   return session;
 }
 
@@ -58,6 +58,7 @@ test("the first wrapper reply pins its origin for commands and responses", async
   receive("https://example.org", open);
   assert.equal(session.cmd, undefined);
   receive(local, open);
+  assert.equal(session.origin, local);
   const pending = session.cmd("siteInfo");
   assert.equal(sent.length, 7);
   const { message, origin } = sent.at(-1);

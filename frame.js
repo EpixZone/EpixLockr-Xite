@@ -71,7 +71,7 @@ function connectLockr(onOpen, onClose, frame = window, onIdentity = () => {}) {
         if (data.params?.event?.[0] === "cert_changed") onIdentity();
         break;
       case "wrapperReady": send({ cmd: "innerReady" }); break;
-      case "wrapperOpenedWebsocket": onOpen(cmd); break;
+      case "wrapperOpenedWebsocket": onOpen(cmd, origin); break;
       case "wrapperClosedWebsocket":
         for (const callback of pending.values()) callback({ error: "Connection lost. Refresh to check your files." });
         pending.clear();

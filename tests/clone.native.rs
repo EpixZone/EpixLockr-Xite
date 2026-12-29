@@ -36,7 +36,10 @@ async fn check_blank(state: &AppState, address: &str, template: &Value) {
     assert_eq!(root["address"], address);
     assert!(root["signs"][address].is_string());
     assert_eq!(root["cloneable"], true);
-    let manager = template["address"] == address;
+    let home = template["address"].as_str().unwrap();
+    let page = String::from_utf8(storage.read("index.html").unwrap()).unwrap();
+    assert!(page.contains(&format!(r#"href="/{home}/" target="_top""#)));
+    let manager = home == address;
     if manager {
         assert_eq!(root["lockr_manager"], true);
         assert!(root.get("merged_type").is_none());
