@@ -5,6 +5,7 @@
   "cloneable": true,
   "postmessage_nonce_security": true,
   "autodownloadoptional_default": false,
+  "shared_assets": ["pdf-viewer.js", "vendor/pdf.js", "vendor/pdf-worker.js"],
   "includes": {
     "data/users/content.json": { "signers_required": 1 }
   },

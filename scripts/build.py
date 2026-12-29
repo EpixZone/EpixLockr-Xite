@@ -162,12 +162,29 @@ def package(server, xite, sources, output, work):
     print(output / archive.name)
 
 
+def starter(work, sources):
+    """Reconstruct the signed shared viewer release without the signing key."""
+    official = ROOT / "scripts" / "starter"
+    address = json.loads((official / MANIFEST).read_bytes())["address"]
+    if not re.fullmatch(r"epix1[a-z0-9]{58}", address):
+        raise ValueError("Unexpected starter address")
+    xite = work / address
+    for name, path in sources.items():
+        dest = xite / name
+        dest.parent.mkdir(exist_ok=True, parents=True)
+        shutil.copyfile(official / name if name in (MANIFEST, CHILD) else path, dest)
+    return xite
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--server", default="epix-server", help="Path to the epix-server binary")
+    parser.add_argument("--starter", action="store_true", help="Repackage the signed shared viewer release")
     parser.add_argument("--data-dir", type=Path, help="New private authoring directory to retain the signing key. By default the key is discarded.")
     parser.add_argument("--output-dir", type=Path, default=ROOT / "dist", help="Public output (default dist/)")
     args = parser.parse_args()
+    if args.starter and args.data_dir:
+        parser.error("The existing starter needs no private profile")
     server = shutil.which(args.server)
     if not server:
         parser.error("Cannot find epix-server. Supply --server /path/to/epix-server")
@@ -176,6 +193,9 @@ def main():
         sources = public_sources()
         with tempfile.TemporaryDirectory(prefix="epix-lockr-") as scratch:
             work = Path(scratch)
+            if args.starter:
+                package(server, starter(work, sources), sources, output, work)
+                return
             profile = args.data_dir.resolve() if args.data_dir else work / "author"
             if profile == output or output in profile.parents or profile in output.parents:
                 raise ValueError("Keep the private authoring directory separate from public output")

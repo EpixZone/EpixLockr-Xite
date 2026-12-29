@@ -10,6 +10,13 @@ Epix Lockr supports both 43-character legacy Xite addresses (Bech32)
 and 63-character hybrid Xite addresses (Bech32m). Use the complete address
 in Lockr links. Local profile and recipient addresses stay 43 characters.
 
+## Share viewer libraries across Xites
+
+Other Xites can [use the installed Lockr PDF viewer](docs/shared-viewer.md)
+and pin its three shared scripts. To reproduce the signed viewer release,
+run `python3 scripts/build.py --starter --server /path/to/epix-server`.
+Use the resulting public ZIP for offline installs.
+
 ## Use a photo across Xites
 
 Open your name in xID and choose **Add photo**. The [xID photo Lockr](docs/xid.md)
