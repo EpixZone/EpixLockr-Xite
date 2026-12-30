@@ -1,13 +1,13 @@
-"""Run with EPIX_SERVER=/path/to/epix-server for the offline signing test."""
+"""Exercise signed policy releases and upgrades in disposable offline profiles."""
 
-import hashlib
-import io
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 import zipfile
@@ -15,306 +15,202 @@ import zipfile
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
-from build_index import (CHILD, CHILD_TEMPLATE, FILES, MAX_BYTES, ROOT, command, create,
-                         enqueue, read_community_request, read_decisions, read_entries, registry, sign, verify_root)
+import build_index as index
 
 
-LEGACY = {"address": "epix1x8g58j92atv2qt8g3akakh6vufu95ps2v9vvfs", "name": "Legacy"}
-HYBRID = {"address": "epix18c9p9yndy6yrnjweq98t7yv7629xvauesc08vg9uykh7eye4adzssg3m5n", "name": "Orbit"}
-
-HYBRID_KEY = "f1a217cb826011a0f7a7cab32405eb8fd02a6ed9ceb17e7616eba3019f767c3a"
-REMOVE = {"address": HYBRID["address"], "action": "remove", "reasonCode": "malware"}
-BY_KEY = {"removedKey": HYBRID_KEY, "action": "remove", "reasonCode": "malware"}
+TARGET = "epix1x8g58j92atv2qt8g3akakh6vufu95ps2v9vvfs"
+KEY = "c8a0a46cce146ea7105b0e42dfb9f5d6429335c8316e9464c36fc159b08daba0"
+MANAGER = json.loads((SCRIPTS / "starter/content.json").read_bytes())
 
 
-def listings(*rows):
-    return json.dumps({"version": 1, "lockrs": rows}).encode()
+class PolicyTest(unittest.TestCase):
+    def test_manager_is_bound_and_only_canonical_keys_can_migrate(self):
+        self.assertEqual(index.policy([KEY]), {
+            "version": 1, "minimum": 10, "percent": 75, "submissions": "xid",
+            "manager": MANAGER["address"], "blocked": [KEY],
+        })
+        for bad in ([KEY, KEY], [TARGET], [KEY.upper()], ["a" * 63], [False], {}, "a" * 64):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                index.policy(bad)
 
-
-def prior(snapshot, config):
-    return {"snapshot": json.loads(snapshot), "config": config}
-
-
-class DirectoryTest(unittest.TestCase):
-    def setUp(self):
-        work = tempfile.TemporaryDirectory()
-        self.addCleanup(work.cleanup)
-        self.folder = Path(work.name)
-        self.entries = self.folder / "entries.json"
-
-    def test_valid_addresses_and_size_limit(self):
-        raw = json.dumps({"version": 1, "lockrs": [LEGACY, HYBRID]}).encode().ljust(MAX_BYTES)
-        self.entries.write_bytes(raw)
-        self.assertEqual(read_entries(self.entries), raw)
-        self.entries.write_bytes(raw + b" ")
-        with self.assertRaises(ValueError):
-            read_entries(self.entries)
-
-    def test_reject_invalid_directories(self):
-        cases = [
-            {"version": True, "lockrs": []},
-            {"version": 1, "lockrs": [], "notes": "private"},
-            {"version": 1, "lockrs": [LEGACY] * 1001},
-            {"version": 1, "lockrs": [LEGACY, dict(LEGACY, name="Duplicate")]},
-            {"version": 1, "lockrs": [dict(HYBRID, key="private")]},
-            {"version": 1, "lockrs": [dict(HYBRID, address=HYBRID["address"][:-1] + "p")]},
-            {"version": 1, "lockrs": [dict(HYBRID, name="Test\u202e")]},
-        ]
-        for index, data in enumerate(cases):
-            self.entries.write_text(json.dumps(data), encoding="utf-8")
-            with self.subTest(index=index), self.assertRaises(ValueError):
-                read_entries(self.entries)
-        self.entries.write_bytes(b'{"version":1,"lockrs":[],"lockrs":[]}')
-        with self.assertRaises(ValueError):
-            read_entries(self.entries)
-
-    def test_private_decisions_are_bounded_and_removals_only(self):
-        source = self.folder / "decisions.json"
-        profile, output = self.folder / "profile", self.folder / "release"
-        for row in [BY_KEY, REMOVE]:
-            source.write_text(json.dumps([row]), encoding="utf-8")
-            self.assertEqual(read_decisions(source, profile, output), [row])
-        for data in [
-            [], [REMOVE] * 1001, REMOVE, [dict(REMOVE, notes="private")],
-            [dict(REMOVE, action="reinstate")], [dict(REMOVE, reasonCode="reinstated")],
-            [dict(REMOVE, reasonCode="other")], [dict(REMOVE, address="invalid")],
-            [dict(BY_KEY, removedKey="A" * 64)], [dict(BY_KEY, removedKey="0" * 63)],
-            [dict(BY_KEY, address=HYBRID["address"])],
-        ]:
-            source.write_text(json.dumps(data), encoding="utf-8")
-            with self.subTest(count=len(data)), self.assertRaises(ValueError):
-                read_decisions(source, profile, output)
-        source.write_bytes(b'[{"action":"remove","action":"remove"}]')
-        with self.assertRaisesRegex(ValueError, "Cannot read"):
-            read_decisions(source, profile, output)
-        for name in [ROOT / "decisions.json", output / "private.json", profile / "data/notes", Path("relative")]:
-            with self.assertRaisesRegex(ValueError, "outside|absolute"):
-                read_decisions(name, profile, output)
-
-    def test_registry_filters_new_removals_and_rejects_renamed_targets(self):
-        owner = LEGACY["address"]
-        entries = listings(LEGACY, HYBRID)
-        _, empty, config = registry(owner, entries)
-        self.assertEqual(config["policyId"], "epix-xite-removal-v1")
-        self.assertEqual(config["snapshot"], "removals.json")
-        self.assertEqual(config["checkpoint"]["sequence"], 1)
-        initial = prior(empty, config)
-        for decision in [REMOVE, BY_KEY]:
-            active, raw, config = registry(owner, entries, initial, [decision])
-            self.assertEqual(json.loads(active), json.loads(listings(LEGACY)))
-            self.assertNotIn(HYBRID["address"].encode(), raw)
-            snapshot = json.loads(raw)
-            self.assertEqual(snapshot["records"][0]["removedKey"], HYBRID_KEY)
-            self.assertEqual(snapshot["checkpoint"], config["checkpoint"])
-            self.assertEqual(config["checkpoint"]["sequence"], 2)
-            self.assertEqual(registry(owner, active, prior(raw, config)), (active, raw, config))
-            renamed = listings(dict(HYBRID, name="Different name"))
-            with self.assertRaisesRegex(ValueError, "previously removed"):
-                registry(owner, renamed, prior(raw, config))
-        with self.assertRaisesRegex(ValueError, "Duplicate"):
-            registry(owner, entries, initial, [REMOVE, BY_KEY])
-
-    def test_registry_rejects_missing_history_wrong_owner_or_tampering(self):
-        owner = LEGACY["address"]
-        _, raw, config = registry(owner, listings(), decisions=[REMOVE])
-        for variant in ["tampered", "incomplete", "policy", "checkpoint", "wrong_owner"]:
-            previous = prior(raw, json.loads(json.dumps(config)))
-            issuer = owner
-            if variant == "tampered":
-                previous["snapshot"]["records"][0]["reasonCode"] = "abuse"
-            elif variant == "incomplete":
-                previous["snapshot"]["records"].clear()
-            elif variant == "policy":
-                previous["config"]["policyId"] = "other"
-            elif variant == "checkpoint":
-                previous["config"]["checkpoint"]["sequence"] += 1
-            else:
-                issuer = HYBRID["address"]
-            with self.subTest(variant=variant), self.assertRaisesRegex(ValueError, "snapshot"):
-                registry(issuer, listings(), previous)
-
-    def test_registered_but_unverified_root_is_rejected(self):
-        owner = HYBRID["address"]
-        report = f"[OK] {owner}: 0 file(s) verified in 0.000s"
+    def test_unverified_root_without_files_cannot_reset_history(self):
+        report = f"[OK] {TARGET}: 0 file(s) verified"
         with patch("build_index.command", return_value=report), self.assertRaises(ValueError):
-            verify_root("epix-server", self.folder, owner, {"files": {"index.html": {}, "lockrs.json": {}}})
+            index.verify_root("server", None, TARGET, {"files": {"index.html": {}}})
 
-    def test_community_input_is_exact_bounded_and_hash_only(self):
-        valid = {"address": LEGACY["address"], "rootSha512": "f" * 64, "removedKeys": [HYBRID_KEY]}
-        self.assertEqual(read_community_request(io.BytesIO(json.dumps(valid).encode())), valid)
-        for changes in [
-            {"reasonCode": "abuse"}, {"lockrs": []}, {"address": "unknown"}, {"rootSha512": "f" * 128},
-            {"removedKeys": []}, {"removedKeys": "a" * 64}, {"removedKeys": [HYBRID_KEY, HYBRID_KEY]},
-            {"removedKeys": [HYBRID["address"]]}, {"removedKeys": ["A" * 64]},
-            {"removedKeys": [f"{i:064x}" for i in range(1001)]},
-        ]:
-            data = json.dumps({**valid, **changes}).encode()
-            with self.subTest(fields=list(changes)), self.assertRaises(ValueError):
-                read_community_request(io.BytesIO(data))
-        with self.assertRaises(ValueError):
-            read_community_request(io.BytesIO(json.dumps(valid).encode().ljust(MAX_BYTES + 1)))
+    def test_duplicate_setting_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "Duplicate"):
+            index.parse(b'{"communityIndex": {}, "communityIndex": {}}')
 
-    def test_failed_archive_neither_advances_the_signer_nor_enqueues_a_partial_zip(self):
-        xite = self.folder / LEGACY["address"]
-        xite.mkdir()
-        root = xite / "content.json"
-        root.write_bytes(b"old")
-        output = self.folder / "queue" / "revision"
-        with (patch("build_index.sign", side_effect=lambda *args: root.write_bytes(b"new")),
-              patch("build_index.package", side_effect=RuntimeError("archive verification failed")),
-              self.assertRaisesRegex(RuntimeError, "archive verification")):
-            enqueue("server", self.folder, xite, {}, None, [], "a" * 64, output)
-        self.assertEqual(root.read_bytes(), b"old")
-        self.assertFalse(output.exists())
+    @unittest.skipUnless(hasattr(socket, "AF_UNIX"), "Requires Unix sockets")
+    def test_live_profile_is_blocked_even_with_an_admin_socket_redirect(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            direct = root / "admin.sock"
+            if len(os.fsencode(direct)) >= 104:
+                self.skipTest("Temporary path too long for a Unix socket")
+            redirected = root / "long-profile"
+            redirected.mkdir()
+            (redirected / "admin.sock.path").write_text(str(direct))
+            with socket.socket(socket.AF_UNIX) as server:
+                server.bind(str(direct))
+                server.listen(2)
+                for profile in [root, redirected]:
+                    with self.assertRaisesRegex(ValueError, "Stop the signing profile"):
+                        index.require_offline(profile)
+            index.require_offline(root)
+            index.require_offline(redirected)
 
-    def test_failed_update_preserves_previous_release(self):
-        xite = self.folder / LEGACY["address"]
-        for name in FILES:
-            target = xite / name
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(b"previous")
-        _, snapshot, config = registry(xite.name, listings())
-        with patch("build_index.command", side_effect=RuntimeError("Signing failed")):
+    def test_failed_upgrade_restores_the_entire_previous_directory(self):
+        with tempfile.TemporaryDirectory() as folder:
+            profile = Path(folder).resolve()
+            (profile / "private").mkdir()
+            xite = profile / "data" / TARGET
+            original = xite / "data/users/someone.epix/data.json"
+            original.parent.mkdir(parents=True)
+            original.write_bytes(b"old data")
             with self.assertRaisesRegex(RuntimeError, "Signing failed"):
-                sign("epix-server", self.folder, xite, {}, listings(), prior(snapshot, config), [REMOVE])
-        for name in FILES:
-            self.assertEqual((xite / name).read_bytes(), b"previous")
+                with index.clean_tree(profile, xite, True):
+                    self.assertEqual(list(xite.iterdir()), [])
+                    (xite / "content.json").write_bytes(b"new")
+                    raise RuntimeError("Signing failed")
+            self.assertEqual(original.read_bytes(), b"old data")
+            self.assertFalse((xite / "content.json").exists())
 
-@unittest.skipUnless(os.getenv("EPIX_SERVER"), "Set EPIX_SERVER to test offline signing")
-class SignedDirectoryTest(unittest.TestCase):
+
+@unittest.skipUnless(os.getenv("EPIX_SERVER"), "Set EPIX_SERVER to run native signing and import tests")
+class SignedPolicyTest(unittest.TestCase):
     def setUp(self):
         work = tempfile.TemporaryDirectory()
         self.addCleanup(work.cleanup)
-        self.folder = Path(work.name)
+        self.folder = Path(work.name).resolve()
         self.server = os.environ["EPIX_SERVER"]
         self.profile = self.folder / "author"
-        self.cli = [sys.executable, SCRIPTS / "build_index.py", "--server", self.server]
 
-    def run_cli(self, name, *args, success=True, stdin=None):
+    def release(self, name, *args, success=True, blocked=()):
         output = self.folder / name
-        result = subprocess.run([*self.cli, "--output-dir", output, *args],
-                                capture_output=True, text=True, check=False, input=stdin)
+        result = subprocess.run([sys.executable, SCRIPTS / "build_index.py", "--server", self.server,
+                                 "--output-dir", output, *args],
+                                capture_output=True, text=True, check=False)
         if not success:
             self.assertNotEqual(result.returncode, 0)
             self.assertFalse(output.exists())
-            return result.stderr
+            return
         self.assertEqual(result.returncode, 0, result.stderr)
+        if "--address" in args:
+            self.assertIn("old raw addresses", result.stderr)
         archive = next(output.glob("*.zip"))
         address = archive.stem
         with zipfile.ZipFile(archive) as bundle:
-            self.assertEqual(bundle.namelist(), [f"{address}/{path}" for path in sorted(FILES)])
-            bodies = {name: bundle.read(f"{address}/{name}") for name in FILES}
-        for path, raw in bodies.items():
-            self.assertEqual((output / address / path).read_bytes(), raw)
-        root = json.loads(bodies["content.json"])
+            self.assertEqual(bundle.namelist(), [f"{address}/content.json", f"{address}/index.html"])
+            for filename in index.FILES:
+                data = bundle.read(f"{address}/{filename}")
+                self.assertEqual(data, (output / address / filename).read_bytes())
+                for token in [TARGET.encode(), b"Legacy gallery", b"lockrs.json", b"removals.json",
+                              b"data/users", b"secret participant"]:
+                    self.assertNotIn(token, data)
+        public = output / address
+        self.assertEqual({item.name for item in public.iterdir()}, set(index.FILES))
+        root = index.read_root(public)
         self.assertEqual(root["merged_type"], "EpixLockrIndex")
-        self.assertIs(root["autodownloadoptional_default"], False)
-        self.assertEqual(set(root["files"]), {"index.html", "lockrs.json", "removals.json"})
-        self.assertEqual(root["includes"], {CHILD: {"hybrid_owner": True, "signers_required": 1}})
-        self.assertNotIn(b"lockrs.json", bodies["index.html"])
-        self.assertIn(b"Explore Lockrs", bodies["index.html"])
-        child = json.loads(bodies[CHILD])
-        self.assertEqual(child["user_contents"], json.loads(CHILD_TEMPLATE.read_bytes())["user_contents"])
-        self.assertEqual(child["files"], {})
-        self.assertEqual(set(child["signs"]), {address})
-        self.assertEqual(child["epix_publisher"], root["epix_publisher"])
-        settings = root["settings"]
-        self.assertEqual(settings["lockrsSha512"], hashlib.sha512(bodies["lockrs.json"]).hexdigest()[:64])
-        checkpoint = json.loads(bodies["removals.json"])["checkpoint"]
-        self.assertEqual(settings["removals"]["checkpoint"], checkpoint)
-        self.assertEqual(checkpoint["authority"], address)
-        return address, bodies
+        self.assertFalse(root.get("includes"))
+        self.assertEqual(set(root["files"]), {"index.html"})
+        self.assertEqual(root["settings"], {"communityIndex": index.policy(list(blocked))})
+        self.assertEqual((public / "index.html").read_bytes(), index.PAGE.encode())
+        return address
 
     def test_starter(self):
-        address, files = self.run_cli("starter", "--starter")
-        manager = json.loads((SCRIPTS / "starter/content.json").read_bytes())
-        self.assertEqual(address, manager["lockr_directory"])
-        for name in FILES:
-            self.assertEqual(files[name], (SCRIPTS / "index-starter" / name).read_bytes())
+        address = self.release("starter", "--starter")
+        self.assertEqual(address, MANAGER["lockr_directory"])
+        for name in index.FILES:
+            self.assertEqual((self.folder / "starter" / address / name).read_bytes(),
+                             (SCRIPTS / "index-starter" / name).read_bytes())
 
-    def test_upgrade_legacy_directory_at_same_address(self):
-        address = create(self.server, self.profile)
+    def test_new_profile_needs_no_listing_or_ballot_files(self):
+        address = self.release("fresh", "--data-dir", self.profile)
         xite = self.profile / "data" / address
-        root = json.loads((xite / "content.json").read_bytes())
-        root.update(merged_type="EpixLockrIndex", autodownloadoptional_default=False)
-        (xite / "content.json").write_text(json.dumps(root), encoding="utf-8")
-        (xite / "lockrs.json").write_bytes(listings(LEGACY))
-        command(self.server, self.profile, "siteSign", address, "--full")
-        updated, files = self.run_cli("upgrade", "--data-dir", self.profile, "--address", address,
-                                      "--entries", xite / "lockrs.json")
-        self.assertEqual(updated, address)
-        self.assertEqual(files["lockrs.json"], listings(LEGACY))
-        self.assertEqual(json.loads(files["removals.json"])["records"], [])
+        self.assertEqual({f.name for f in xite.iterdir() if not f.name.startswith(".")}, set(index.FILES))
 
-    def test_update_keeps_votes_private_and_preserves_the_checkpoint(self):
-        entries = self.folder / "entries.json"
-        decisions = self.folder / "decisions.json"
-        entries.write_bytes(listings(LEGACY, HYBRID))
-        decisions.write_text(json.dumps([REMOVE]), encoding="utf-8")
-        args = ["--data-dir", self.profile, "--entries", entries]
-        address, initial = self.run_cli("initial", *args)
-        xite = self.profile / "data" / address
-        vote = xite / "data/users/alice.epix/data.json"
-        vote.parent.mkdir()
-        vote.write_bytes(b'{"votes":"private-participant"}')
-        args.extend(["--address", address])
-        _, released = self.run_cli("filtered", *args, "--decisions", decisions)
-        self.assertEqual(json.loads(released["lockrs.json"]), json.loads(listings(LEGACY)))
-        self.assertEqual(released[CHILD], initial[CHILD])
-        for raw in released.values():
-            self.assertNotIn(HYBRID["address"].encode(), raw)
-            self.assertNotIn(HYBRID["name"].encode(), raw)
-            self.assertNotIn(b"private-participant", raw)
-        self.assertEqual(vote.read_bytes(), b'{"votes":"private-participant"}')
-        entries.write_bytes(listings())
-        _, latest = self.run_cli("latest", *args)
-        self.assertEqual(latest["removals.json"], released["removals.json"])
-        entries.write_bytes(listings(dict(HYBRID, name="Renamed")))
-        error = self.run_cli("blocked", *args, success=False)
-        self.assertIn("previously removed", error)
-        self.assertNotIn(HYBRID["address"], error)
-        self.assertEqual((xite / "content.json").read_bytes(), latest["content.json"])
-        (xite / "removals.json").unlink()
-        entries.write_bytes(listings())
-        self.run_cli("missing", *args, success=False)
+    def test_legacy_input_flags_do_not_create_a_profile(self):
+        for flag in ["--entries", "--decisions", "--community-stdin"]:
+            self.release("rejected", "--data-dir", self.profile, flag, "private", success=False)
+            self.assertFalse(self.profile.exists())
 
-    def test_community_signing_uses_only_the_exact_signed_active_list(self):
-        entries = self.folder / "entries.json"
-        entries.write_bytes(listings(LEGACY, HYBRID))
-        address, initial = self.run_cli("initial", "--data-dir", self.profile, "--entries", entries)
-        request = {
-            "address": address,
-            "rootSha512": hashlib.sha512(initial["content.json"]).hexdigest()[:64],
-            "removedKeys": [HYBRID_KEY],
-        }
-        args = ["--data-dir", self.profile, "--community-stdin"]
-        approved = json.dumps(request)
+    def legacy(self, with_registry=False):
+        address = index.create(self.server, self.profile)
         xite = self.profile / "data" / address
-        for flag in ["--entries", "--decisions", "--address"]:
-            self.run_cli("conflict", *args, flag, entries, success=False, stdin=approved)
-        unknown = dict(request, removedKeys=[HYBRID_KEY, "0" * 64])
-        error = self.run_cli("unknown", *args, success=False, stdin=json.dumps(unknown))
-        self.assertIn("current listing", error)
-        self.assertNotIn(HYBRID_KEY, error)
-        for name in ["content.json", "lockrs.json", "removals.json"]:
-            with self.subTest(tamper=name):
-                changed = initial[name] + b"\n"
-                (xite / name).write_bytes(changed)
-                self.run_cli("tampered", *args, success=False, stdin=approved)
-                self.assertEqual((xite / name).read_bytes(), changed)
-                (xite / name).write_bytes(initial[name])
-        self.assertEqual((xite / "content.json").read_bytes(), initial["content.json"])
-        updated, release = self.run_cli("approved", *args, stdin=approved)
-        self.assertEqual(updated, address)
-        self.assertEqual(json.loads(release["lockrs.json"]), json.loads(listings(LEGACY)))
-        snapshot = json.loads(release["removals.json"])
-        self.assertEqual(snapshot["checkpoint"]["sequence"], 2)
-        self.assertEqual(snapshot["records"][0]["removedKey"], HYBRID_KEY)
-        self.assertEqual(snapshot["records"][0]["reasonCode"], "policy")
-        self.assertEqual(release[CHILD], initial[CHILD])
-        error = self.run_cli("replay", *args, success=False, stdin=approved)
-        self.assertIn("changed after voting", error)
-        self.assertEqual((xite / "content.json").read_bytes(), release["content.json"])
+        root = index.read_root(xite)
+        root.update(merged_type=index.INDEX, description="Legacy gallery " + TARGET)
+        listings = index.encode({"version": 1, "lockrs": [{"address": TARGET, "name": "Legacy gallery"}]})
+        (xite / "lockrs.json").write_bytes(listings)
+        if with_registry:
+            snapshot = self.registry(address)
+            (xite / "removals.json").write_bytes(index.encode(snapshot))
+            root["settings"] = {"lockrsSha512": index.digest(listings), "removals": {
+                "checkpoint": snapshot["checkpoint"], "policyId": "epix-xite-removal-v1", "snapshot": "removals.json",
+            }}
+            root["includes"] = {index.CHILD: {"hybrid_owner": True, "signers_required": 1}}
+            child = json.loads((index.ROOT / "data-default/users/content.json-default").read_bytes())
+            child.update(address=address, inner_path=index.CHILD, modified=int(time.time()))
+            (xite / index.CHILD).parent.mkdir(parents=True)
+            (xite / index.CHILD).write_bytes(index.encode(child))
+        (xite / "content.json").write_bytes(index.encode(root))
+        index.command(self.server, self.profile, "siteSign", address, "--full")
+        if with_registry:
+            index.command(self.server, self.profile, "siteSign", address, "stored", index.CHILD)
+        return address, xite
+
+    def registry(self, address):
+        script = """
+        const Registry = require("./vendor/RemovalRegistry.js");
+        const [authority, removedKey] = process.argv.slice(1);
+        const policyId = "epix-xite-removal-v1";
+        const records = [{authority, policyId, removedKey, action: "remove", subjectKind: "address",
+          reasonCode: "policy", decisionId: "R-test", revision: 1}];
+        const snapshot = Registry.buildSnapshot({authority, policyId, sequence: 2, records,
+          issuedAt: Math.floor(Date.now() / 1000), expiresAt: 0});
+        process.stdout.write(JSON.stringify(snapshot));
+        """
+        return json.loads(subprocess.check_output(["node", "-e", script, address, KEY], cwd=index.ROOT))
+
+    def test_three_file_upgrade_preserves_address_and_private_source(self):
+        address, xite = self.legacy()
+        args = ["--data-dir", self.profile, "--address", address]
+        self.assertEqual(self.release("upgrade", *args), address)
+        self.assertFalse((xite / "lockrs.json").exists())
+        backup = next((self.profile / "private").glob("lockr-index-backup-*"))
+        self.assertIn(TARGET.encode(), (backup / address / "lockrs.json").read_bytes())
+
+    def test_five_file_upgrade_keeps_only_verified_hashes_on_subsequent_signs(self):
+        address, xite = self.legacy(with_registry=True)
+        vote = Path("data/users/alice.epix/data.json")
+        (xite / vote).parent.mkdir()
+        (xite / vote).write_bytes(b"secret participant")
+        args = ["--data-dir", self.profile, "--address", address]
+        self.assertEqual(self.release("upgrade", *args, blocked=[KEY]), address)
+        self.assertFalse((xite / "data").exists())
+        backup = next((self.profile / "private").glob("lockr-index-backup-*"))
+        self.assertEqual((backup / address / vote).read_bytes(), b"secret participant")
+        self.assertEqual(self.release("again", *args, blocked=[KEY]), address)
+
+    def test_tampered_or_missing_registry_never_resets_the_blocklist(self):
+        address, xite = self.legacy(with_registry=True)
+        root = (xite / "content.json").read_bytes()
+        args = ["--data-dir", self.profile, "--address", address]
+        snapshot = xite / "removals.json"
+        snapshot.write_bytes(snapshot.read_bytes().replace(KEY.encode(), b"a" * 64))
+        self.release("tampered", *args, success=False)
+        snapshot.unlink()
+        self.release("missing", *args, success=False)
+        self.assertEqual((xite / "content.json").read_bytes(), root)
+
+    def test_a_signed_registry_must_match_its_pinned_checkpoint(self):
+        address, xite = self.legacy(with_registry=True)
+        snapshot = xite / "removals.json"
+        snapshot.write_bytes(snapshot.read_bytes().replace(KEY.encode(), b"a" * 64))
+        index.command(self.server, self.profile, "siteSign", address, "--full")
+        self.release("inconsistent", "--data-dir", self.profile, "--address", address, success=False)
+        self.assertTrue((xite / "lockrs.json").is_file())
 
 
 if __name__ == "__main__":

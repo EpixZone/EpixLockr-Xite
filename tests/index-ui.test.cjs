@@ -44,7 +44,7 @@ async function page() {
     await button.onclick();
   };
 
-  const index = { entries: [listing], requests: [], votes: [], counts: new Map(), selected: null };
+  const index = { entries: [listing], requests: [], submissions: [], votes: [], counts: new Map(), selected: null };
   async function host(command) {
     if (command === "siteInfo") return { content, ...index.selected };
     if (command === "certXid") {
@@ -61,14 +61,21 @@ async function page() {
       this.moderation = null;
       if (index.error) throw new Error(index.error);
       if (add) index.entries = [listing];
-      this.moderation = { site: await host("siteInfo"), counts: index.counts };
+      this.moderation = { site: await host("siteInfo"), counts: index.counts, entries: index.entries };
       return index.entries;
+    }
+    async mine() {
+      return [{ address: hybrid, content: { title: "Personal" } }];
+    }
+    async publishListing(address, name) {
+      index.submissions.push({ address, name });
+      index.entries = name === null ? [] : [{ address, name, xid: voter.xid_directory }];
     }
     async vote(item, reason) {
       index.votes.push({ item, reason });
       if (index.voteError) throw new Error(index.voteError);
       index.counts.set(IndexPolicy.targetKey(item.address), { own: reason, total: 1, remove: 1 });
-      return { publish: { status: "published" } };
+      return "ok";
     }
   }
   let onSync;
@@ -92,7 +99,7 @@ async function page() {
   runInNewContext(readFileSync(require.resolve("../app.js"), "utf8"), browser);
   await settle();
   async function notify(address) {
-    onSync({ address, event: ["file_done", "data/users/reader.epix/data.json"] });
+    onSync({ address, event: ["community_index", true] });
     for (const fn of [...timers]) {
       if (timers.delete(fn)) fn();
     }
@@ -124,7 +131,7 @@ test("Explore waits for opt-in, selects an xID and refreshes after a vote", asyn
   assert.deepEqual(index.votes, [{ item: listing, reason: "scam" }]);
   assert.equal(index.requests.length, before + 1);
   assert.equal(get("panel").open, false);
-  assert.match(text("notice"), /Vote published/);
+  assert.match(text("notice"), /Vote signed/);
   assert.match(text("body"), /You voted · Scam or phishing/);
   assert.doesNotMatch(text("body"), /\bVote\b/);
 });
@@ -175,4 +182,28 @@ test("a withdrawn listing cannot be opened between refreshes", async () => {
   assert.equal(find("panel-body", "a").length, 0);
   assert.match(text("body"), /No Lockrs to show/);
   assert.match(text("notice"), /no longer available/);
+});
+
+test("listing and withdrawing a personal Lockr require explicit confirmation", async () => {
+  const { find, text, click, index } = await page();
+  index.selected = voter;
+  index.entries = [];
+  await click("Explore Lockrs", "navigation");
+  await click("List a Lockr", "actions");
+  assert.match(text("panel-body"), /reader\.epix/);
+  const [select] = find("panel-body", "select");
+  select.value = select.children[0].value;
+  select.onchange();
+  assert.ok(text("panel-body").includes(hybrid));
+  find("panel-body", "input")[0].value = "  Travel  ";
+  assert.deepEqual(index.submissions, []);
+  find("panel-body", "form")[0].onsubmit({ preventDefault() {} });
+  await settle();
+  assert.match(text("body"), /Listed by reader\.epix/);
+  await click("Withdraw");
+  assert.deepEqual(index.submissions, [{ address: hybrid, name: "Travel" }]);
+  await click("Withdraw listing", "panel-body");
+  await settle();
+  assert.deepEqual(index.submissions[1], { address: hybrid, name: null });
+  assert.match(text("body"), /No Lockrs to show/);
 });

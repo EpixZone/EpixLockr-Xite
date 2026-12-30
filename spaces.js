@@ -9,10 +9,8 @@ const Spaces = (() => {
   const storage = typeof FolderStore !== "undefined" ? FolderStore : require("./folder-store.js");
   const objects = typeof ObjectStore !== "undefined" ? ObjectStore : require("./object-store.js");
   const policy = typeof IndexPolicy !== "undefined" ? IndexPolicy : require("./index-policy.js");
-  const identity = typeof LockrIdentity !== "undefined" ? LockrIdentity : require("./identity.js");
   const PERSONAL = "EpixLockr";
   const DIRECTORY = "EpixLockrIndex";
-  const INDEX_LIMIT = 256 * 1024;
   const SETTING = "fileKey";
   const USER_FILE = /^data\/users\/([a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?\.epix)\/(data|content)\.json$/;
   const CHUNK = /^data\/objects\/[0-9a-f]{32}\/\d+\.bin$/;
@@ -20,20 +18,6 @@ const Spaces = (() => {
 
   function check(ok, message = "Invalid Lockr index.") {
     if (!ok) throw new Error(message);
-  }
-
-  function parseDirectory(raw) {
-    check(typeof raw === "string" && raw.length <= INDEX_LIMIT && encoder.encode(raw).length <= INDEX_LIMIT);
-    const data = JSON.parse(raw);
-    check(data?.version === 1 && Object.keys(data).length === 2 &&
-      Array.isArray(data.lockrs) && data.lockrs.length <= 1000);
-    const seen = new Set();
-    for (const item of data.lockrs) {
-      check(cipher.isLockrAddress(item?.address) && acl.validLabel(item.name, 60) &&
-        Object.keys(item).length === 2 && !seen.has(item.address));
-      seen.add(item.address);
-    }
-    return data.lockrs;
   }
 
   function permitted(site, type) {
@@ -101,7 +85,7 @@ const Spaces = (() => {
       this.call = call;
       this.address = site.content.address;
       this.directory = site.content.lockr_directory;
-      this.history = new policy.History(this.directory);
+      this.moderation = null;
       check(cipher.isLockrAddress(this.address) && site.content.lockr_manager === true &&
         !site.content.merged_type, "Invalid Lockr manager.");
     }
@@ -250,11 +234,17 @@ const Spaces = (() => {
           await new Promise(resolve => setTimeout(resolve, 500));
         }
       }
-      const cmd = policy.commands(this.call, address);
-      const state = await policy.read(cmd, address, parseDirectory);
-      const entries = await policy.project(state, this.history, this.call);
-      this.moderation = { counts: state.counts, site: state.site, cmd };
-      return entries;
+      this.moderation = await policy.read(this.call, address);
+      return this.moderation.entries;
+    }
+
+    async publishListing(address, name) {
+      const before = this.moderation?.site;
+      check(before?.xid_directory, "Select a linked xID first.");
+      if (name !== null) await this.owner(address);
+      await this.explore();
+      policy.sameIdentity(before, this.moderation?.site);
+      return this.moderation.publish(address, name);
     }
 
     ballot(item) {
@@ -263,7 +253,7 @@ const Spaces = (() => {
 
     async checkListing(item) {
       const entries = await this.explore();
-      check(entries?.some(current => current.address === item.address && current.name === item.name),
+      check(entries?.some(current => current.address === item.address && current.name === item.name && current.xid === item.xid),
         "This listing is no longer available.");
     }
 
@@ -271,15 +261,13 @@ const Spaces = (() => {
       const before = this.moderation?.site;
       check(before?.xid_directory && Object.hasOwn(policy.reasons, reason), "Select a linked xID first.");
       await this.checkListing(item);
-      const { site, cmd } = this.moderation;
-      check(site.xid_directory === before.xid_directory && site.auth_address === before.auth_address,
-        "The selected xID changed. Check the account before voting.");
+      policy.sameIdentity(before, this.moderation.site);
       check(!this.ballot(item)?.own, "This xID already voted on this listing.");
-      return identity.vote(cmd, this.directory, site, { removedKey: policy.targetKey(item.address), reason });
+      return this.moderation.vote(item.address, reason);
     }
   }
 
-  return { Manager, parseDirectory };
+  return { Manager };
 })();
 
 if (typeof module !== "undefined") module.exports = Spaces;

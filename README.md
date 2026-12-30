@@ -50,21 +50,24 @@ Unlock encrypted folders inside the corresponding Lockr.
 **Explore Lockrs** in the main Xite uses a separate public directory.
 Choose **Add index** and approve `Merger:EpixLockrIndex` to download it
 the first time. You can skip this permission and still manage your Lockrs.
-The app checks the signed directory's address, type, file size and hash
-before showing the names and addresses. Search locally and choose
-**Open Lockr** to visit one. Adding the index never downloads the listed
-Lockrs or their file chunks.
+EpixNet checks the signed directory policy and verifies the records it
+receives from other peers. Search locally and choose **Open Lockr** to
+visit one. Adding the index never downloads listed Lockrs or their files.
 
-Creating a Lockr does not list it automatically. The starter index is empty.
-Anyone with your address can still open your Lockr and read its public
-files. Encrypt files you want to restrict.
+Creating a Lockr keeps it out of the index until someone lists it.
+Choose **List a Lockr**, pick one of your own Lockrs and confirm its
+public name. Your xID and the address will be public. **Withdraw** removes
+your submission. Another person may submit a listing for the same address.
+The xID beside a listing identifies the submitter. It does not prove
+ownership. Anyone with the address can still open the Lockr and read its
+public files. Encrypt files you want to restrict.
 
 ### Vote on a listing
 
 Choose **Vote** next to a Lockr. You can vote to keep it or report malware,
 abuse or a scam without opening the Lockr. Your xID and vote are public.
 Each verified xID gets one vote per address across all linked identities.
-The app checks the signature and the active xID link before counting it.
+EpixNet checks the signature and active xID link when accepting a vote.
 
 Explore hides a listing automatically as soon as a peer verifies both rules.
 
@@ -73,15 +76,17 @@ Explore hides a listing automatically as soon as a peer verifies both rules.
   votes in the total. For example, 12 remove and 4 keep qualifies.
   With 10 remove and 4 keep the listing stays visible.
 
-There is no owner approval step. Peers can see different totals while
-votes sync. Each peer remembers removals locally, and the index publisher
-records them in the signed registry. Changing the name cannot bypass an
-address block. A clone with a different address is a separate listing.
+EpixNet runs this check during normal peer sync. The index owner can
+be offline. Peers can see different vote sets during a network split.
+After a peer accepts a removal, it drops the listing and associated
+metadata from its stored index and its replies to other peers. It keeps
+signed votes keyed by the address hash so stale listings and renames
+cannot restore that address. A clone with a new address is a separate
+listing.
 
-Votes and removal records identify the target by a hash of its address.
-They contain no target name, link, thumbnail or free text. Someone with
-an address can check its hash. Previously downloaded listings and old
-releases can still reveal an address. Delisting affects Explore only.
+Someone who already knows an address can check its hash. Older releases,
+offline peers, backups and third-party copies can still contain addresses.
+Removal affects Explore only.
 
 ## Use your Lockr
 
@@ -506,77 +511,42 @@ folder outside this project. Never distribute this private directory.
 Share the signed ZIP or seed the public xite from a node. Cloned owners
 can also edit the app assets in their own xite and sign the changes.
 
-### Package or publish an index
+### Package or upgrade an index
 
-The shipped public files in `scripts/index-starter/` form a signed empty
-index. To seed it unchanged, run this from the project root. The ZIP
-contains five public files under the index address. These are the signed
-root, the landing page, `lockrs.json`, `removals.json` and the signed xID
-directory policy in `data/users/content.json`. Each voter publishes their
-own data separately. Use Node.js 22.13+, Python 3.10+ and a build of
-EpixNet with `manifestGetVerified`. Older nodes cannot verify this index.
+Use an EpixNet release with `communityIndexList`, `communityIndexPut` and
+`communityIndexVote`. The signed directory in `scripts/index-starter/`
+contains only a policy in `content.json` and a landing page. Package the
+starter from the project root, import the ZIP and keep the index serving.
 
 ```sh
 python3 scripts/build_index.py --starter --server /path/to/epix-server --output-dir dist
 ```
 
-Import the ZIP at the printed path and run `siteVerify` with the index
-address. Start the node and keep it serving the index.
+EpixNet exchanges live listings and votes with other peers. No extra
+process, online signing key or per-removal release is needed. The index
+is public. Anyone with a linked xID can submit a signed record. Its
+signed policy names the manager allowed to access it through a merge.
 
-To curate a different directory, start with a copy of
-`scripts/index-starter/lockrs.json`. Add objects with only `address`
-and `name` to its `lockrs` array. Each full Xite address must be unique.
-Names may use up to 60 UTF-16 code units. The version 1 JSON file may
-contain up to 1,000 entries and occupy up to 256 KiB. Everything in
-this file will be public.
+To create a separate directory, use a new private profile outside the
+checkout. Set the manager's `lockr_directory` to the resulting address
+before signing the manager. If the manager has a different address, use
+its own signed starter when building the index.
 
 ```sh
 python3 scripts/build_index.py --server /path/to/epix-server \
-  --entries /path/to/lockrs.json --data-dir /new/private/index-profile \
-  --output-dir /new/public/index-release
+  --data-dir /new/private/index-profile --output-dir /new/public/index-release
 ```
 
-Keep the private signing profile outside the repository and separate from
-the public output. To update the list, use the same profile, pass
-`--address` with the index address and choose a fresh output directory.
-Seed the new signed release. Changing the directory address requires
-setting `lockr_directory` in the main manifest and signing the manager
-again. The first signed update of an old three-file index adds voting and
-initializes the removal registry. Keep the signing profile and its latest
-checkpoint together. The publisher rejects a previously removed address.
+To upgrade an existing index, stop its signing profile and add
+`--address "$index"` to the command. Use the existing private profile
+and a fresh release directory. The builder verifies the previous signed
+release, preserves blocked address hashes from its registry and builds
+a clean tree. Contributors need to resubmit active listings. Old voter
+files are not native ballots. Keep the private backup offline because it
+can contain old addresses. Never add it to the release. Deploy the clean
+package without copying any legacy files or databases. Verify the new
+index with `siteVerify` before sharing it.
 
-### Run the automatic index publisher
-
-Explore enforces the vote on each peer, even if the index signer is
-offline. Only the index key can change the original signed listing file.
-For an index you host, run this worker as a service alongside the node
-that serves it. Set it up once. No browser or manual review is needed.
-
-```sh
-mkdir -m 700 /path/to/release-queue
-node scripts/watch_index.cjs --server /path/to/epix-server \
-  --address "$index" --peer-port "$port" --node-dir /path/to/serving-node \
-  --data-dir /path/to/private/index-profile --output-dir /path/to/release-queue
-```
-
-Use the index address and the local node’s file server port. Run as the
-node user on Unix. Use three separate directories outside the repository.
-The dedicated signing profile must hold the same signed revision as the
-serving node. Keep its key private. Never expose the local admin socket,
-the signing profile or the release queue through a web server.
-
-The worker checks the local node every minute. It requires two complete
-scans with the same qualifying addresses and root before signing. Only
-hashes and the expected revision go to the signer through a local pipe.
-The signer removes those listings and advances the checkpoint. A temporary
-peer serves the five public files until the local node verifies the update.
-This peer uses direct networking and its file listener can accept incoming
-connections. The worker retries a pending delivery without signing again.
-
-Every peer checks the root and snapshot before showing listings. A known
-incomplete vote scan prevents a decision. Current limits are 2,048 voter
-directories, 256 votes per xID and 65,536 verified ballots per scan.
-The registry is limited to 10,000 records or 2 MiB, whichever comes first.
 The hash format and verifier come from the MIT-licensed
 [EpixSites removal registry](https://github.com/EpixZone/EpixSites-Xite/tree/bc6cf6ff4f782553a526922dd75103889418f99e).
 See `vendor/RemovalRegistry-LICENSE.txt`.
@@ -602,8 +572,8 @@ node tests/bulk.cjs
 ```
 
 Run the directory tests with `EPIX_SERVER` set to include offline
-creation and update of a signed index. The delivery test runs two local
-nodes when launched inside a loopback-only network namespace.
+creation and upgrade of a signed index. EpixNet's runtime tests exercise
+peer sync and automatic removal over loopback.
 The native clone test uses an
 EpixNet checkout with cached build dependencies. It verifies the manager,
 two generations of personal Lockrs, a named upload, range reads and a

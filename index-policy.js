@@ -1,186 +1,83 @@
 "use strict";
 
-// The index is optional. Policy reads and writes never target a listed Xite.
+// EpixNet verifies the signed directory policy, active linked signers and
+// removal evidence. The manager never reads legacy listing or voter files.
 const IndexPolicy = (() => {
   const Registry = typeof RemovalRegistry !== "undefined" ? RemovalRegistry : require("./vendor/RemovalRegistry.js");
   const cipher = typeof FileCrypto !== "undefined" ? FileCrypto : require("./vendor/crypto.js");
-  const identity = typeof LockrIdentity !== "undefined" ? LockrIdentity : require("./identity.js");
-  const policyId = "epix-xite-removal-v1";
-  const type = "EpixLockrIndex";
+  const acl = typeof Access !== "undefined" ? Access : require("./access.js");
   const reasons = Object.freeze({ malware: "Malware", abuse: "Abuse or exploitation", scam: "Scam or phishing", keep: "Keep listed" });
-  const hash = /^[0-9a-f]{64}$/;
+  const targetKey = address => Registry.targetKey("epix-xite-removal-v1", "address", address);
   const minimum = 10;
   const percent = 75;
-  const encoder = new TextEncoder();
-  const targetKey = address => Registry.targetKey(policyId, "address", address);
 
-  function check(ok, message = "Could not verify index moderation. Refresh to try again.") {
+  function check(ok, message = "Could not verify the Lockr index. Update EpixNet and try again.") {
     if (!ok) throw new Error(message);
   }
 
-  // Ballots are signed for the index and the canonical address commitment.
-  // Count a verified xID once even when it uses multiple linked identities.
-  function tally(votes, own) {
-    const totals = new Map();
-    for (const { name, removedKey, reason } of votes) {
-      if (!identity.isName(name) || !Object.hasOwn(reasons, reason) || !hash.test(removedKey)) continue;
-      if (!totals.has(removedKey)) totals.set(removedKey, new Map());
-      const voters = totals.get(removedKey);
-      if (!voters.has(name)) voters.set(name, reason);
+  function project(result, own) {
+    check(result?.version === 1 && result.minimum === minimum && result.percent === percent &&
+      Array.isArray(result.entries) && result.entries.length <= 8192 && result.counts &&
+      typeof result.counts === "object" && !Array.isArray(result.counts));
+    const counts = new Map(Object.entries(result.counts));
+    for (const [key, count] of counts) {
+      check(/^[0-9a-f]{64}$/.test(key) && Number.isSafeInteger(count?.total) && count.total >= 0 &&
+        Number.isSafeInteger(count.remove) && count.remove >= 0 && count.remove <= count.total &&
+        (count.own === null || Object.hasOwn(reasons, count.own)) && typeof count.removed === "boolean");
     }
-    const counts = new Map();
-    for (const [key, voters] of totals) {
-      let remove = 0;
-      for (const reason of voters.values()) if (reason !== "keep") remove++;
-      const total = voters.size;
-      counts.set(key, { remove, total, own: voters.get(own),
-        removed: remove >= minimum && 100 * remove >= percent * total });
+    const visible = new Map();
+    for (const item of result.entries) {
+      if (item?.slot !== "listing") continue;
+      const { address, xid, key, value } = item;
+      check(cipher.isLockrAddress(address) && targetKey(address) === key);
+      if (counts.get(key)?.removed || !acl.isName(xid) || !acl.validLabel(value?.name, 60)) continue;
+      if (!visible.has(key) || xid === own) visible.set(key, { address, name: value.name, xid });
     }
-    return counts;
+    return { entries: [...visible.values()], counts };
   }
 
-  // Require the signed, complete registry even when no one has reported a
-  // listing. Only the verified index manifest supplies its checkpoint.
-  function registryFor(root, raw) {
-    const config = root.settings?.removals;
-    check(config?.policyId === policyId && config.snapshot === "removals.json");
-    const registry = new Registry({ policyId, authority: root.address });
-    check(registry.accept(raw, { trustedCheckpoint: config.checkpoint }).ok);
-    check(registry.records.every(record => record.subjectKind === "address" && record.action === "remove"));
-    return registry;
-  }
-
-  function validateFloor(floor, checkpoint) {
-    if (floor === undefined) return [];
-    check(Number.isSafeInteger(floor?.sequence) && floor.sequence >= 1 && hash.test(floor.root));
-    check(floor.sequence < checkpoint.sequence ||
-      (floor.sequence === checkpoint.sequence && floor.root === checkpoint.root), "The index is out of date. Refresh to retry.");
-    check(Array.isArray(floor.keys) && floor.keys.length <= Registry.MAX_RECORDS &&
-      floor.keys.every(key => typeof key === "string" && hash.test(key)));
-    return floor.keys;
-  }
-
-  // Persist only hashes and a rollback floor. A local preference can hide a
-  // listing here but can never serve as proof to another peer or publisher.
-  class History {
-    constructor(address) {
-      this.key = "lockrModeration_" + address;
-    }
-
-    async remember(call, checkpoint, decisions) {
-      const storage = await call("wrapperGetLocalStorage", []) ?? {};
-      check(typeof storage === "object" && !Array.isArray(storage));
-      const prior = storage[this.key];
-      const keys = new Set([...validateFloor(this.last, checkpoint), ...validateFloor(prior, checkpoint), ...decisions]);
-      check(keys.size <= Registry.MAX_RECORDS);
-      const floor = { sequence: checkpoint.sequence, root: checkpoint.root, keys: [...keys].sort() };
-      if (JSON.stringify(floor) !== JSON.stringify(prior)) {
-        await call("wrapperSetLocalStorage", { ...storage, [this.key]: floor });
-      }
-      this.last = floor;
-      return keys;
-    }
-  }
-
-  function requireIndex(site, address) {
+  async function siteFor(call, address) {
+    const site = (await call("mergerSiteList", [true]))[address];
     check(site?.address === address && site.content?.address === address &&
-      site.content.merged_type === type && site.settings?.serving === true, "Reconnect to the signed Lockr index.");
+      site.content.merged_type === "EpixLockrIndex" && site.settings?.serving === true);
     return site;
   }
 
-  async function readRoot(cmd, address) {
-    const raw = await cmd("manifestGetVerified", { inner_path: "content.json", max_bytes: 1024 * 1024 });
-    check(typeof raw === "string", "Update EpixNet to verify the Lockr index.");
-    const root = JSON.parse(raw);
-    check(root?.address === address && root.merged_type === type && root.includes?.["data/users/content.json"]);
-    return { raw, root };
-  }
-
-  async function readSigned(cmd, root, inner_path, max) {
-    const file = root.files?.[inner_path];
-    check(Number.isSafeInteger(file?.size) && file.size > 0 && file.size <= max && hash.test(file.sha512));
-    const raw = await cmd("fileGet", { inner_path, required: false, max_bytes: file.size });
-    check(typeof raw === "string" && raw.length <= file.size);
-    const bytes = encoder.encode(raw);
-    check(bytes.length === file.size && cipher.sha512(bytes) === file.sha512, "Index changed. Try Refresh.");
-    return raw;
-  }
-
-  async function read(cmd, address, parseDirectory) {
-    const site = requireIndex(await cmd("siteInfo"), address);
-    const { raw, root } = await readRoot(cmd, address);
-    const snapshot = await readSigned(cmd, root, "removals.json", Registry.MAX_BYTES);
-    const registry = registryFor(root, snapshot);
-    const listings = await readSigned(cmd, root, "lockrs.json", 256 * 1024);
-    check(root.settings.lockrsSha512 === root.files["lockrs.json"].sha512);
-    const entries = parseDirectory(listings);
-    const { votes, truncated } = await identity.readVotes(cmd, address, site);
-    // A missing voter file can change the denominator. Do not settle a
-    // removal, or expose a potentially removed listing, from a partial scan.
-    check(!truncated, "Waiting for the index votes to sync and verify. Refresh to retry.");
-    check((await readRoot(cmd, address)).raw === raw, "Index changed. Try Refresh.");
-    const current = requireIndex(await cmd("siteInfo"), address);
-    check(current.xid_directory === site.xid_directory && current.auth_address === site.auth_address &&
-      current.cert_user_id === site.cert_user_id,
+  function sameIdentity(before, current) {
+    check(before && current && before.xid_directory === current.xid_directory &&
+      before.auth_address === current.auth_address && before.cert_user_id === current.cert_user_id,
       "The selected xID changed. Refresh to retry.");
-    return { site, root, rootSha512: cipher.sha512(encoder.encode(raw)), registry, entries,
-      counts: tally(votes, site.xid_directory) };
   }
 
-  function communityKeys({ entries, counts }) {
-    return entries.map(item => targetKey(item.address)).filter(key => counts.get(key)?.removed);
-  }
+  async function read(call, address) {
+    check(cipher.isLockrAddress(address));
+    const inner_path = "merged-EpixLockrIndex/" + address + "/content.json";
+    const site = await siteFor(call, address);
+    const result = await call("communityIndexList", { inner_path });
+    sameIdentity(site, await siteFor(call, address));
+    const state = project(result, site.xid_directory);
 
-  async function project(state, history, call) {
-    const { registry, entries } = state;
-    const decisions = registry.records.map(item => item.removedKey).concat(communityKeys(state));
-    const hidden = await history.remember(call, registry.checkpoint, decisions);
-    return entries.filter(item => !hidden.has(targetKey(item.address)));
-  }
-
-  // Delegate only the signed index and voter paths. The reporting dialog
-  // has no access to an owner's signing key, the catalog or personal files.
-  function commands(call, address) {
-    const prefix = "merged-" + type + "/" + address + "/";
-    let signer;
-    return async (command, params = {}) => {
-      if (command === "siteInfo") {
-        signer = null;
-        const site = requireIndex((await call("mergerSiteList", [true]))[address], address);
-        signer = identity.indexSigner(site, address);
-        return site;
+    async function write(command, params) {
+      check(acl.isName(site.xid_directory) && cipher.isLockrAddress(site.auth_address), "Select a linked xID first.");
+      sameIdentity(site, await siteFor(call, address));
+      const saved = await call(command, { inner_path, ...params });
+      check(saved === "ok", "Could not confirm this change. Refresh to check the index.");
+    }
+    return {
+      ...state, site,
+      vote(target, reason) {
+        check(Object.hasOwn(reasons, reason) && state.entries.some(item => item.address === target));
+        return write("communityIndexVote", { address: target, reason });
+      },
+      publish(target, name) {
+        check(cipher.isLockrAddress(target) && (name === null || acl.validLabel(name, 60)));
+        check(!state.counts.get(targetKey(target))?.removed, "This address is no longer listed.");
+        return write("communityIndexPut", { address: target, slot: "listing", value: name === null ? null : { name } });
       }
-      if (command === "ecdsaSign") {
-        check(Array.isArray(params) && params.length === 1 &&
-          identity.votePayload(address, signer, params[0]), "Unsupported index operation.");
-        return call(command, params);
-      }
-      if (["ecdsaVerify", "xidResolveName"].includes(command)) return call(command, params);
-      const path = Array.isArray(params) ? params[0] : params.inner_path;
-      const user = /^data\/users\/([a-z0-9-]+\.epix)\/(content|data)\.json$/.exec(path);
-      const self = user && user[1] === signer?.name;
-      const data = user?.[2] === "data";
-      const manifest = user?.[2] === "content";
-      const allowed = {
-        manifestGetVerified: path === "content.json",
-        dirList: path === "data/users" && params.stats === true,
-        fileRules: manifest,
-        fileGet: params.required === false && (data || manifest || path === "lockrs.json" || path === "removals.json"),
-        fileWrite: self && data && Array.isArray(params),
-        fileWriteSign: self && data && params.privatekey == null && typeof params.expected_base64 === "string",
-        siteSign: self && manifest && params.privatekey == null,
-        sitePublish: self && manifest && params.sign === false
-      };
-      check(allowed[command] === true, "Unsupported index operation.");
-      const inner_path = prefix + path;
-      if (manifest && command === "fileGet") {
-        return call("manifestGetVerified", { inner_path, max_bytes: params.max_bytes });
-      }
-      return call(command, Array.isArray(params) ? [inner_path, ...params.slice(1)] : { ...params, inner_path });
     };
   }
 
-  return { targetKey, minimum, percent, reasons, tally, History, commands, read, project, registryFor, communityKeys };
+  return { targetKey, minimum, percent, reasons, read, project, sameIdentity };
 })();
 
 if (typeof module !== "undefined") module.exports = IndexPolicy;

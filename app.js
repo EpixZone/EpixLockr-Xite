@@ -344,7 +344,7 @@
   // for the open one, leaving its catalog, identity and key access untouched.
   function syncChanged(info) {
     if (exploring && info?.address === manager.directory &&
-      ["file_done", "file_deleted", "site_changed"].includes(info.event?.[0])) {
+      ["community_index", "file_done", "file_deleted", "site_changed"].includes(info.event?.[0])) {
       clearTimeout(indexTimer);
       indexTimer = setTimeout(refreshIndex, 350);
     }
@@ -1958,14 +1958,12 @@
     show("Vote on this listing", details,
       node("p", "Your xID, vote and the hash of this address will be public. You can vote once per Lockr. Your vote is final.", "note"),
       form("Submit vote", async () => {
-        let result;
         try {
-          result = await manager.vote(item, choice.value);
+          await manager.vote(item, choice.value);
         } finally {
           await explore();
         }
-        return result.publish.status === "published" ? "Vote published." :
-          "Vote signed locally. EpixNet could not confirm delivery to other peers.";
+        return "Vote signed. EpixNet will sync it with peers.";
       }, field("Vote as " + xid, choice)));
   }
 
@@ -1975,9 +1973,57 @@
     const vote = ballot?.own
       ? node("small", "You voted · " + IndexPolicy.reasons[ballot.own])
       : button(signedIn ? "Vote" : "Select xID to vote", signedIn ? () => reviewListing(item, true) : chooseXid, "", "moderation");
-    return group("row listing", group("tile", icon("lockr")),
-      group("grow listing-details", node("strong", item.name), node("code", item.address), voteSummary(ballot)),
-      group("actions", vote, button("Open Lockr", () => reviewListing(item, false))));
+    const details = group("grow listing-details", node("strong", item.name), node("code", item.address));
+    if (item.xid) details.append(node("small", "Listed by " + item.xid));
+    details.append(voteSummary(ballot));
+    const actions = group("actions", vote, button("Open Lockr", () => reviewListing(item, false)));
+    if (signedIn && signedIn === item.xid) actions.append(button("Withdraw", () => withdrawListing(item)));
+    return group("row listing", group("tile", icon("lockr")), details, actions);
+  }
+
+  function withdrawListing(item) {
+    show("Withdraw listing", node("strong", item.name), node("code", item.address),
+      node("p", "This removes your submission from Explore. Your Lockr and its files stay online. Other people’s submissions are separate."),
+      button("Withdraw listing", async () => {
+        try {
+          await manager.publishListing(item.address, null);
+        } finally {
+          await explore();
+        }
+        return "Listing withdrawn.";
+      }, "danger"));
+  }
+
+  async function publishListing() {
+    const xid = Files.selectedXid(manager.moderation.site);
+    if (!xid) return chooseXid();
+    const sites = await manager.mine();
+    if (!sites?.length) {
+      return show("List a Lockr", node("p", "Connect or create a personal Lockr before listing it."),
+        button("My Lockrs", myLockrs));
+    }
+    const target = node("select");
+    const name = input(60);
+    const address = node("code");
+    for (const site of sites) {
+      const title = site.content.title || "My Lockr";
+      target.append(Object.assign(node("option", title + " · " + site.address.slice(-8)), { value: site.address }));
+    }
+    target.onchange = () => {
+      address.textContent = target.value;
+      const existing = manager.moderation.entries.find(item => item.xid === xid && item.address === target.value);
+      name.value = existing?.name || "";
+    };
+    target.onchange();
+    show("List a Lockr", form("Publish listing", async () => {
+      try {
+        await manager.publishListing(target.value, name.value.trim());
+      } finally {
+        await explore();
+      }
+      return "Listing signed. EpixNet will sync it with peers.";
+    }, field("Your Lockr", target), address, field("Public listing name", name),
+    node("p", "Your xID " + xid + ", the name and the address will be public. This updates any listing you already submitted for this Lockr.", "note")));
   }
 
   async function explore(add = false) {
@@ -1997,6 +2043,7 @@
         "This downloads a separate directory. It won’t add your Lockrs to the list or download anyone’s files.",
         "Add index", () => explore(true));
     }
+    $("actions").append(button("List a Lockr", publishListing, "primary", "plus"));
     body.append(group("owner", node("span", "Index", "tag"), node("code", manager.directory)));
     body.append(node("p", "Each verified xID gets one vote per Lockr. Explore automatically hides a listing when at least " +
       IndexPolicy.minimum + " xIDs vote to remove it and they account for at least " + IndexPolicy.percent + "% of all votes on that listing.", "note"));

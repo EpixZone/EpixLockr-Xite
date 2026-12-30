@@ -3,13 +3,13 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const { createHash } = require("node:crypto");
-const { Manager, parseDirectory } = require("../spaces.js");
+const { Manager } = require("../spaces.js");
 const { legacy, hybrid } = require("./lockrs.cjs");
 const { address: main } = require("../scripts/starter/content.json");
 const template = require("../content.json");
 const index = template.lockr_directory;
 const entries = [{ address: legacy, name: "Café" }, { address: hybrid, name: "Gallery" }];
-const raw = JSON.stringify({ version: 1, lockrs: entries });
+const { targetKey } = require("../index-policy.js");
 
 function declaration(text) {
   return {
@@ -59,6 +59,7 @@ function fixture() {
           settings: { serving: true }
         };
         return "ok";
+      case "communityIndexList": return files.directory;
       case "fileGet": return files[params[0] || params.inner_path];
       case "manifestGetVerified": return files[params.inner_path];
       case "dirList": return [];
@@ -248,37 +249,29 @@ test("an existing index permission does not cause a download on refresh", async 
   assert.deepEqual(paramsFor("fileGet"), []);
 });
 
-test("only explicit exploration adds the index, verifies its bytes and never adds listed Lockrs", async () => {
+test("only explicit exploration adds the index and never adds listed Lockrs", async () => {
   const { manager, files, paramsFor } = fixture();
-  const prefix = "merged-EpixLockrIndex/" + index + "/";
-  const root = structuredClone(require("../scripts/index-starter/content.json"));
-  root.files["lockrs.json"] = declaration(raw);
-  root.settings.lockrsSha512 = root.files["lockrs.json"].sha512;
-  files[prefix + "content.json"] = JSON.stringify(root);
-  files[prefix + "removals.json"] = require("node:fs").readFileSync(
-    require.resolve("../scripts/index-starter/removals.json"), "utf8");
-  files[prefix + "lockrs.json"] = raw;
+  const xid = "editor.epix";
+  files.directory = {
+    version: 1, minimum: 10, percent: 75, counts: {},
+    entries: entries.map(({ address, name }) => ({
+      address, key: targetKey(address), xid, slot: "listing", value: { name }
+    }))
+  };
   assert.equal(await manager.explore(), null);
   assert.deepEqual(paramsFor("wrapperPermissionAdd"), []);
+  assert.deepEqual(paramsFor("communityIndexList"), []);
+  assert.deepEqual(await manager.explore(true), entries.map(item => ({ ...item, xid })));
+  assert.deepEqual(paramsFor("communityIndexList"), [
+    { inner_path: "merged-EpixLockrIndex/" + index + "/content.json" }
+  ]);
+  files.directory = null;
+  await assert.rejects(manager.explore(), /verify the Lockr index/);
+  assert.equal(manager.moderation, null);
   assert.deepEqual(paramsFor("fileGet"), []);
-  assert.deepEqual(await manager.explore(true), entries);
-  assert.deepEqual(paramsFor("manifestGetVerified").map(p => p.inner_path), Array(2).fill(prefix + "content.json"));
-  assert.deepEqual(paramsFor("fileGet").map(p => p.inner_path), [prefix + "removals.json", prefix + "lockrs.json"]);
-  assert.ok(paramsFor("fileGet").every(p => p.required === false && p.max_bytes > 0));
-  files[prefix + "lockrs.json"] = raw.replace("Gallery", "Changed");
-  await assert.rejects(manager.explore(), /Index changed/);
+  assert.deepEqual(paramsFor("manifestGetVerified"), []);
   assert.deepEqual(paramsFor("wrapperPermissionAdd"), [["Merger:EpixLockrIndex"]]);
   assert.deepEqual(paramsFor("mergerSiteAdd"), [[index]]);
-});
-
-test("an index contains only unique Lockr addresses and display names", () => {
-  assert.deepEqual(parseDirectory(raw), entries);
-  for (const lockrs of [
-    [entries[0], entries[0]], [{ address: "../" + legacy, name: "Invalid" }],
-    [{ ...entries[0], name: "Hidden\u202e" }], [{ ...entries[0], files: ["image.jpg"] }]
-  ]) {
-    assert.throws(() => parseDirectory(JSON.stringify({ version: 1, lockrs })));
-  }
 });
 
 test("the manager forwards xID key commands only for the approved Lockr, setting and linked signer", async () => {
