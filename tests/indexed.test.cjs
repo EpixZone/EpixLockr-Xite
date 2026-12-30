@@ -871,6 +871,37 @@ test("an encrypted read already in flight cannot return its bytes after the sign
   checkClosed(stream, "NotAllowedError", "Access revoked");
 });
 
+test("a retired range checks the signed grant before the site update notification arrives", async () => {
+  const { alice, item, root, setReaders, stream } = await activeVideo();
+  const response = holdReply(alice.library, "fileReadRange", new Error("File has no signed optional declaration"));
+  const next = stream.read(mib, mib + 1);
+  await response.started;
+  await setReaders([]);
+  // The node already retired the object. The wrapper has not delivered updated yet.
+  const cached = stream.read(0, 1);
+  response.release();
+  await Promise.all([next, cached].map(read => assert.rejects(read, /Access revoked/)));
+  checkClosed(stream, "NotAllowedError", "Access revoked");
+  assert.deepEqual(alice.paths("manifestGetVerified"), ["content.json"]);
+  assert.deepEqual(alice.paths("fileReadRange"), [disk.path(alice.library.publicFolders(), item)]);
+  assert.equal(stream.transfer.delivered, 1);
+  notifyReader(alice.library, root);
+  checkClosed(stream, "NotAllowedError", "Access revoked");
+});
+
+test("an ordinary range failure with an unchanged grant preserves the error and the reader", async () => {
+  const { alice, stream } = await activeVideo();
+  const response = holdReply(alice.library, "fileReadRange", new Error("Range unavailable"));
+  const failed = assert.rejects(stream.read(mib, mib + 1), /Range unavailable/);
+  await response.started;
+  response.release();
+  await failed;
+  assert.deepEqual(alice.paths("manifestGetVerified"), ["content.json"]);
+  assert.equal(stream.signal.aborted, false);
+  assert.deepEqual(await stream.read(0, 1), Uint8Array.of(3));
+  stream.close();
+});
+
 test("a missing range cannot mask a pending revocation on a Lockr opened by alias", async () => {
   const { alice, root, setReaders, stream } = await activeVideo();
   const response = holdReply(alice.library, "fileReadRange", new Error("Range unavailable"));

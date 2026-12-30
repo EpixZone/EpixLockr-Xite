@@ -453,7 +453,8 @@ const Files = (() => {
       changed = true;
       pending ??= review();
     }
-    async function ready() {
+    async function ready(recheck = false) {
+      if (recheck && !pending && !signal.aborted) update();
       while (pending && !signal.aborted) await Promise.race([pending, stopped]);
       signal.throwIfAborted();
     }
@@ -2075,8 +2076,8 @@ const Files = (() => {
         this.#watches.add(watch);
         if (this.#updated) watch.update();
       }
-      const ready = async () => {
-        if (watch) await watch.ready();
+      const ready = async (recheck = false) => {
+        if (watch) await watch.ready(recheck);
         active();
       };
 
@@ -2095,9 +2096,10 @@ const Files = (() => {
             this.readChunk(entry, index, undefined, ready, transfer).then(resolve, reject)
               .finally(() => signal.removeEventListener("abort", stop));
           }).catch(async error => {
-            // A retired object can disappear while its replacement grant
-            // is being checked. Let that result explain why playback ended.
-            await ready();
+            // A node can retire a range before the update notification
+            // arrives. Check the signed grant once, joining any current check.
+            // A still-authorized reader gets the original transfer error.
+            await ready(true);
             throw error;
           });
           await ready();
