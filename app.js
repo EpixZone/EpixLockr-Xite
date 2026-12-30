@@ -1789,8 +1789,17 @@
     });
   }
 
+  function stoppedUpload(context, error, aborted) {
+    const { queue, list, editor } = context;
+    list.draw();
+    if (queue.completed) render();
+    editor.lastElementChild.textContent = aborted ? "Resume upload" : "Retry upload";
+    if (!aborted) throw error;
+    return "Paused. Resume here or reselect the remaining files with the same settings later.";
+  }
+
   async function submitQueue(context) {
-    const { lockr, queue, grants, editor, list, thumbnail, restart, resumable, type } = context;
+    const { lockr, queue, grants, editor, thumbnail, restart, resumable, type } = context;
     const ready = () => library === lockr && canUpload(lockr) && folderId === queue.folder && folderType === type;
     if (!ready()) throw new Error("Reopen the destination folder.");
     const choices = grants ? grants.value() : { folder: queue.folder };
@@ -1806,11 +1815,7 @@
       await sendBatch(context, choices, { signal: paused.signal, discard, ready, report, thumbnails });
     } catch (error) {
       if (!ready()) return;
-      list.draw();
-      if (queue.completed) render();
-      editor.lastElementChild.textContent = paused.signal.aborted ? "Resume upload" : "Retry upload";
-      if (!paused.signal.aborted) throw error;
-      return "Paused. Resume here or reselect the remaining files with the same settings later.";
+      return stoppedUpload(context, error, paused.signal.aborted);
     } finally {
       if (activity === task) activity = null;
       for (const control of controls) control.disabled = false;
