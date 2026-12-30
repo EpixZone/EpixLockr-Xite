@@ -133,7 +133,8 @@ const AttachmentPicker = (() => {
     const stem = dot > 0 ? file.name.slice(0, dot) : file.name;
     const suffix = dot > 0 ? file.name.slice(dot) : "";
     let name = file.name;
-    for (let n = 2; names.has(normalized(name)); n++) name = stem + " (" + n + ")" + suffix;
+    let n = 2;
+    while (names.has(normalized(name))) name = stem + " (" + n++ + ")" + suffix;
     names.add(normalized(name));
     if (name === file.name) return file;
     return new File([file], name, { type: file.type, lastModified: file.lastModified });
