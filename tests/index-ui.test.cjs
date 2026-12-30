@@ -66,6 +66,11 @@ async function page() {
       if (add) index.entries = [listing];
       this.moderation = {
         site: await host("siteInfo"), counts: index.counts, entries: index.entries, itemVotes: index.itemVotes,
+        moderation: index.moderation, canSetModeration: index.canSetModeration,
+        setModeration(enabled) {
+          index.moderation = enabled;
+          return index.published !== false;
+        },
         voteFile(address, id, reason) {
           index.fileVotes.push({ address, id, reason });
           if (index.voteError) throw new Error(index.voteError);
@@ -457,4 +462,36 @@ test("a newly reported removal on another file also invalidates the visible fold
   assert.doesNotMatch(text("body"), /Old\.pdf|Guide\.pdf/);
   assert.match(text("body"), /Browse public files/);
   assert.deepEqual(catalog.requests, [true, false]);
+});
+
+test("only the index owner can pause and resume voting without an xID", async () => {
+  const { click, text, index } = await page();
+  await click("Explore Lockrs", "navigation");
+  assert.match(text("body"), /Community voting is on/);
+  assert.doesNotMatch(text("actions"), /Manage voting/);
+  index.canSetModeration = true;
+  await click("Refresh", "actions");
+  await click("Manage voting", "actions");
+  assert.match(text("panel-body"), /Previous removals stay blocked/);
+  assert.equal(index.moderation, undefined);
+  await click("Turn off voting", "panel-body");
+  assert.equal(index.moderation, false);
+  assert.match(text("body"), /Community voting is off/);
+  assert.doesNotMatch(text("body"), /Select xID to vote|No votes/);
+  assert.match(text("actions"), /List a Lockr/);
+  await click("Manage voting", "actions");
+  index.published = false;
+  await click("Turn on voting", "panel-body");
+  assert.match(text("notice"), /signed locally/);
+  assert.match(text("body"), /Select xID to vote/);
+});
+
+test("file lists remain accessible without vote controls while community voting is paused", async t => {
+  const { index, browse, text } = await publicPage(t);
+  index.moderation = false;
+  index.selected = voter;
+  await browse();
+  assert.match(text("body"), /Community voting is off/);
+  assert.match(text("body"), /Open file/);
+  assert.doesNotMatch(text("body"), /Vote on file|No votes yet/);
 });

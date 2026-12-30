@@ -27,6 +27,8 @@ const IndexPolicy = (() => {
     check(result?.version === 1 && result.minimum === minimum && result.percent === percent &&
       Array.isArray(result.entries) && result.entries.length <= 8192 && result.counts &&
       typeof result.counts === "object" && !Array.isArray(result.counts));
+    const { moderation = true, canSetModeration = false } = result;
+    check(typeof moderation === "boolean" && typeof canSetModeration === "boolean");
     const counts = new Map(Object.entries(result.counts));
     for (const [key, count] of counts) {
       check(/^[0-9a-f]{64}$/.test(key) && Number.isSafeInteger(count?.total) && count.total >= 0 &&
@@ -42,7 +44,7 @@ const IndexPolicy = (() => {
       if (counts.get(key)?.removed || !acl.isName(xid) || !acl.validLabel(value?.name, 60)) continue;
       if (!visible.has(key) || xid === own) visible.set(key, { address, name: value.name, xid });
     }
-    return { entries: [...visible.values()], counts, itemVotes: result.itemVotes === true };
+    return { entries: [...visible.values()], counts, moderation, canSetModeration, itemVotes: result.itemVotes === true };
   }
 
   async function siteFor(call, address) {
@@ -56,6 +58,18 @@ const IndexPolicy = (() => {
     check(before && current && before.xid_directory === current.xid_directory &&
       before.auth_address === current.auth_address && before.cert_user_id === current.cert_user_id,
       "The selected xID changed. Refresh to retry.");
+  }
+
+  async function setVoting(call, address, inner_path, state, enabled) {
+    check(state.canSetModeration && enabled === !state.moderation, "Only the index owner can change voting.");
+    await siteFor(call, address);
+    const saved = await call("communityIndexSetModeration", { inner_path, enabled, expected: state.moderation });
+    check(saved === "ok", "Could not confirm the voting setting. Refresh the index.");
+    try {
+      return await call("sitePublish", { inner_path, sign: false }) === "ok";
+    } catch {
+      return false;
+    }
   }
 
   async function read(call, address) {
@@ -74,11 +88,16 @@ const IndexPolicy = (() => {
     }
     return {
       ...state, site,
+      setModeration(enabled) {
+        return setVoting(call, address, inner_path, state, enabled);
+      },
       vote(target, reason) {
+        check(state.moderation, "Community voting is off for this index.");
         check(Object.hasOwn(reasons, reason) && state.entries.some(item => item.address === target));
         return write("communityIndexVote", { address: target, reason });
       },
       voteFile(address, itemId, reason) {
+        check(state.moderation, "Community voting is off for this index.");
         check(state.itemVotes && Object.hasOwn(reasons, reason));
         check(state.entries.some(item => item.address === address), "This listing is no longer available.");
         const ballot = state.counts.get(fileKey(address, itemId));

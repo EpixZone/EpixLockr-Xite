@@ -62,6 +62,18 @@ The xID beside a listing identifies the submitter. It does not prove
 ownership. Anyone with the address can still open the Lockr and read its
 public files. Encrypt files you want to restrict.
 
+### Manage community voting
+
+Community voting starts on. In **Explore Lockrs**, the owner of the
+connected index can select **Manage voting** and confirm the change.
+EpixNet signs that index's policy with its owner key and publishes the
+change. Owning a personal Lockr gives no control over the shared index.
+
+While voting is off, people can still browse public files, list Lockrs
+and withdraw their submissions. Previously removed listings and files
+stay blocked. Resuming voting keeps earlier votes and the same thresholds.
+The comment setting under **Manage Lockr** is independent.
+
 ### Browse and vote on public files
 
 In **Explore Lockrs**, choose **Browse public files** on one listing.
@@ -109,7 +121,7 @@ copies can retain earlier results.
 ## Use your Lockr
 
 - Open **Manage Lockr** to rename **My Lockr** and choose whether to show
-  approved comments. Choose **New public folder** or **New encrypted
+  comments on public files. Choose **New public folder** or **New encrypted
   folder**. Open the destination folder to see **Upload**.
   Only the Lockr owner can upload or remove files. Anyone can browse
   public files without an xID.
@@ -150,11 +162,18 @@ copies can retain earlier results.
   to see each peer's last reported coverage. For encrypted files the strip
   covers the stored ciphertext. Peers can supply different parts of the
   same request. Opening the panel only reads local reports.
-- **Moderation** lets the owner approve, dismiss or hide comments, block
-  authors and unblock them. Only public files accept comments. A signed
-  comment is public immediately, even while waiting for approval. Moderation
-  controls how the Lockr displays it. An approval binds the comment text,
-  author, display name, timestamp, Lockr address, room and message ID.
+- Each Lockr requires comment approval by default. Only the owner can change
+  this in **Manage Lockr**. Turn off **Require my approval before showing
+  comments** to show eligible comments immediately, including any awaiting
+  review. Turning approval back on shows only comments you explicitly
+  approved. **Show comments on public files** controls visibility separately.
+- In **Moderation**, approve, dismiss or hide comments, or block and unblock
+  signing addresses across this Lockr. Hidden comments and blocked authors
+  stay hidden in either mode. At 1,024 hidden or dismissed comments, approval
+  stays on so older comments that leave the list can only return for review.
+  Signed comments are public even while awaiting approval. Each approval
+  covers the exact text, author, display name, timestamp, Lockr address,
+  room and message ID.
 
 ## Work with several files
 

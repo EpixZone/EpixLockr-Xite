@@ -983,16 +983,41 @@
     return result;
   }
 
+  const reviewLimit = "The list of hidden and dismissed comments is full. Approval stays on to keep older hidden comments from reappearing.";
+
+  function commentSettings(catalog) {
+    const { required, full } = Files.commentReview(catalog);
+    const enabled = Object.assign(node("input"), { type: "checkbox", checked: catalog.comments });
+    const approval = Object.assign(node("input"), { type: "checkbox", checked: required, disabled: full });
+    const visibility = node("label", null, "choice");
+    visibility.append(enabled, node("span", "Show comments on public files"));
+    const review = node("label", null, "choice");
+    review.append(approval, node("span", "Require my approval before showing comments"));
+    const hint = node("small");
+    hint.setAttribute("aria-live", "polite");
+    function describe() {
+      if (full) hint.textContent = reviewLimit;
+      else if (approval.checked) hint.textContent = "Only comments you approve can appear on your files.";
+      else hint.textContent = "When comments are on, even comments awaiting review will appear immediately. Hidden comments and blocked authors stay hidden.";
+    }
+    approval.onchange = describe;
+    describe();
+    return {
+      controls: group("", visibility, review, hint),
+      value: () => ({ comments: enabled.checked, requireCommentApproval: approval.checked })
+    };
+  }
+
   function manage(lockr) {
     const title = input(60, lockrName(lockr));
-    const enabled = Object.assign(node("input"), { type: "checkbox", checked: lockr.catalog.comments });
+    const comments = commentSettings(lockr.catalog);
     const used = new TextEncoder().encode(lockr.raw).length;
     const meter = node("progress");
     meter.max = 8 * 1048576;
     meter.value = used;
     meter.setAttribute("aria-label", "Catalog usage");
-    show("Manage Lockr", form("Save changes", () => update(lockr, { name: title.value.trim(), comments: enabled.checked }),
-      field("Lockr name", title), group("choice", enabled, node("span", "Show approved comments on public files"))),
+    show("Manage Lockr", form("Save changes", () => update(lockr, { name: title.value.trim(), ...comments.value() }),
+      field("Lockr name", title), comments.controls),
       group("note", node("strong", "Catalog · " + size(used) + " of 8 MiB"), meter,
         node("small", countText(lockr.catalog.files.length) + " files in this Lockr. Each folder holds up to 4,096 files. Shared keys also use catalog space.")),
       node("small", "Your files, Lockr name and moderation decisions stay with this address. Only the owner can change them."),
@@ -2134,7 +2159,7 @@
     const { visible } = Files.commentsFor(lockr, lockr.messages);
     const posts = visible.filter(item => item.file === entry.id);
     for (const item of posts) feedback.append(comment(lockr, item, true));
-    if (!posts.length) feedback.append(node("small", "No approved comments yet."));
+    if (!posts.length) feedback.append(node("small", "No comments yet."));
     $("panel-body").append(feedback);
     if (!lockr.usingXid) $("panel-body").append(button("Use xID to comment", profile));
     else if (!lockr.catalog.blocked.includes(lockr.profile.author)) $("panel-body").append(commentForm(lockr, entry));
@@ -2142,7 +2167,10 @@
 
   function commentForm(lockr, entry) {
     const text = input(500);
-    return form("Submit comment", async () => {
+    const { required } = Files.commentReview(lockr.catalog);
+    const policy = required ? "The owner reviews comments before they appear here." :
+      "Comments appear here without review. The owner can hide them later.";
+    return form(required ? "Submit comment" : "Post comment", async () => {
       const value = text.value.trim();
       if (!value) throw new Error("Type a comment first.");
       const post = await lockr.publicPost({
@@ -2150,17 +2178,18 @@
       });
       close();
       await refresh();
-      return post.publish.status === "local_only" ? "Comment saved locally. Waiting for peers." : "Submitted for review.";
-    }, field("Public comment", text), node("small", "Your xID and signed comment are public immediately. The Lockr owner chooses which comments appear here."));
+      if (post.publish.status === "local_only") return "Comment saved locally. Waiting for peers.";
+      return required ? "Submitted for review." : "Comment posted.";
+    }, field("Public comment", text), node("small", "Your xID and signed comment are public immediately. " + policy));
   }
 
-  function comment(lockr, item, approved) {
+  function comment(lockr, item, visible) {
     const card = group("comment", node("strong", item.display_name), node("code", item.author), node("p", item.text));
     if (lockr.own) {
       const catalog = lockr.catalog;
       const controls = group("actions");
-      if (!approved) controls.append(button("Approve", () => update(lockr, { approved: [...catalog.approved, item.digest] }), "primary"));
-      controls.append(button(approved ? "Hide" : "Dismiss", () => update(lockr, Files.dismiss(catalog, item.digest))));
+      if (!visible) controls.append(button("Approve", () => update(lockr, { approved: [...catalog.approved, item.digest] }), "primary"));
+      controls.append(button(visible ? "Hide" : "Dismiss", () => update(lockr, Files.dismiss(catalog, item.digest))));
       if (!item.own) controls.append(button("Block author", () => update(lockr, {
         blocked: [...catalog.blocked, item.author]
       }), "danger"));
@@ -2170,10 +2199,17 @@
   }
   function moderation(lockr, body) {
     $("actions").replaceChildren(button("Manage Lockr", () => manage(lockr)));
-    const { pending, visible } = Files.commentsFor(lockr, library.messages);
-    body.append(node("p", "Only approved comments appear on your public files. Blocking an author hides their comments across your Lockr. The underlying signed posts remain public."));
+    const { required, full } = Files.commentReview(lockr.catalog);
+    const { pending, visible } = Files.commentsFor(lockr, lockr.messages);
     if (!lockr.catalog.comments) body.append(node("p", "Comments are disabled.", "note"));
-    for (const [title, posts] of [["Awaiting review", pending], ["Approved", visible]]) {
+    else body.append(node("p", required ? "Only approved comments appear on your public files." :
+      "Comments appear on your public files without review. You can hide them here."));
+    if (full) body.append(node("p", reviewLimit, "note"));
+    body.append(node("p", "Blocking an author hides comments from that signing address across your Lockr. The signed posts remain public."));
+    const sections = [];
+    if (required) sections.push(["Awaiting review", pending]);
+    if (lockr.catalog.comments) sections.push([required ? "Approved" : "Visible comments", visible]);
+    for (const [title, posts] of sections) {
       body.append(node("h3", title + " (" + posts.length + ")"));
       for (const post of posts) {
         const file = lockr.catalog.files.find(item => item.id === post.file);
@@ -2392,11 +2428,50 @@
     else void run(explore);
   }
 
+  function votingOn() {
+    return manager.moderation?.moderation !== false;
+  }
+
+  function manageIndexVoting(scope) {
+    const index = manager.moderation;
+    if (scope !== indexView || !index?.canSetModeration) return;
+    const enable = !votingOn();
+    const action = enable ? "Turn on voting" : "Turn off voting";
+    const note = enable ?
+      "Verified xIDs can vote again. Existing votes still count." :
+      "Pause new votes on Lockrs and files in this index. Previous removals stay blocked. Listings and withdrawals still work.";
+    show("Community voting", node("code", manager.directory), node("p", note),
+      node("small", "This signs the index policy with your local owner key and publishes it to peers."),
+      button(action, async () => {
+        if (scope !== indexView || manager.moderation !== index) return;
+        let published;
+        try {
+          published = await index.setModeration(enable);
+        } finally {
+          if (scope === indexView) await explore();
+        }
+        if (!published) return "Voting setting signed locally. Publish the index again to reach peers.";
+        return enable ? "Community voting turned on." : "Community voting turned off.";
+      }, "primary"));
+  }
+
+  function votingInfo(body, scope) {
+    const note = votingOn() ?
+      "Community voting is on. Each verified xID gets one vote per Lockr. Explore automatically hides a listing when at least " +
+        IndexPolicy.minimum + " xIDs vote to remove it and they account for at least " + IndexPolicy.percent + "% of all votes on that listing." :
+      "Community voting is off for this index. Previous removals stay blocked.";
+    body.append(node("p", note, "note"));
+    if (manager.moderation.canSetModeration) {
+      $("actions").append(button("Manage voting", () => manageIndexVoting(scope), "", "moderation"));
+    }
+  }
+
   function voteSummary(ballot) {
-    if (!ballot) return node("small", "No votes yet");
+    if (!votingOn()) return [];
+    if (!ballot) return [node("small", "No votes yet")];
     const { remove, total } = ballot;
-    return node("small", remove + " to remove · " + (total - remove) + " to keep",
-      remove >= 2 ? "flagged" : "");
+    return [node("small", remove + " to remove · " + (total - remove) + " to keep",
+      remove >= 2 ? "flagged" : "")];
   }
 
   async function verifyIndex(scope, check) {
@@ -2415,7 +2490,7 @@
     if (!await verifyIndex(scope, () => manager.checkListing(item))) return;
     scope.refresh();
     const ballot = manager.ballot(item);
-    const details = group("listing-details", node("strong", item.name), node("code", item.address), voteSummary(ballot));
+    const details = group("listing-details", node("strong", item.name), node("code", item.address), ...voteSummary(ballot));
     if (action === "browse") {
       if (!manager.moderation.itemVotes) return explore();
       scope.review = item;
@@ -2427,14 +2502,14 @@
         }, "primary", "folder"));
     }
     if (action === "open") {
-      const warning = ballot?.remove >= 2
+      const warning = votingOn() && ballot?.remove >= 2
         ? "Several people have reported this Lockr. Only continue if you trust the source."
         : "Opening this Lockr visits a separate Xite.";
       scope.link = lockrLink(item.address);
       return show("Open Lockr", details, node("p", warning, "note"), scope.link);
     }
     const xid = Files.selectedXid(manager.moderation.site);
-    if (!xid || ballot?.own) return explore();
+    if (!votingOn() || !xid || ballot?.own) return explore();
     show("Vote on this listing", details,
       node("p", "Your xID, vote and the hash of this address will be public. You can vote once per Lockr. Your vote is final.", "note"),
       voteForm(scope, xid, reason => manager.vote(item, reason)));
@@ -2460,20 +2535,21 @@
     }, field("Vote as " + xid, choice));
   }
 
-  function voteButton(ballot, label, review) {
-    if (ballot?.own) return node("small", "You voted · " + IndexPolicy.reasons[ballot.own]);
-    if (!Files.selectedXid(manager.moderation.site)) return button("Select xID to vote", chooseXid, "", "moderation");
-    return button(label, review, "", "moderation");
+  function voteButtons(ballot, label, review) {
+    if (!votingOn()) return [];
+    if (ballot?.own) return [node("small", "You voted · " + IndexPolicy.reasons[ballot.own])];
+    if (!Files.selectedXid(manager.moderation.site)) return [button("Select xID to vote", chooseXid, "", "moderation")];
+    return [button(label, review, "", "moderation")];
   }
 
   function listingRow(scope, item) {
     const ballot = manager.ballot(item);
     const signedIn = Files.selectedXid(manager.moderation.site);
-    const vote = voteButton(ballot, "Vote", () => reviewListing(scope, item, "vote"));
+    const vote = voteButtons(ballot, "Vote", () => reviewListing(scope, item, "vote"));
     const details = group("grow listing-details", node("strong", item.name), node("code", item.address));
     if (item.xid) details.append(node("small", "Listed by " + item.xid));
-    details.append(voteSummary(ballot));
-    const actions = group("actions", vote);
+    details.append(...voteSummary(ballot));
+    const actions = group("actions", ...vote);
     if (manager.moderation.itemVotes === true) {
       actions.append(button("Browse public files", () => reviewListing(scope, item, "browse"), "", "folder"));
     }
@@ -2502,6 +2578,7 @@
     };
     const folders = catalog.folders.filter(child => child.parent === folder);
     const source = group("listing-details public-source", node("strong", item.name), node("code", item.address));
+    if (!votingOn()) source.append(node("small", "Community voting is off for this index."));
     body.replaceChildren(source, publicPath(catalog.folders, folder, navigate));
     publicResults(body, scope, folders, files, navigate);
   }
@@ -2576,8 +2653,8 @@
   function publicFileRow(scope, file) {
     const ballot = manager.fileBallot(file);
     const { kind } = fileItem(file);
-    const details = group("grow listing-details", node("strong", file.name), node("small", size(file.size)), voteSummary(ballot));
-    const actions = group("actions", voteButton(ballot, "Vote on file", () => reviewFile(scope, file, true)),
+    const details = group("grow listing-details", node("strong", file.name), node("small", size(file.size)), ...voteSummary(ballot));
+    const actions = group("actions", ...voteButtons(ballot, "Vote on file", () => reviewFile(scope, file, true)),
       button("Open file", () => reviewFile(scope, file, false)));
     return group("row listing", group("tile " + kind, icon(kind)), details, actions);
   }
@@ -2587,18 +2664,18 @@
     const ballot = manager.fileBallot(file);
     if (manager.moderation?.itemVotes !== true || ballot?.removed || !scope.refresh()) return explore();
     const details = group("listing-details", node("strong", file.name), node("small", size(file.size) + " · " + scope.source.name),
-      node("code", file.address), node("code", file.id), voteSummary(ballot));
+      node("code", file.address), node("code", file.id), ...voteSummary(ballot));
     if (!vote) {
       const url = new URL("/" + file.address + "/", $("home").href);
       url.searchParams.set("file", file.id);
-      const warning = ballot?.remove >= 2 ? "Several people have reported this file. " : "";
+      const warning = votingOn() && ballot?.remove >= 2 ? "Several people have reported this file. " : "";
       scope.link = Object.assign(node("a", "Open in Lockr", "button primary"),
         { href: url.href, target: "_blank", rel: "noopener noreferrer" });
       return show("Open public file", details, node("p", warning +
         "This opens the file in the source Lockr in a new tab. Continue only if you trust this source.", "note"), scope.link);
     }
     const xid = Files.selectedXid(manager.moderation.site);
-    if (!xid || ballot?.own) return;
+    if (!votingOn() || !xid || ballot?.own) return;
     show("Vote on this file", details,
       node("p", "Your xID, vote and a hash of the source address and file ID will be public. You can vote once per file. Your vote is final.", "note"),
       node("p", "Explore hides this file when at least " + IndexPolicy.minimum + " xIDs vote to remove it and they account for at least " +
@@ -2673,8 +2750,7 @@
     }
     $("actions").append(button("List a Lockr", publishListing, "primary", "plus"));
     body.append(group("owner", node("span", "Index", "tag"), node("code", manager.directory)));
-    body.append(node("p", "Each verified xID gets one vote per Lockr. Explore automatically hides a listing when at least " +
-      IndexPolicy.minimum + " xIDs vote to remove it and they account for at least " + IndexPolicy.percent + "% of all votes on that listing.", "note"));
+    votingInfo(body, scope);
     if (!entries.length) return body.append(node("p", "No Lockrs to show."));
     const search = input(100, indexSearch);
     search.type = "search";

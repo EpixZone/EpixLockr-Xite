@@ -4,7 +4,7 @@ const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const { createHash } = require("node:crypto");
 const { File } = require("node:buffer");
-const { Library } = require("../library.js");
+const { Library, COMMENT_ROOM, commentsFor, dismiss } = require("../library.js");
 const { tokenFor, page } = require("../folder-store.js");
 const cipher = require("../vendor/crypto.js");
 const Access = require("../access.js");
@@ -213,6 +213,31 @@ test("opening a Lockr, browsing a folder and following a link read only their ow
   assert.deepEqual(reopened.library.catalog.files, library.catalog.files);
   assert.deepEqual(reopened.paths("fileNeed"), []);
   assert.ok(!reopened.paths("fileGet").some(path => path.startsWith("data/objects/")));
+});
+
+test("only the owner can change approval and indexed visitors apply the signed setting to public files", async () => {
+  const { library, client, photos, files } = await fixture();
+  await library.upload(note, null, noop, { folder: photos });
+  const file = library.catalog.files[0].id;
+  const visitor = await client();
+  const author = visitor.library;
+  await author.loadFolder(photos, "public");
+  await author.publicPost({ room: COMMENT_ROOM, text: JSON.stringify({ hub: address, file, text: "Nice!" }) });
+  await assert.rejects(author.save({ ...author.catalog, requireCommentApproval: false }), /owner required/);
+  assert.deepEqual(visitor.paths("fileWrite"), []);
+  const read = async () => {
+    const { library: guest } = await client(secondReader);
+    await guest.loadFolder(photos, "public");
+    return commentsFor(guest, guest.messages).visible;
+  };
+  assert.deepEqual(await read(), []);
+  await library.save({ ...library.catalog, requireCommentApproval: false });
+  assert.equal(JSON.parse(files.get(catalogPath)).requireCommentApproval, false);
+  const [comment] = await read();
+  assert.equal(comment.text, "Nice!");
+  const reopened = (await client(owner)).library;
+  await reopened.save({ ...reopened.catalog, ...dismiss(reopened.catalog, comment.digest) });
+  assert.deepEqual(await read(), []);
 });
 
 test("new public and encrypted files require a folder before any write", async () => {

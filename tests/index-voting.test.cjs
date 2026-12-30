@@ -72,6 +72,10 @@ async function fixture() {
         assert.ok(params.inner_path.endsWith("/data/catalog.json"));
         return "ok";
       case "fileGet": return source.get(params);
+      case "sitePublish":
+        writes.push([command, params]);
+        return reply.publish ?? "ok";
+      case "communityIndexSetModeration":
       case "communityIndexVote":
       case "communityIndexPut":
         writes.push([command, params]);
@@ -233,4 +237,47 @@ test("anonymous readers may browse with consent but cannot vote", async () => {
   const [entry] = await rows();
   await assert.rejects(manager.voteFile(entry, "keep"), /linked xID/);
   assert.deepEqual(writes, []);
+});
+
+test("voting defaults on, needs the index owner to change it and rejects malformed settings", async () => {
+  const { manager, result, writes, directory, reply } = await fixture();
+  assert.equal(manager.moderation.moderation, true);
+  assert.equal(manager.moderation.canSetModeration, false);
+  await assert.rejects(manager.moderation.setModeration(false), /index owner/);
+  assert.deepEqual(writes, []);
+  for (const malformed of [{ moderation: null }, { canSetModeration: "true" }]) {
+    assert.throws(() => project({...result, ...malformed}), /verify/);
+  }
+  result.canSetModeration = true;
+  delete directory.xid_directory;
+  await manager.explore();
+  await assert.rejects(manager.moderation.setModeration(true), /index owner/);
+  assert.equal(await manager.moderation.setModeration(false), true);
+  assert.deepEqual(writes.splice(0), [
+    ["communityIndexSetModeration", {inner_path, enabled:false, expected:true}],
+    ["sitePublish", {inner_path, sign:false}]
+  ]);
+  result.moderation = false;
+  await manager.explore();
+  reply.status = "stale";
+  await assert.rejects(manager.moderation.setModeration(true), /confirm/);
+  assert.equal(writes.length, 1);
+  reply.status = "ok";
+  reply.publish = "failed";
+  assert.equal(await manager.moderation.setModeration(true), false);
+});
+
+test("paused voting still filters earlier removals and supports browsing and listing edits", async () => {
+  const { manager, result, rows, writes } = await fixture();
+  result.moderation = false;
+  result.counts[item] = removed;
+  const [entry] = await rows();
+  assert.equal(entry.id, sibling.id);
+  await assert.rejects(manager.voteFile(entry, "abuse"), /voting is off/);
+  await assert.rejects(manager.vote(target, "abuse"), /voting is off/);
+  assert.deepEqual(writes, []);
+  await manager.publishListing(hybrid, null);
+  assert.equal(writes[0][0], "communityIndexPut");
+  result.counts[key] = removed;
+  assert.deepEqual(await manager.explore(), []);
 });

@@ -254,6 +254,7 @@ const Files = (() => {
 
   function validateCatalog(catalog, lockrAddress) {
     check(catalog?.version === 1 && typeof catalog.comments === "boolean");
+    if (Object.hasOwn(catalog, "requireCommentApproval")) check(typeof catalog.requireCommentApproval === "boolean");
     check(Array.isArray(catalog.files) && catalog.files.length <= MAX_FILES, capacityError);
     check(catalog.name === "" || validLabel(catalog.name, 60));
     // Drop the retired public link list when an older catalog is upgraded.
@@ -279,8 +280,16 @@ const Files = (() => {
     return catalog;
   }
 
+  // Older catalogs require approval. A full dismissal list can already have
+  // evicted hidden comments, so only an explicit approval may show them.
+  function commentReview(catalog) {
+    const full = catalog.dismissed.length >= MODERATION_LIMIT;
+    return { required: full || catalog.requireCommentApproval !== false, full };
+  }
+
   function commentsFor(lockr, messages) {
     const { comments, blocked, dismissed, approved, files } = lockr.catalog;
+    const { required } = commentReview(lockr.catalog);
     const visible = [];
     const pending = [];
     const publicFiles = new Set(files.filter(file => !file.envelope).map(file => file.id));
@@ -296,8 +305,9 @@ const Files = (() => {
       if (comment?.hub !== lockr.address || !publicFiles.has(comment.file) || !validLabel(comment.text, 500)) continue;
       const item = { ...post, display_name: accountLabel(post.display_name, lockr.identities?.get(post.author)), digest,
         text: comment.text, file: comment.file };
-      if (comments && approved.includes(digest)) visible.push(item);
-      else if (lockr.own && !approved.includes(digest)) pending.push(item);
+      if (required && !approved.includes(digest)) {
+        if (lockr.own) pending.push(item);
+      } else if (comments) visible.push(item);
     }
     return { visible, pending };
   }
@@ -2041,7 +2051,8 @@ const Files = (() => {
       }
     }
   }
-  return { Library, selectedXid, commentsFor, dismiss, parseCatalog, parseLink, passwordRequest, contacts, address, fileId, media, COMMENT_ROOM, KEY_ROOM };
+  return { Library, selectedXid, commentReview, commentsFor, dismiss, parseCatalog, parseLink,
+    passwordRequest, contacts, address, fileId, media, COMMENT_ROOM, KEY_ROOM };
 })();
 
 if (typeof module !== "undefined") module.exports = Files;

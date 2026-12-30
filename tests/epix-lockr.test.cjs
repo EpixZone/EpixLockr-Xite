@@ -7,7 +7,7 @@ const { File, resolveObjectURL } = require("node:buffer");
 const { readFileSync } = require("node:fs");
 const { createContext, runInContext } = require("node:vm");
 const {
-  Library, commentsFor, contacts, dismiss, media, parseCatalog, parseLink, COMMENT_ROOM, KEY_ROOM
+  Library, commentReview, commentsFor, contacts, dismiss, media, parseCatalog, parseLink, COMMENT_ROOM, KEY_ROOM
 } = require("../library.js");
 const cipher = require("../vendor/crypto.js");
 const Access = require("../access.js");
@@ -805,6 +805,46 @@ test("approval binds the full verified comment and ignores private files, other 
   }
 });
 
+test("immediate display requires a signed boolean and preserves moderation decisions across mode changes", () => {
+  for (const invalid of ["false", 0, null, {}, []]) {
+    const raw = JSON.stringify({ ...template, requireCommentApproval: invalid });
+    assert.throws(() => parseCatalog(raw, lockr), /Invalid Lockr data/);
+  }
+  const file = "a".repeat(32), privateId = "b".repeat(32);
+  const post = (text, changes = {}) => ({
+    id: "c".repeat(64), author: reader, room: COMMENT_ROOM, display_name: "Alex", sent_at: 123,
+    text: JSON.stringify({ hub: lockr, file, text }), ...changes
+  });
+  const messages = [post("Approved"), post("Awaiting review"), post("Hidden"),
+    post("Blocked", { author: outsider }), post("Other room", { room: KEY_ROOM }),
+    post("Other Lockr", { text: JSON.stringify({ hub: parent, file, text: "Other Lockr" }) }),
+    post("Encrypted", { text: JSON.stringify({ hub: lockr, file: privateId, text: "Encrypted" }) }),
+    post("Invalid", { text: "bad json" })];
+  const catalog = { ...template, blocked: [outsider], files: [{ id: file }, { id: privateId, envelope: {} }] };
+  const source = { own: true, address: lockr, catalog };
+  const pending = () => commentsFor(source, messages).pending;
+  const visible = () => commentsFor(source, messages).visible.map(item => item.text);
+  assert.equal(commentReview(catalog).required, true);
+  const [approved, waiting, hidden] = pending();
+  catalog.approved = [approved.digest];
+  Object.assign(catalog, dismiss(catalog, hidden.digest));
+  assert.deepEqual(visible(), ["Approved"]);
+  assert.deepEqual(pending(), [waiting]);
+  catalog.requireCommentApproval = false;
+  assert.deepEqual(pending(), []);
+  assert.deepEqual(visible(), ["Approved", "Awaiting review"]);
+  source.own = false;
+  assert.deepEqual(visible(), ["Approved", "Awaiting review"]);
+  catalog.comments = false;
+  assert.deepEqual(visible(), []);
+  catalog.comments = true;
+  catalog.requireCommentApproval = true;
+  assert.deepEqual(visible(), ["Approved"]);
+  assert.deepEqual(pending(), []);
+  source.own = true;
+  assert.deepEqual(pending(), [waiting]);
+});
+
 test("untrusted names cannot carry direction overrides into contact or comment labels", () => {
   const key = cipher.publicKey(cipher.newSeed());
   const file = "a".repeat(32);
@@ -843,6 +883,27 @@ test("a full dismissal list drops its oldest entry and never blocks moderation",
   await library.save({ ...library.catalog, ...next });
   // Dismissing the same comment again keeps one entry and evicts nothing.
   assert.deepEqual(dismiss(library.catalog, digest(5000)).dismissed, next.dismissed);
+});
+
+test("rotating a full hide list never makes the oldest hidden comment visible without approval", () => {
+  const file = "a".repeat(32);
+  const post = { id: "c".repeat(64), author: reader, room: COMMENT_ROOM, display_name: "Alex",
+    sent_at: 123, text: JSON.stringify({ hub: lockr, file, text: "Hidden" }) };
+  const catalog = { ...template, requireCommentApproval: false, files: [{ id: file }] };
+  const source = { own: true, address: lockr, catalog };
+  const view = () => commentsFor(source, [post]);
+  const [{ digest }] = view().visible;
+  const id = n => n.toString(16).padStart(64, "0");
+  catalog.dismissed = [digest, ...Array.from({ length: 1022 }, (_, i) => id(i))];
+  assert.deepEqual(commentReview(catalog), { required: false, full: false });
+  Object.assign(catalog, dismiss(catalog, id(1022)));
+  assert.deepEqual(commentReview(catalog), { required: true, full: true });
+  assert.deepEqual(view(), { visible: [], pending: [] });
+  Object.assign(catalog, dismiss(catalog, id(1023)));
+  assert.equal(catalog.dismissed.includes(digest), false);
+  assert.equal(view().pending[0].digest, digest);
+  source.own = false;
+  assert.deepEqual(view(), { visible: [], pending: [] });
 });
 
 test("failed catalog writes and concurrent edits clean up only the current upload", async () => {
@@ -1289,6 +1350,44 @@ function rowNames(body) {
   return controls(body).filter(node => node.className === "row-title")
     .map(button => button.children.find(child => child.tag === "span").textContent);
 }
+
+test("Manage Lockr separates comment visibility from approval and owners can hide an immediate comment", async () => {
+  const { client } = fixture();
+  const { library } = client(owner);
+  await library.refresh();
+  await library.upload(note, null, noop);
+  const visitor = client(reader).library;
+  await visitor.refresh();
+  const file = library.catalog.files[0].id;
+  await visitor.publicPost({ room: COMMENT_ROOM, text: JSON.stringify({ hub: lockr, file, text: "New comment" }) });
+  const guest = await libraryView(visitor);
+  assert.equal(guest.buttons.has("Manage Lockr"), false);
+  const { elements, buttons } = await libraryView(library, null, false, { TextEncoder });
+  const open = async () => {
+    await buttons.get("Manage Lockr").onclick();
+    const form = elements["panel-body"].firstElementChild;
+    const [enabled, approval] = form.elements.filter(item => item.type === "checkbox");
+    return { form, enabled, approval };
+  };
+  const { form, enabled, approval } = await open();
+  assert.ok(enabled.checked && approval.checked && !approval.disabled);
+  approval.checked = false;
+  approval.onchange();
+  assert.ok(controls(form).some(item => item.textContent?.includes("awaiting review")));
+  form.onsubmit({ preventDefault: noop });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(library.catalog.comments, true);
+  assert.equal(library.catalog.requireCommentApproval, false);
+  await buttons.get("Moderation").onclick();
+  const shows = text => controls(elements.body).some(item => item.textContent === text);
+  assert.ok(shows("Visible comments (1)") && shows("New comment"));
+  await buttons.get("Hide").onclick();
+  assert.ok(shows("Visible comments (0)") && !shows("New comment"));
+  const full = Array.from({ length: 1024 }, (_, i) => i.toString(16).padStart(64, "0"));
+  await library.save({ ...library.catalog, dismissed: full });
+  const forced = await open();
+  assert.ok(forced.approval.checked && forced.approval.disabled && !forced.enabled.disabled);
+});
 
 function syncView(enabled, cmd) {
   return libraryView({
