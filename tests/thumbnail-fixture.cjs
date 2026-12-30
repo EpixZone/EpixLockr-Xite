@@ -6,4 +6,6 @@ const jpeg =
   "EkJST/2wBDAQYGBgkICREJCREkGBQYJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk" +
   "JCQkJCT/wAARCAACAAQDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAb/xAAUEAEAAAAAAAAAAAAAAAAAAA" +
   "AA/8QAFAEBAAAAAAAAAAAAAAAAAAAABf/EABQRAQAAAAAAAAAAAAAAAAAAAAD/2gAMAwEAAhEDEQA/AIMA4Of/2Q==";
-module.exports = () => Uint8Array.from(Buffer.from(jpeg, "base64"));
+module.exports = function makeThumbnail() {
+  return Uint8Array.from(Buffer.from(jpeg, "base64"));
+};
