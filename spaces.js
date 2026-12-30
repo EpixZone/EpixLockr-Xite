@@ -39,6 +39,10 @@ const Spaces = (() => {
     return "merged-" + type + "/" + address + "/" + path;
   }
 
+  function validJoinParts(parts) {
+    return Array.isArray(parts) && parts.every(path => objects.staging.test(path) || objects.validPath(path));
+  }
+
   function scopedParams(address, command, params, xid) {
     const path = Array.isArray(params) ? params[0] : params?.inner_path;
     const chunk = typeof path === "string" && (CHUNK.test(path) || storage.indexFile.test(path));
@@ -59,7 +63,7 @@ const Spaces = (() => {
       fileReadRange: named,
       fileUpload: named && ["begin", "append", "read", "finish", "cancel"].includes(params.action),
       fileTransferStats: named || (typeof path === "string" && CHUNK.test(path)),
-      fileJoin: named && Array.isArray(params.parts) && params.parts.every(p => objects.staging.test(p) || objects.validPath(p)),
+      fileJoin: named && validJoinParts(params.parts),
       optionalFileInfo: chunk || named,
       fileWrite: catalog || chunk || staged || (page && params[1] === objects.draft(address, path)) || (data && self),
       fileWriteSign: data && self && params.privatekey == null && typeof params.expected_base64 === "string",

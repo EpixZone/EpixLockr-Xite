@@ -84,7 +84,7 @@ function start({ original, low, audio }) {
     }
     if (command !== "fileReadRange" || params.sha512 !== sha512 || !params.mirror) throw new Error("Unexpected read");
     window.reads.push(entry.name);
-    return btoa(Array.from(body.subarray(offset, offset + length), byte => String.fromCharCode(byte)).join(""));
+    return btoa(Array.from(body.subarray(offset, offset + length), byte => String.fromCodePoint(byte)).join(""));
   });
   lockr.catalog = {files};
   window.activeReaders = new Set();

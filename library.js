@@ -455,7 +455,10 @@ const Files = (() => {
     }
     async function ready(recheck = false) {
       if (recheck && !pending && !signal.aborted) update();
-      while (pending && !signal.aborted) await Promise.race([pending, stopped]);
+      // A newer review can start before this waiter resumes.
+      for (let current = pending; current && !signal.aborted; current = pending) {
+        await Promise.race([current, stopped]);
+      }
       signal.throwIfAborted();
     }
     return { update, ready };
@@ -2011,7 +2014,7 @@ const Files = (() => {
       return bytes;
     }
 
-    async readChunk(entry, index, declarations, active = () => {}, transfer) {
+    async readChunk(entry, index, declarations, active = () => Promise.resolve(), transfer = null) {
       check(Number.isSafeInteger(index) && index >= 0 && index < chunks(entry.size));
       const length = Math.min(CHUNK, entry.size - index * CHUNK);
       if (isObject(entry)) {
@@ -2050,7 +2053,7 @@ const Files = (() => {
           signal, request });
       }
       return new Transfer({ size: entry.size, path: "data/objects/" + (entry.object ?? entry.id) + "/",
-        objects: Array(chunks(entry.size)).fill("."), objectOverhead: entry.envelope ? cipher.OVERHEAD : 0,
+        objects: new Array(chunks(entry.size)).fill("."), objectOverhead: entry.envelope ? cipher.OVERHEAD : 0,
         signal, request });
     }
 

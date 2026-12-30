@@ -37,7 +37,7 @@ def default_destination(relative, sources):
     return name
 
 
-def validate_sources(sources):
+def validate_vendor_assets(sources):
     for asset in ("crypto.js", "pdf.js", "pdf-worker.js", "pdf-LICENSE.txt",
                   "RemovalRegistry.js", "RemovalRegistry-LICENSE.txt"):
         if "vendor/" + asset not in sources:
@@ -47,6 +47,10 @@ def validate_sources(sources):
     for asset in ("epix-playback.js", "epix-files.css"):
         if "vendor/" + asset not in sources:
             raise ValueError(f"Restore vendor/{asset} from the matching EpixFrame build.")
+
+
+def validate_sources(sources):
+    validate_vendor_assets(sources)
     if CHILD not in sources:
         raise ValueError("Missing data-default/users/content.json-default")
     for src in sources.values():
