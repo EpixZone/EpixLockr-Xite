@@ -290,3 +290,23 @@ test("the manager forwards xID key commands only for the approved Lockr, setting
     assert.deepEqual(paramsFor(command), [request]);
   }
 });
+
+test("resumable transfers stay bound to the selected merged Lockr and a passive destination", async () => {
+  const { manager, paramsFor } = fixture();
+  const run = manager.forOwner(legacy);
+  await run("siteInfo");
+  await run("serverInfo");
+  assert.deepEqual(paramsFor("serverInfo"), [{}]);
+  const path = "data/public/objects/ab/" + "ab".repeat(16) + ".bin";
+  const params = { inner_path: path, upload_id: "cd".repeat(16), size: 2 ** 40 };
+  const actions = ["begin", "read", "append", "finish", "cancel"];
+  for (const action of actions) await run("fileUpload", { ...params, action });
+  assert.deepEqual(paramsFor("fileUpload"), actions.map(action => ({
+    ...params, action, inner_path: "merged-EpixLockr/" + legacy + "/" + path
+  })));
+  for (const inner_path of ["data/users/notes.txt", "../public/photo.jpg", "data/public/app.js",
+    "merged-EpixLockr/" + hybrid + "/" + path]) {
+    await assert.rejects(run("fileUpload", { ...params, action: "begin", inner_path }), /Unsupported/);
+  }
+  await assert.rejects(run("fileUpload", { ...params, action: "replace" }), /Unsupported/);
+});

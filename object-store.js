@@ -34,7 +34,19 @@ const ObjectStore = (() => {
       (page ? name === root : validName(name) && passive.test(name));
   }
 
+  function storedSize(entry) {
+    const extra = entry.envelope ? Math.ceil(entry.size / (1024 * 1024)) * cipher.OVERHEAD : 0;
+    const size = entry.size + extra;
+    check(Number.isSafeInteger(size) && size > 0, "Invalid file size.");
+    return size;
+  }
+
   function path(tree, entry) {
+    if (entry.layout === 4) {
+      const object = entry.object ?? entry.id;
+      check(typeof object === "string" && /^[0-9a-f]{32}$/.test(object));
+      return base + "objects/" + object.slice(0, 2) + "/" + object + ".bin";
+    }
     const names = tree.path(entry.folder).map(folder => folder.name);
     const result = base + [...names, entry.name].join("/");
     check(!entry.envelope && validPath(result), "Choose a supported file with a portable file and folder name.");
@@ -47,7 +59,7 @@ const ObjectStore = (() => {
       used.add(key(base + tree.path(folder.id).map(part => part.name).join("/")));
     }
     for (const file of catalog.files) {
-      if (file.layout !== 3) continue;
+      if (file.layout !== 3 && file.layout !== 4) continue;
       const destination = path(tree, file);
       const token = key(destination);
       check(!used.has(token), "A file or folder already uses that name. Rename it or choose a different folder.");
@@ -65,6 +77,11 @@ const ObjectStore = (() => {
   function encoded(value) {
     const bytes = encoder.encode(JSON.stringify(value));
     check(bytes.length <= limit, "The signed folder directory is full.");
+    return toBase64(bytes);
+  }
+
+  function toBase64(bytes) {
+    if (bytes.toBase64) return bytes.toBase64();
     let text = "";
     for (let i = 0; i < bytes.length; i += 8192) text += String.fromCodePoint(...bytes.subarray(i, i + 8192));
     return btoa(text);
@@ -179,11 +196,85 @@ const ObjectStore = (() => {
   async function open(cmd, file, entry) {
     check(await cmd("fileNeed", { inner_path: pageFor(file) }) === "ok", "Waiting for the signed folder listing.");
     const info = await cmd("optionalFileInfo", { inner_path: file });
-    check(info?.sha512 === entry.sha512 && info.size === entry.size, "The file changed. Refresh before continuing.");
+    check(info?.sha512 === entry.sha512 && info.size === storedSize(entry), "The file changed. Refresh before continuing.");
+  }
+
+  // Rebuild the digest from the actual staged bytes. The caller checks each
+  // resumed part against the selected file before appending anything new.
+  class Transfer {
+    #digest = cipher.fileDigest();
+    #offset = 0;
+    #available = 0;
+
+    constructor(cmd, inner_path, upload_id, size) {
+      check(validPath(inner_path) && /^[0-9a-f]{32}$/.test(upload_id));
+      this.size = size;
+      this.request = (action, args) => cmd("fileUpload", { inner_path, upload_id, action, ...args });
+    }
+
+    get resuming() { return this.#offset < this.#available; }
+
+    async begin(metadata, restart = false) {
+      const state = await this.request("begin", { size: this.size, metadata });
+      check(state?.size === this.size && Number.isSafeInteger(state.offset) &&
+        state.offset >= 0 && state.offset <= this.size && typeof state.metadata === "string",
+        "Invalid upload session. Start over with the original file.");
+      if (restart && (state.offset || state.metadata !== metadata)) {
+        // Cancelling an installed object discards its resumable receipt but
+        // leaves the destination occupied. Keep that recovery path intact.
+        check(!state.sha512, "The transfer already finished. Resume to verify and sign it.");
+        await this.cancel();
+        return this.begin(metadata);
+      }
+      this.#available = state.offset;
+      return state.metadata;
+    }
+
+    async read(length) {
+      const offset = this.#offset;
+      check(offset + length <= this.#available, "Incomplete staged chunk. Start the upload over.");
+      const data = await this.request("read", { offset, length });
+      check(typeof data?.content_base64 === "string" && data.content_base64.length === 4 * Math.ceil(length / 3),
+        "Cannot read the staged chunk.");
+      const raw = atob(data.content_base64);
+      check(raw.length === length, "Incomplete staged data.");
+      const bytes = new Uint8Array(length);
+      for (let i = 0; i < length; i++) bytes[i] = raw.charCodeAt(i);
+      this.#digest.update(bytes);
+      this.#offset += length;
+      return bytes;
+    }
+
+    async append(data) {
+      const offset = this.#offset;
+      check(!this.resuming && offset + data.length <= this.size);
+      const state = await this.request("append", { offset, content_base64: toBase64(data) });
+      check(state?.size === this.size && state.offset === offset + data.length, "Upload interrupted. Reselect the file to resume.");
+      this.#digest.update(data);
+      this.#offset = state.offset;
+    }
+
+    async finish() {
+      check(this.#offset === this.size, "The upload is incomplete.");
+      const sha512 = this.#digest.finish();
+      const done = await this.request("finish", { sha512 });
+      check(done?.sha512 === sha512 && done.size === this.size && done.offset === this.size,
+        "The stored file failed verification. Check the upload before retrying.");
+      return sha512;
+    }
+
+    async cancel() {
+      check(await this.request("cancel") === "ok", "Could not discard the upload session.");
+    }
+
+    close() {
+      this.#digest.destroy();
+    }
   }
 
   const supportsName = name => passive.test(name);
-  return { validName, supportsName, validPath, paths, path, pageFor, prepare, seal, sign, join, open, staging, draft, checkEdit };
+  return { Transfer, storedSize, validName, supportsName, validPath, paths, path, pageFor,
+    prepare, seal, sign, join, open, staging, draft, checkEdit };
 })();
 
 if (typeof module !== "undefined") module.exports = ObjectStore;

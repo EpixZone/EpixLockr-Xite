@@ -45,13 +45,55 @@ function identities() {
   };
 }
 
+// Keep the node independent from a client instance. A fresh caller after
+// losing the socket sees only the bytes acknowledged for this upload ID.
+function uploadNode(files) {
+  const sessions = new Map(), events = [];
+  function request({ action, inner_path: path, upload_id, size, offset, length, metadata, content_base64, sha512 }) {
+    assert.match(upload_id, /^[0-9a-f]{32}$/);
+    assert.ok(disk.validPath(path));
+    const token = JSON.stringify([path, upload_id]);
+    events.push({ action, offset, length, token });
+    if (action === "cancel") {
+      sessions.delete(token);
+      return "ok";
+    }
+    if (action === "begin" && !sessions.has(token)) {
+      assert.ok(!files.has(path));
+      sessions.set(token, { body: Buffer.alloc(size), offset: 0, metadata });
+    }
+    const state = sessions.get(token);
+    assert.ok(state);
+    const body = state.body;
+    if (action === "read") {
+      assert.ok(offset + length <= state.offset);
+      return { content_base64: body.subarray(offset, offset + length).toString("base64") };
+    }
+    if (action === "append") {
+      assert.equal(offset, state.offset);
+      const bytes = Buffer.from(content_base64, "base64");
+      assert.ok(bytes.length <= 1024 * 1024 + cipher.OVERHEAD);
+      assert.equal(bytes.copy(body, offset), bytes.length);
+      state.offset += bytes.length;
+    } else if (action === "finish") {
+      assert.equal(state.offset, body.length);
+      assert.equal(declaration(body).sha512, sha512);
+      state.sha512 = sha512;
+      files.set(path, body);
+    } else assert.equal(action, "begin");
+    return { offset: state.offset, size: body.length, sha512: state.sha512, metadata: state.metadata };
+  }
+  return { sessions, events, request };
+}
+
 // The manifest represents a signed snapshot. Mutating stored bytes alone
 // must never change the declarations used by a visitor or a reopening owner.
-async function fixture() {
+async function fixture(resumable = false) {
   const photos = folder("Photos"), archives = folder("Archives");
   const directory = { ...template, indexed: true, pages: [], folders: [photos, archives] };
   const files = new Map([[catalogPath, Buffer.from(JSON.stringify(directory))]]);
   const root = { address, files: {}, files_optional: {}, includes: {} };
+  const uploads = uploadNode(files);
   const published = new Map();
   const identity = identities();
   function sign(name = "content.json") {
@@ -90,6 +132,11 @@ async function fixture() {
       const path = args?.inner_path ?? args?.[0];
       calls.push({ cmd, path });
       switch (cmd) {
+        case "serverInfo": return { file_upload: resumable };
+        case "fileUpload": {
+          assert.ok(resumable && own && published.has(disk.pageFor(path)));
+          return uploads.request(args);
+        }
         case "siteInfo": return structuredClone(site);
         case "userGetSettings": return {};
         case "fileNeed": return files.has(path) ? "ok" : null;
@@ -116,6 +163,7 @@ async function fixture() {
           const body = files.get(path);
           assert.equal(args.sha512, declaration(body).sha512);
           assert.equal(args.mirror, true);
+          assert.ok(args.length > 0 && args.length <= 1024 * 1024);
           return body.subarray(args.offset, args.offset + args.length).toString("base64");
         }
         case "fileDelete": return files.delete(path) ? "ok" : null;
@@ -129,7 +177,7 @@ async function fixture() {
     const paths = cmd => calls.filter(call => call.cmd === cmd).map(call => call.path);
     return { library, calls, paths };
   }
-  return { ...await client(owner), files, root, sign, client, photos: photos.id, archives: archives.id };
+  return { ...await client(owner), uploads, files, root, sign, client, photos: photos.id, archives: archives.id };
 }
 
 test("opening a Lockr, browsing a folder and following a link read only their own indexes", async () => {
@@ -468,7 +516,7 @@ function guestNode(read) {
   async function cmd(command, params) {
     requests.push([command, params]);
     if (command === "siteInfo") return { address, content: { address }, settings: { own: false } };
-    assert.ok(["fileNeed", "fileGet", "optionalFileInfo"].includes(command), command);
+    assert.ok(["fileNeed", "fileGet", "optionalFileInfo", "fileReadRange"].includes(command), command);
     return read(command, params);
   }
   const paths = command => requests.filter(([name]) => name === command)
@@ -556,4 +604,253 @@ test("resetting an indexed password link blocks old and reopened links while kee
     const current = await user.findFile(file);
     assert.equal(await (await user.download(current, noop)).text(), await note.text());
   }
+});
+
+const mib = 1024 * 1024;
+
+// Generate one source window at a time. LOCKR_LARGE_TEST=1 exercises actual
+// 256 MiB boundary crossings without keeping a second full input in memory.
+function virtualVideo(parts, value = 3) {
+  const size = parts * mib + 19;
+  return {
+    name: "draft-movie.mp4", type: "video/mp4", size,
+    slice(start, end) {
+      assert.ok(start < size && end - start <= mib);
+      return new Blob([Buffer.alloc(Math.min(end, size) - start, (start / mib + value) % 251)]);
+    }
+  };
+}
+
+async function privateFolder(library, readers = []) {
+  const secret = folder("Secret folder");
+  const policy = library.policy();
+  policy.folders.push({ ...secret, groups: [], people: readers });
+  await library.applyAccess(library.previewAccess(policy));
+  return secret.id;
+}
+
+for (const encrypted of [false, true]) {
+  test((encrypted ? "encrypted" : "public") + " uploads across restarts verify the prefix, stream and sign one optional object", async () => {
+    const { library, client, photos, files, uploads, root } = await fixture(true);
+    const alice = await client();
+    await announceKeys(alice.library, library);
+    const selected = encrypted ? await privateFolder(library, [reader]) : photos;
+    const recipients = encrypted ? [] : null;
+    const parts = process.env.LOCKR_LARGE_TEST ? 256 : 2;
+    const file = virtualVideo(parts);
+    const stop = new AbortController();
+    await assert.rejects(library.upload(file, recipients, () => stop.abort(), {
+      folder: selected, signal: stop.signal
+    }), { name: "AbortError" });
+    assert.equal(uploads.sessions.size, 1);
+    const [state] = uploads.sessions.values();
+    const stride = mib + (encrypted ? cipher.OVERHEAD : 0);
+    assert.equal(state.offset, stride);
+    assert.equal(library.catalog.files.length, 0);
+    assert.ok(![...files.keys()].some(path => disk.validPath(path)));
+    if (encrypted) {
+      for (const text of [file.name, selected, reader, library.seed]) assert.ok(!state.metadata.includes(text));
+      assert.ok(!state.body.subarray(0, 48).equals(Buffer.alloc(48, 3)));
+    }
+    const restarted = (await client(owner)).library;
+    restarted.seed = library.seed;
+    restarted.activeAuthor = owner;
+    await assert.rejects(restarted.upload(virtualVideo(parts, 9), recipients, noop, { folder: selected }), /differs/);
+    assert.equal(state.offset, stride);
+    uploads.events.length = 0;
+    const stages = [];
+    await restarted.upload(file, recipients, (done, total, phase) => stages.push({ done, total, phase }), { folder: selected });
+    assert.deepEqual(stages[0], { done: 1, total: parts + 1, phase: "checking" });
+    assert.equal(stages.at(-1).phase, "finishing");
+    assert.equal(uploads.events.filter(event => event.action === "read").length, 1);
+    const writes = uploads.events.filter(event => event.action === "append");
+    assert.equal(writes.length, parts);
+    assert.equal(writes[0].offset, stride);
+    assert.equal(uploads.sessions.size, 0);
+    const [entry] = restarted.catalog.files;
+    const target = disk.path(restarted.publicFolders(), entry);
+    assert.equal(entry.layout, encrypted ? 4 : 3);
+    assert.equal(files.get(target).length, file.size + (parts + 1) * (encrypted ? cipher.OVERHEAD : 0));
+    assert.ok(!Object.hasOwn(root.files_optional, target));
+    assert.equal(Object.keys(JSON.parse(files.get(disk.pageFor(target))).files_optional).length, 1);
+    assert.equal(target.includes(file.name), !encrypted);
+    await alice.library.refresh();
+    const item = await alice.library.findFile(entry.id);
+    const stream = alice.library.openReader(item);
+    alice.calls.length = 0;
+    const boundary = parts * mib;
+    const left = (parts + 2) % 251, right = (parts + 3) % 251;
+    assert.deepEqual(await stream.read(boundary - 1, boundary + 2), Uint8Array.of(left, right, right));
+    assert.deepEqual(alice.paths("fileNeed"), [disk.pageFor(target)]);
+    assert.equal(alice.paths("fileReadRange").length, encrypted ? 3 : 1);
+    stream.close();
+    if (encrypted) {
+      const password = cipher.newSharePassword();
+      const { share } = require("../library.js").parseLink(await restarted.createPasswordLink(entry, password));
+      const guest = await Library.passwordGuest(guestNode(restarted.cmd).cmd, entry.id);
+      await guest.visitor.unlockPasswordFile(share, password);
+      const preview = guest.visitor.openReader(guest.entry);
+      assert.deepEqual(await preview.read(file.size - 1, file.size), Uint8Array.of(right));
+      preview.close();
+    }
+    await restarted.save({ ...restarted.catalog, files: [] }, entry);
+    assert.ok(!files.has(target));
+  });
+}
+
+test("an encrypted object keeps its public link on grants and rotates the full object on revocation", async () => {
+  const { library, client, photos, files, uploads } = await fixture(true);
+  const alice = (await client()).library;
+  await announceKeys(alice, library);
+  const secret = await privateFolder(library);
+  await library.upload(virtualVideo(1), null, noop, { folder: photos });
+  const [initial] = library.catalog.files;
+  const policy = library.policy();
+  policy.files.push({ id: initial.id, folder: secret, groups: [], people: [] });
+  await library.applyAccess(library.previewAccess(policy));
+  const [encrypted] = library.catalog.files;
+  assert.equal(encrypted.layout, 4);
+  assert.ok(!files.has(disk.path(library.publicFolders(), initial)));
+  const grant = library.policy();
+  grant.folders[0].people = [reader];
+  uploads.events.length = 0;
+  await library.applyAccess(library.previewAccess(grant));
+  assert.equal(uploads.events.length, 0);
+  const [shared] = library.catalog.files;
+  assert.equal(shared.sha512, encrypted.sha512);
+  assert.equal(shared.object, encrypted.object);
+  await alice.refresh();
+  const item = await alice.findFile(initial.id);
+  const preview = alice.openReader(item);
+  assert.deepEqual(await preview.read(mib - 1, mib + 1), Uint8Array.of(3, 4));
+  const revoke = library.policy();
+  revoke.folders[0].people = [];
+  await library.applyAccess(library.previewAccess(revoke));
+  const [rotated] = library.catalog.files;
+  assert.equal(rotated.id, initial.id);
+  assert.equal(rotated.layout, 4);
+  assert.notEqual(rotated.sha512, shared.sha512);
+  assert.notEqual(rotated.object, shared.object);
+  assert.ok(!files.has(disk.path(library.publicFolders(), shared)));
+  assert.deepEqual(await library.openReader(rotated).read(mib - 1, mib + 1), Uint8Array.of(3, 4));
+  await alice.refresh();
+  assert.ok(preview.signal.aborted);
+  assert.throws(() => alice.openReader(rotated), /not shared|changed/);
+  assert.throws(() => alice.details(rotated), /not shared/);
+});
+
+test("a lost installation reply resumes the completed upload without retransmitting bytes", async () => {
+  const { library, client, uploads, photos } = await fixture(true);
+  const cmd = library.cmd;
+  library.cmd = async (action, params) => {
+    const result = await cmd(action, params);
+    if (action === "fileUpload" && params.action === "finish") throw new Error("Disconnected");
+    return result;
+  };
+  await assert.rejects(library.upload(note, null, noop, { folder: photos }), /Disconnected/);
+  assert.equal(library.catalog.files.length, 0);
+  assert.equal(uploads.sessions.size, 1);
+  const { library: reopened } = await client(owner);
+  await assert.rejects(reopened.upload(note, null, noop, { folder: photos, restart: true }), /already finished/);
+  assert.equal(uploads.sessions.size, 1);
+  uploads.events.length = 0;
+  await reopened.upload(note, null, noop, { folder: photos });
+  assert.deepEqual(uploads.events.map(event => event.action), ["begin", "read", "finish", "cancel"]);
+  assert.equal(reopened.catalog.files.length, 1);
+  assert.equal(uploads.sessions.size, 0);
+});
+
+test("explicit restart discards damaged encrypted staging and starts a fresh session", async () => {
+  const { library, uploads, client } = await fixture(true);
+  await announceKeys(library);
+  const folder = await privateFolder(library);
+  const file = virtualVideo(1);
+  const stop = new AbortController();
+  await assert.rejects(library.upload(file, [], () => stop.abort(), { folder, signal: stop.signal }), { name: "AbortError" });
+  const [staged] = uploads.sessions.values();
+  assert.ok(staged.metadata && staged.offset);
+  staged.body[16] ^= 1;
+  await assert.rejects(library.upload(file, [], noop, { folder }));
+  assert.equal(library.catalog.files.length, 0);
+  const reopened = (await client(owner)).library;
+  reopened.seed = library.seed;
+  reopened.activeAuthor = owner;
+  uploads.events.length = 0;
+  await reopened.upload(file, [], noop, { folder, restart: true });
+  assert.deepEqual(uploads.events.slice(0, 4).map(event => event.action), ["begin", "cancel", "begin", "append"]);
+  const [entry] = reopened.catalog.files;
+  assert.deepEqual(await reopened.openReader(entry).read(0, 1), Uint8Array.of(3));
+  assert.equal(uploads.sessions.size, 0);
+});
+
+test("a change in encrypted recipients uses a separate upload session", async () => {
+  const { library, client, uploads } = await fixture(true);
+  const alice = (await client()).library;
+  await announceKeys(alice, library);
+  const folder = await privateFolder(library);
+  const stop = new AbortController();
+  const file = virtualVideo(1);
+  const selected = library.contacts.find(person => person.author === reader);
+  await assert.rejects(library.upload(file, [selected], () => stop.abort(), {
+    folder, signal: stop.signal
+  }), { name: "AbortError" });
+  const [first] = uploads.events;
+  uploads.events.length = 0;
+  await library.upload(file, [], noop, { folder });
+  assert.notEqual(uploads.events[0].token, first.token);
+  assert.ok(!uploads.events.some(event => event.action === "read"));
+  assert.throws(() => alice.details(library.catalog.files[0]), /not shared/);
+});
+
+test("large public and encrypted tail reads keep exact offsets and fetch only one record", async () => {
+  const { library, photos } = await fixture(true);
+  await announceKeys(library);
+  const size = 5 * (2 ** 40) + 7;
+  const tail = Uint8Array.of(1, 2, 3, 4, 5, 6, 7);
+  for (const encrypted of [false, true]) {
+    const entry = { id: Access.id(), created: 1, size, layout: encrypted ? 4 : 3, sha512: "a".repeat(64) };
+    const details = { name: "Movie.mp4", type: "video/mp4" };
+    let bytes = tail;
+    if (encrypted) {
+      const { key, envelope } = cipher.sealV2({ hub: address, author: owner, id: entry.id, size },
+        [{ author: owner, key: cipher.publicKey(library.seed) }]);
+      entry.envelope = envelope;
+      const metadata = new TextEncoder().encode(JSON.stringify(details));
+      entry.sealed = Buffer.from(cipher.encrypt(envelope, key, -1, metadata)).toString("base64");
+      bytes = cipher.encrypt(envelope, key, (size - tail.length) / mib, tail);
+      key.fill(0);
+    } else Object.assign(entry, { ...details, folder: photos });
+    const catalog = { ...library.catalog, protected: true, files: [entry] };
+    library.catalog = require("../library.js").parseCatalog(JSON.stringify(catalog), address);
+    const stored = size + (encrypted ? Math.ceil(size / mib) * cipher.OVERHEAD : 0);
+    const calls = [];
+    library.cmd = async (command, params) => {
+      if (command === "fileNeed") return "ok";
+      if (command === "optionalFileInfo") return { size: stored, sha512: entry.sha512 };
+      assert.equal(command, "fileReadRange");
+      calls.push([params.offset, params.length]);
+      return Buffer.from(bytes).toString("base64");
+    };
+    const stream = library.openReader(library.catalog.files[0]);
+    assert.deepEqual(await stream.read(size - tail.length, size), tail);
+    assert.deepEqual(calls, [[stored - bytes.length, bytes.length]]);
+    stream.close();
+  }
+});
+
+test("resumable uploads keep unknown public types inside passive objects", async () => {
+  const { library, client, photos, files } = await fixture(true);
+  const file = new File(["test"], "draft.html", { type: "text/html" });
+  await library.upload(file, null, noop, { folder: photos });
+  const [entry] = library.catalog.files;
+  assert.equal(entry.layout, 4);
+  assert.equal(entry.type, "application/octet-stream");
+  const path = disk.path(library.publicFolders(), entry);
+  assert.match(path, /^data\/public\/objects\/[0-9a-f]{2}\/[0-9a-f]{32}\.bin$/);
+  assert.ok(files.has(path));
+  assert.ok(![...files.keys()].some(p => p.endsWith(".html")));
+  const { library: visitor } = await client();
+  const stream = visitor.openReader(await visitor.findFile(entry.id));
+  assert.equal(new TextDecoder().decode(await stream.read(0, 4)), "test");
+  stream.close();
 });

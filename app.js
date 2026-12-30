@@ -9,7 +9,7 @@
   const views = { folder: "Folders", all: "All files", ...fileTypes, encrypted: "Encrypted" };
   let host, manager, accountXid, identityTimer, guest;
   let exploring = false, indexTimer, indexSearch = "";
-  let library, cmd, busy = false, view = "folder", timer, preview, linked = query.get("file");
+  let library, cmd, busy = false, view = "folder", timer, linked = query.get("file");
   let folderId = null, folderType = null, folderPage = 0;
   let unlocked, scanTimer, activity;
   let filePage = 0, fileIndex, typesExpanded = false;
@@ -89,8 +89,6 @@
   }
   function discardPreview() {
     FilePreview.close();
-    if (preview) URL.revokeObjectURL(preview);
-    preview = null;
   }
   function close() {
     discardPreview();
@@ -125,14 +123,33 @@
       busy = false;
     }
   }
-  function progress(count, total) {
-    const label = count === total ? "Finishing…" : "Transferring " + Math.round(count / total * 100) + "%";
-    status(label, false, true);
+  function transferMeter(stopLabel, stop) {
+    const text = node("span", "Preparing…", "grow");
     const bar = node("progress");
     bar.setAttribute("aria-label", "File transfer");
-    bar.max = total;
-    bar.value = count;
-    notice.append(bar);
+    const control = Object.assign(node("button", stopLabel), { type: "button" });
+    control.hidden = !stop;
+    control.onclick = () => {
+      control.disabled = true;
+      control.textContent = "Stopping…";
+      stop();
+    };
+    status("Preparing…", false, true);
+    notice.replaceChildren(group("actions", text, control), bar);
+    notice.scrollIntoView?.({ block: "nearest" });
+    return (done, total, phase) => {
+      if (phase === "finishing") {
+        control.hidden = true;
+        bar.removeAttribute("value");
+        text.textContent = "Verifying and signing…";
+        return;
+      }
+      const verb = { checking: "Checking saved data", uploading: "Uploading", download: "Downloading" }[phase];
+      bar.max = total;
+      bar.value = done;
+      text.textContent = (verb || "Transferring") + " " + Math.floor(100 * done / total) +
+        "% · " + size(done) + " of " + size(total);
+    };
   }
 
   function size(bytes) {
@@ -1519,7 +1536,7 @@
 
   function uploadField() {
     const native = Object.assign(node("input"), { type: "file", required: true });
-    const caption = "File · up to 256 MiB";
+    const caption = "File";
     if (!host.bindFilePicker) return { content: field(caption, native), value: () => native.files[0] };
 
     let selected;
@@ -1540,7 +1557,7 @@
     return { content: group("", node("small", caption), content), value: () => selected || native.files[0] };
   }
 
-  function upload() {
+  async function upload() {
     const lockr = library;
     if (!canUpload(lockr)) return;
     const folder = folderId;
@@ -1555,16 +1572,48 @@
       "File size, sender and recipient count are public.";
     const fields = [file.content, node("small", note)];
     if (picker) fields.push(picker.content);
+    const resumable = (await host("serverInfo"))?.file_upload === true;
+    const restart = Object.assign(node("input"), { type: "checkbox" });
+    if (resumable) {
+      const label = node("label", null, "choice");
+      label.append(restart, node("span", "Start over and discard saved progress"));
+      fields.push(node("small", "To resume, choose the same file, folder and sharing settings within 7 days. " +
+        "Keep the Lockr unchanged until the upload finishes."), label);
+    } else {
+      fields.push(node("small", "Update EpixNet for resumable uploads and files over 256 MiB."));
+    }
     const editor = form(isPublic ? "Upload public file" : "Upload encrypted file", async () => {
       const selected = file.value();
       if (!selected) throw new Error("Choose a file first.");
       const options = picker ? picker.value() : { folder };
       const recipients = isPublic ? null :
         options.people.map(author => lockr.contacts.find(user => user.author === author));
-      const result = await lockr.upload(selected, recipients, progress, options);
-      close();
-      await select("folder", folder, type);
-      return result;
+      const paused = new AbortController();
+      const task = activity = { cancel: () => paused.abort() };
+      const report = transferMeter("Pause", resumable ? task.cancel : null);
+      const controls = Array.from(editor.elements).filter(control => !control.disabled);
+      for (const control of controls) control.disabled = true;
+      if (resumable) {
+        options.signal = paused.signal;
+        options.restart = restart.checked === true;
+      }
+      restart.checked = false;
+      try {
+        const result = await lockr.upload(selected, recipients, (count, total, phase) => {
+          report(Math.min(count * 1048576, selected.size), selected.size, phase || "uploading");
+        }, options);
+        close();
+        await select("folder", folder, type);
+        return result;
+      } catch (error) {
+        if (!paused.signal.aborted) throw error;
+        if (lockr !== library) return;
+        editor.lastElementChild.textContent = "Resume upload";
+        return "Paused. Resume here or reselect this file with the same settings later.";
+      } finally {
+        if (activity === task) activity = null;
+        for (const control of controls) control.disabled = false;
+      }
     }, ...fields);
     show("Upload to " + name, editor);
   }
@@ -1603,19 +1652,24 @@
       }, "primary");
       actions.append(toggle);
     }
-    // Only an explicit download assembles a complete plaintext Blob.
     actions.append(button("Download", async () => {
-      const anchor = node("a");
-      anchor.download = details.name;
-      if (!preview) {
-        const blob = await lockr.download(entry, progress);
-        if (lockr !== library && lockr !== guest) return;
-        preview = URL.createObjectURL(blob);
+      FilePreview.close();
+      const reader = lockr.openReader(entry);
+      const task = activity = { cancel: () => reader.close() };
+      const report = transferMeter("Cancel", task.cancel);
+      try {
+        await EpixSave.saveFile({
+          reader, name: details.name, controlPage: FilePreview.controlPage,
+          progress: (done, total) => report(done, total, "download")
+        });
+        return "Sent to your browser’s downloads.";
+      } catch (error) {
+        if (error.name === "AbortError") return "Download cancelled.";
+        throw error;
+      } finally {
+        reader.close();
+        if (activity === task) activity = null;
       }
-      anchor.href = preview;
-      document.body.append(anchor);
-      anchor.click();
-      anchor.remove();
     }, action ? "" : "primary"));
     return actions;
   }
@@ -1683,7 +1737,7 @@
         if (entry.envelope) rememberName(entry, details);
         close();
         return select("folder", details.path.at(-1).id, entry.envelope ? "encrypted" : "public");
-      }, "plain", "folder")] : []), content, actions, ...(entry.layout === 3 ? [peerPanel(lockr, entry)] : []));
+      }, "plain", "folder")] : []), content, actions, ...([3, 4].includes(entry.layout) ? [peerPanel(lockr, entry)] : []));
     if (!entry.envelope && lockr.catalog.comments) showComments(lockr, entry);
   }
 

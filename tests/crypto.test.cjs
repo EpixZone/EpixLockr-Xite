@@ -137,7 +137,7 @@ test("self-only encrypted metadata, full-sized chunks and a short final chunk", 
   for (const [index, length] of [[-2, 1], [-1, 0], [-1, 4097], [0, 4], [1.5, 4], [2, 5], [3, 4]]) {
     assert.throws(() => FileCrypto.encrypt(envelope, key, index, new Uint8Array(length)));
   }
-  for (const edit of [{ kind: "file-v3" }, { extra: true }, { size: 0 }, { size: 256 * chunk + 1 },
+  for (const edit of [{ kind: "file-v3" }, { extra: true }, { size: 0 }, { size: Number.MAX_SAFE_INTEGER },
     { id: "A".repeat(32) }, { hub: "bad" }, { author: "bad" }, { boxes: [] }, { boxes: [""] }]) {
     assert.throws(() => FileCrypto.validateEnvelope({ ...envelope, ...edit }));
   }

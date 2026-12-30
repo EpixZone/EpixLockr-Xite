@@ -55,6 +55,7 @@ const Spaces = (() => {
       fileGet: root || catalog || chunk || ((page || data || manifest) && params.required === false),
       fileNeed: chunk || page || named,
       fileReadRange: named,
+      fileUpload: named && ["begin", "append", "read", "finish", "cancel"].includes(params.action),
       fileTransferStats: named,
       fileJoin: named && Array.isArray(params.parts) && params.parts.every(p => objects.staging.test(p) || objects.validPath(p)),
       optionalFileInfo: chunk || named,
@@ -205,6 +206,7 @@ const Spaces = (() => {
               current.auth_address === params.signer, "Choose the matching linked identity first.");
             return this.call(command, params);
           case "xidBoxLock": return this.call(command, {});
+          case "serverInfo":
           case "xidKeyLookup":
           case "xidResolveName":
           case "ecdsaVerify":

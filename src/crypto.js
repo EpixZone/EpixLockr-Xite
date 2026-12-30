@@ -11,7 +11,6 @@ import { base64urlnopad, bech32, bech32m } from "@scure/base";
 const V1 = "file-v1";
 const V2 = "file-v2";
 const CHUNK = 1024 * 1024;
-const MAX_SIZE = 256 * CHUNK;
 const MAX_ACCESS = 512 * 1024;
 const KEY = 32;
 const NONCE = aead.nonceLength;
@@ -74,6 +73,25 @@ export function digest(text) {
 // EpixNet's manifest format uses the first 32 bytes of SHA-512.
 export function sha512(bytes) {
   return bytesToHex(hash512(bytes).subarray(0, 32));
+}
+
+// The same file must be addressable after a restart. A keyed locator keeps
+// private filenames and grant selections out of the public object namespace.
+export function uploadId(context, seed) {
+  const scope = associatedData("upload-v1", context);
+  if (seed == null) return bytesToHex(sha256(scope).subarray(0, 16));
+  const secret = decode(seed, xwing.lengths.seed);
+  try { return bytesToHex(hkdf(sha256, secret, undefined, scope, 16)); }
+  finally { secret.fill(0); }
+}
+
+export function fileDigest() {
+  const hash = hash512.create();
+  return {
+    update(bytes) { hash.update(bytes); },
+    finish() { return bytesToHex(hash.digest().subarray(0, 32)); },
+    destroy() { hash.destroy(); }
+  };
 }
 
 export function newSeed() {
@@ -351,7 +369,7 @@ export function openFolder(lockr, author, seed, encoded) {
 function header({ kind, hub, id, size, author }) {
   check((kind === V1 || kind === V2) && isLockrAddress(hub) && signerAddress(author));
   check(typeof id === "string" && /^[0-9a-f]{32}$/.test(id));
-  check(Number.isSafeInteger(size) && size > 0 && size <= MAX_SIZE);
+  check(Number.isSafeInteger(size) && size > 0 && Number.isSafeInteger(size + Math.ceil(size / CHUNK) * OVERHEAD));
   return [kind, hub, id, size, author];
 }
 

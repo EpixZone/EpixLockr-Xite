@@ -102,7 +102,7 @@ The envelope has exactly six fields.
 | `kind` | `file-v1` or `file-v2` |
 | `hub` | Full lowercase `epix1…` Xite address, either 43 characters (20-byte Bech32) or 63 characters (32-byte Bech32m) |
 | `id` | File ID as 32 lowercase hex digits |
-| `size` | Original size from 1 byte through 256 MiB |
+| `size` | Positive plaintext byte count. Both plaintext and stored sizes must be safe integers in JavaScript. |
 | `author` | Author's 43-character linked signer address |
 | `boxes` | Ordered array of one to eight base64 strings, author first |
 
@@ -118,6 +118,45 @@ Every encrypted value uses XChaCha20-Poly1305 and a fresh 24-byte nonce. The bin
 | --- | --- |
 | v1 | `["epix-files/1","chunk",header,boxes,index,plaintextLength]` |
 | v2 | `["epix-files/1","chunk",header,index,plaintextLength]` |
+
+## Storage and resumable uploads
+
+The envelope version governs encryption. The catalog's `layout` field
+governs storage. Older encrypted files have one optional object per chunk.
+Layout 4 stores all encrypted chunks in order in one optional file.
+For `object = entry.object ?? entry.id`, the path is
+`data/public/objects/<first two hex digits of object>/<object>.bin`.
+The catalog and the signed folder page bind the stored file to its
+digest. The page lists the stored byte count. The envelope retains
+the original plaintext size.
+
+Let `C = 1048576` and `S = entry.size`. Record `i` starts at stored
+offset `i * (C + 40)` and contains `min(C, S - i * C) + 40` bytes.
+Each record carries its own 24-byte nonce and 16-byte tag. The expected
+stored length is `S + 40 * ceil(S / C)`. For a seek, fetch all bytes
+of each touched record in bounded ranges. Authenticate the record with
+its own index before returning any plaintext. The same layout can hold
+a public file with no envelope. In that case offsets and sizes are
+unchanged and the opaque filename offers no privacy.
+
+Lockr uses EpixNet's `fileUpload` checkpoint on the owner's node. The
+draft ID depends on the Lockr, signer, catalog revision, file name,
+media type, size, folder and access choices, including reader keys.
+For encrypted uploads, Lockr derives that ID with HKDF-SHA-256 using
+the owner's seed. The checkpoint holds ciphertext and a copy of the
+file envelope sealed with the owner policy routine under the scope
+`JSON.stringify(["upload-envelope", uploadId])`. Lockr never stores a
+raw key or password in the checkpoint. Public drafts contain plaintext.
+
+When resuming, Lockr recovers the file key from the sealed envelope,
+authenticates each saved record and compares its plaintext to the
+selected file. The comparison covers the saved prefix. The unsent
+remainder comes from the newly selected file. A difference in the
+prefix stops the transfer before any append. Lockr hashes the stored
+bytes incrementally, including resumed records. EpixNet checks the
+first 32 bytes of the full SHA-512 digest before installation. Signing
+and publication are separate. A lost finish reply can be retried with
+the same checkpoint. Removing a checkpoint leaves installed files intact.
 
 ## Previewing encrypted files
 
@@ -145,13 +184,26 @@ to a canvas. Closing the preview terminates the worker. The viewer can
 hold decrypted ranges for the lifetime of the document. Browser-managed
 media, image and PDF buffers cannot be reliably erased by JavaScript.
 
+An explicit **Download** saves plaintext. For files larger than 16 MiB,
+the page passes one range at a time to a browser file writer or to the
+isolated service worker over a dedicated message port. The worker uses
+a one-use attachment URL with `Cache-Control: private, no-store`. Keep
+the page open until the browser receives the file. The worker receives
+no decryption keys. The downloaded copy can outlive access to the Lockr.
+
 ## Changing access
 
 For v2, the signed catalog authenticates the ordered box list. The owner can add readers by wrapping the existing file key again for the full expanded list. The encrypted file bytes and unchanged metadata remain valid. Every new box uses a fresh X-Wing encapsulation and nonce.
 
 Only reuse a file key when every previous recipient address and public key remains in the list. The caller checks this against the owner policy. The boxes hide identities, so `rewrap` can only enforce a larger number of boxes and the owner in the first slot. An unchanged reader set needs no new boxes.
 
-For a removal, a key replacement or any v1 membership change, encrypt the file and metadata again with a fresh key. An old reader may still have the old key, file and metadata.
+For a removal, a key replacement or any v1 membership change, encrypt
+the file and metadata again with a fresh key. On a node with `fileUpload`,
+Lockr writes a new layout 4 object a record at a time, then signs the new
+catalog before removing the old object. The file ID and ordinary
+`epix://` link stay the same. Password links bind the storage object,
+so rotating it invalidates them on the new revision. An old reader may
+still have the old key, file and metadata.
 
 ## Private folder and group policy
 

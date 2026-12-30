@@ -14,7 +14,7 @@ characters.
 ## Share viewer libraries across Xites
 
 Other Xites can [use the installed Lockr PDF viewer](docs/shared-viewer.md)
-and pin its three shared scripts. To reproduce the signed viewer release,
+and pin its three shared scripts. From the matching signed release checkout,
 run `python3 scripts/build.py --starter --server /path/to/epix-server`.
 Use the resulting public ZIP for offline installs.
 
@@ -101,7 +101,11 @@ Removal affects Explore only.
   group or a direct grant may still give the same person access.
 - Choose **Share Lockr**, then **Copy link** to copy the Lockr address.
   **Share** in the file dialog gives you a direct link in the form
-  `epix://<address>/?file=<id>`.
+  `epix://<address>/?file=<id>`. Share this link instead of a disk path
+  or a local node URL. It works across ports and follows the file when
+  the owner moves it. Xites with a current EpixFrame viewer can preview
+  supported public files after a read grant. Open encrypted links in
+  Lockr so the embedding Xite never needs your decryption key.
 - Files download on demand by default. To keep a local copy of one Lockr,
   select **Sync all Lockr** and confirm in EpixNet. This turns on
   **Pre-download everything** for that Lockr, including future uploads.
@@ -115,8 +119,8 @@ Removal affects Explore only.
   **Publish again** to retry. Keep a node with all file chunks online.
   A signed catalog alone cannot supply missing files.
 - **Open** or **Unlock** offers previews and downloads. The node may ask
-  for optional file permission. Grant it and retry. Files can be 1 byte to
-  256 MiB. **Download** saves a complete copy to your chosen location.
+  for optional file permission. Grant it and retry. **Download** saves a
+  complete copy, including plaintext when you unlock an encrypted file.
 - Find new public media, text files and archives under
   `data/public/<folder>/<filename>` inside your personal Xite. On a peer
   with sparse preview support the filename can appear as soon as playback
@@ -124,15 +128,39 @@ Removal affects Explore only.
   Other apps may read zeros in missing sections. Wait for completion before
   copying a file, or use **Download**. Manage names and moves in Lockr so
   the catalog, signatures and shared links stay in sync.
-- Open **Peer availability** on a named public file to see each peer's
-  last reported coverage. The strip runs from the beginning of the file
-  to the end. Peers can supply different parts of the same request.
-  Opening the panel reads local reports without initiating downloads.
+- Open **Peer availability** in Lockr for a new public or encrypted file
+  to see each peer's last reported coverage. For encrypted files the strip
+  covers the stored ciphertext. Peers can supply different parts of the
+  same request. Opening the panel only reads local reports.
 - **Moderation** lets the owner approve, dismiss or hide comments, block
   authors and unblock them. Only public files accept comments. A signed
   comment is public immediately, even while waiting for approval. Moderation
   controls how the Lockr displays it. An approval binds the comment text,
   author, display name, timestamp, Lockr address, room and message ID.
+
+## Upload, pause and resume
+
+On a node with `fileUpload`, Lockr accepts nonempty public and encrypted
+files without a fixed upload cap. The stored size must fit an exact
+JavaScript integer (up to `2^53 - 1` bytes, including encryption overhead).
+Browser and filesystem limits still apply. Leave room on the node for the
+draft and final file. Older nodes support up to 256 MiB without resume.
+
+1. Open the destination folder, choose **Upload**, select a file and
+   check who can read it. Start the upload.
+2. Choose **Pause** during transfer, then **Resume upload** when ready.
+   After closing the tab or restarting the node, reopen the same Lockr
+   through the same manager or personal Xite on that node. Choose the
+   original file, folder, identity and sharing settings again.
+3. Resume within seven days of your last upload activity. Keep the Lockr
+   unchanged in the meantime. Editing the catalog or changing reader keys
+   can start a new upload. **Checking saved data** compares the stored
+   portion against your file, decrypting encrypted chunks locally. This
+   can take time, but only the missing bytes need uploading.
+4. If the saved bytes differ, select the original file or check **Start
+   over and discard saved progress** to replace that unfinished draft.
+   Once **Verifying and signing** starts, keep the tab open until it
+   finishes. The node checks the whole stored file before Lockr signs it.
 
 ## Browse all files
 
@@ -179,6 +207,12 @@ EpixNet may keep encrypted chunks on disk. Browser playback buffers,
 decoded images and PDF.js use additional memory. PDF.js can reserve memory
 for the whole document. A file smaller than one chunk decrypts in full.
 
+**Download** uses the same reader. For files over 16 MiB, Lockr sends
+one range at a time to the browser through an isolated service worker
+or a supported file picker. Keep the tab open and the file unlocked until
+the transfer ends. **Cancel** stops the transfer. Smaller downloads can
+use an in-memory copy. Preview and decoder limits still apply separately.
+
 ## Use your xID
 
 Open a personal Lockr and choose your current name or **Select xID**.
@@ -207,7 +241,8 @@ again later. The public Lockr index stays optional.
    preview supported formats or choose **Download**. Closing the window
    locks the file.
 
-The link contains a password-encrypted copy of one file key. Creating it
+Keep the entire `&share=` part of the link private. It contains a
+password-encrypted copy of one file key. Creating it
 does not change the catalog, upload new chunks or use an xID reader slot.
 Anyone with both parts can read the file and its encrypted metadata,
 including its folder path. They can forward both parts. The link grants
@@ -401,9 +436,11 @@ own address and can be installed separately.
 
 ## Update an existing Lockr
 
-Update EpixNet first. Named public files use signed optional pages,
-`fileJoin` and `fileReadRange`. A node without these commands cannot
-publish or stream this layout.
+Update EpixNet first. Use a node reporting `serverInfo.file_upload` for
+resumable uploads. Current readers need signed optional pages and
+`fileReadRange` for streaming. Moving named files also uses `fileJoin`.
+Update any Xites embedding public file links to a compatible EpixFrame
+viewer before sharing new large files.
 
 An in-place upgrade preserves the Lockr address and file links. Earlier
 test builds used a separate signing address for each Lockr. Those key
@@ -451,18 +488,25 @@ for each page. Nested folders get their own direct grant. A move keeps
 the file ID and link, then signs both changed pages. Names must be portable
 and unique within a folder, including case differences.
 
-Encrypted files, older uploads, active content such as HTML, and formats
-outside the safe extension list stay under `data/objects/` in optional
-1 MiB chunks with 40 extra bytes per encrypted chunk. No migration runs
-when a Lockr opens. The small `version.bin` marker gives empty clones a
-fresh optional file list.
+On nodes with `fileUpload`, named public files use layout 3. Encrypted
+files, public formats outside the safe extension list and uploads to
+single-catalog Lockrs use layout 4. Each is one optional file at
+`data/public/objects/<prefix>/<object>.bin`, where the prefix is the
+first two hex digits of its object ID. One signed page entry covers the
+whole file, regardless of length. An opaque path gives public files no
+confidentiality. Encrypted objects contain consecutive authenticated
+records, one per 1 MiB of plaintext, with 40 extra bytes per record.
+
+Existing numbered chunks under `data/objects/` remain readable. Opening a
+Lockr does not migrate them. The small `version.bin` marker gives empty
+clones a fresh optional file list.
 
 New Lockrs start with a small signed `data/catalog.json` directory.
 Visitors see the folder tree before downloading file listings. Opening
 a folder requests its optional `data/folders/<token>.json` index. A
 direct file link first requests one `data/lookup/<prefix>.json` to
 locate its folder. These indexes are verified against the signed root.
-Opening a named file requests that folder's signed page. Each range
+Opening a layout 3 or 4 file requests its parent’s signed page. Each range
 request pins the file digest and asks EDX for the missing verification
 groups. Peers advertise which groups they hold. A remote claim can guide
 selection, but only verified bytes enter playback. On Linux, Android and
@@ -477,20 +521,32 @@ limit. Each index and the directory must fit in 8 MiB, and the private
 policy in 512 KiB. Multiple reader keys per file can fill an index
 before the file count limit. Split files into smaller folders when an
 index fills up. The catalog limit is 100,000 files. The native scale test
-uses 25 folders of 4,000 public files. Encrypted chunks and legacy uploads
-still consume root manifest space and can reach their limits sooner.
-Run `python3 tests/scale.native.py --epixnet /path/to/EpixNet --workspace /path/to/scratch`
-to exercise the signed folder pages with 100,000 files on disk.
+uses 25 folders of 4,000 public files. Legacy numbered chunks still
+consume root manifest space and can reach their limits sooner.
 
-Use one editing tab at a time. Named uploads stage bounded parts under
-`data/staging/`, join them without replacing existing files, then remove
-the staging parts. Uploads check that the catalog is unchanged, write
-the new catalog, sign and then publish.
-For access changes the xite stages all replacements, signs the new
-catalog, removes the old chunks, signs again and publishes. If cleanup
-stops, use **Publish again** in **Manage Lockr** to resume. A crash or
-signing failure can leave unsigned drafts. Inspect the files before
-signing or reverting them in EpixNet. Keep backups.
+Run the native checks against a local EpixNet checkout with cached Cargo
+dependencies. The first command creates 100,000 files. The second tests
+both upload modes across a node restart, verifies the signed page and
+seeks near the end of each file. Omit `LOCKR_LARGE_TEST=1` for smaller
+samples. Both use a temporary profile and require a scratch directory.
+
+```sh
+python3 tests/scale.native.py --epixnet /path/to/EpixNet --workspace /path/to/scratch
+LOCKR_LARGE_TEST=1 python3 tests/scale.native.py --uploads --epixnet /path/to/EpixNet --workspace /path/to/scratch
+```
+
+Use one editing tab at a time. Lockr reads and appends bounded parts to
+a private node checkpoint. While resuming it rebuilds the digest from the
+saved bytes. It checks the owner, reader keys and catalog before asking
+the node to verify the stored digest and install the file. Lockr then
+updates the catalog, signs and publishes. Older nodes join named uploads
+from `data/staging/` without resumable checkpoints.
+
+For access changes the Xite stages all replacements, signs the new
+catalog, removes the old objects or chunks, signs again and publishes.
+If cleanup stops, use **Publish again** in **Manage Lockr** to resume.
+A crash or signing failure can leave unsigned drafts. Inspect the files
+before signing or reverting them in EpixNet. Keep backups.
 
 ### Build a manager with a new address
 

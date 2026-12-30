@@ -65,8 +65,11 @@ function connectLockr(onOpen, onClose, frame = window, onIdentity = () => {}, on
   const pending = new Map();
   let sequence = 0;
   function send(message) {
-    if (sequence >= 999999) throw new Error("Reopen Epix Lockr to continue.");
-    const id = ++sequence;
+    // A long transfer may span more than one million range requests. Never
+    // reuse a pending ID or enter the range reserved for wrapper commands.
+    if (pending.size >= 999999) throw new Error("Too many pending requests.");
+    do { sequence = sequence % 999999 + 1; } while (pending.has(sequence));
+    const id = sequence;
     const payload = { ...message, id, wrapper_nonce: nonce };
     for (const origin of origins) parent.postMessage(payload, origin);
     return id;
@@ -74,7 +77,11 @@ function connectLockr(onOpen, onClose, frame = window, onIdentity = () => {}, on
   function cmd(command, params = {}) {
     return new Promise((resolve, reject) => {
       const id = send({ cmd: command, params });
-      const timer = setTimeout(() => {
+      // Verifying an entire file on disk can take minutes. Do not race a
+      // still-running commit with a retry. Disconnect still rejects it.
+      const committing = command === "siteSign" || command === "fileJoin" ||
+        (command === "fileUpload" && ["begin", "finish"].includes(params.action));
+      const timer = committing ? null : setTimeout(() => {
         pending.delete(id);
         reject(new Error("No response from EpixNet. Refresh before retrying."));
       }, 120000);

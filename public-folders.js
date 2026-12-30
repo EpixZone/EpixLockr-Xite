@@ -1,7 +1,7 @@
 "use strict";
 
 const PublicFolders = (() => {
-  const encryptedFields = new Set(["id", "object", "size", "created", "envelope", "sealed"]);
+  const encryptedFields = new Set(["id", "object", "size", "created", "envelope", "sealed", "layout", "sha512"]);
   const isId = value => typeof value === "string" && /^[0-9a-f]{32}$/.test(value);
   const isRecord = value => value !== null && typeof value === "object" && !Array.isArray(value);
 

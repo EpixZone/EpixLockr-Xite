@@ -208,3 +208,22 @@ test("the manager and personal Lockrs require only xID and ask just once per dow
     await assert.rejects(requireXid(async () => reply, () => {}), /xID/);
   }
 });
+
+test("long transfers wrap below privileged IDs without reusing an outstanding receipt", async () => {
+  const session = wrapper(alias);
+  session.receive(alias, { cmd: "wrapperOpenedWebsocket" });
+  const start = session.cmd("fileUpload", {action: "finish"});
+  const reserved = session.sent.at(-1).message.id;
+  let highest = 0, current = 0;
+  session.frame.parent.postMessage = ({id}) => {
+    highest = Math.max(highest, id);
+    current = id;
+    assert.notEqual(id, reserved);
+  };
+  const ping = { cmd: "ping", id: 71 };
+  for (let i = 0; i < 999999; i++) session.receive(alias, ping);
+  assert.equal(highest, 999999);
+  assert.equal(current, reserved + 1);
+  session.receive(alias, {cmd:"response", to:reserved, result:"saved"});
+  assert.equal(await start, "saved");
+});

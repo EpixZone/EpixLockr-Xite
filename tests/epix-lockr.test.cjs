@@ -1232,13 +1232,16 @@ test("public folder paths need no key, moves leave chunks intact and encryption 
   assert.throws(() => anonymous.details(anonymous.catalog.files[0]), /Unlock/);
 });
 
-async function libraryView(library, bindFilePicker) {
+async function libraryView(library, bindFilePicker, resumable = false) {
   const buttons = new Map();
   const elements = Object.create(null);
   let onSite;
   function element(tag) {
     return {
       tag, children: [], value: "", parentElement: {}, isConnected: true,
+      get elements() { return controls(this).filter(item => ["input","button","select"].includes(item.tag)); },
+      get lastElementChild() { return this.children.at(-1); },
+      removeAttribute(name) { delete this[name]; },
       setAttribute(name, value) { this[name] = String(value); },
       showModal() { this.open = true; },
       close() { this.open = false; },
@@ -1255,10 +1258,11 @@ async function libraryView(library, bindFilePicker) {
     querySelector: () => ({ cloneNode: element }),
     createElement: element, createElementNS: element
   };
-  const host = (cmd, params) => cmd === "xitePrerequisite" ? { address: params.address, status: "ready" } : {};
+  const host = (cmd, params) => cmd === "xitePrerequisite" ? { address: params.address, status: "ready" } :
+    (cmd === "serverInfo" ? { file_upload: resumable } : {});
   host.bindFilePicker = bindFilePicker;
   const browser = createContext({
-    Access, document, performance, setTimeout, clearTimeout, URL, URLSearchParams, location: {}, window: {}, addEventListener: noop,
+    Access, AbortController, document, performance, setTimeout, clearTimeout, URL, URLSearchParams, location: {}, window: {}, addEventListener: noop,
     FilePreview: { close: noop }, LockrIdentity: require("../identity.js"),
     Files: { ...require("../library.js"), Library: function () { return library; } },
     requireXid: require("../frame.js").requireXid,
@@ -1530,6 +1534,48 @@ test("a wrapper-picked file inherits its encrypted folder group unless unchecked
     if (optOut) expected.exclude = { groups: [group], people: [] };
     assert.deepEqual(structuredClone(options), expected);
   }
+});
+
+test("pause keeps the selected file and sharing choices available for resume", async () => {
+  const folder = { name: "Clips", id: Access.id(), parent: null };
+  const uploads = [];
+  const library = {
+    own: true, catalog: { files: [], folders:[folder] }, refresh: noop, loadFolder: noop,
+    async upload(file, recipients, report, options) {
+      uploads.push({ file, recipients, options });
+      if (uploads.length === 1) {
+        report(1, 2, "uploading");
+        await new Promise(resolve => options.signal.addEventListener("abort", resolve, { once:true }));
+        options.signal.throwIfAborted();
+      }
+      report(1, 2, "checking");
+      report(2, 2, "finishing");
+    }
+  };
+  const { buttons, elements } = await libraryView(library, (button, select) => {
+    button.onclick = () => select(note);
+  }, true);
+  await buttons.get("Clips").onclick();
+  await elements.upload.onclick();
+  const [form] = elements["panel-body"].children;
+  controls(form).find(item => item.textContent === "Choose file").onclick();
+  form.onsubmit({ preventDefault:noop });
+  controls(elements.notice).find(item => item.textContent === "Pause").onclick();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(form.lastElementChild.textContent, "Resume upload");
+  assert.equal(form.lastElementChild.disabled, false);
+  form.onsubmit({ preventDefault:noop });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(uploads.length, 2, elements.notice.textContent);
+  for (const { file, recipients, options } of uploads) {
+    assert.equal(file, note);
+    assert.equal(options.folder, folder.id);
+    assert.equal(recipients, null);
+    assert.equal(options.restart, false);
+  }
+  assert.equal(uploads[0].options.signal.aborted, true);
+  assert.equal(uploads[1].options.signal.aborted, false);
+  assert.equal(elements.panel.open, false);
 });
 
 test("personal Lockrs have no directory or cloning controls and the manager retains creation and discovery", () => {

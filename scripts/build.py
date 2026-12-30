@@ -42,6 +42,8 @@ def validate_sources(sources):
                   "RemovalRegistry.js", "RemovalRegistry-LICENSE.txt"):
         if "vendor/" + asset not in sources:
             raise ValueError(f"Missing vendor/{asset}. Run npm ci and npm run build first.")
+    if "vendor/epix-save.js" not in sources:
+        raise ValueError("Missing vendor/epix-save.js. Restore the matching EpixFrame download helper.")
     if CHILD not in sources:
         raise ValueError("Missing data-default/users/content.json-default")
     for src in sources.values():

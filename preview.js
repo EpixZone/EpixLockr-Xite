@@ -155,5 +155,5 @@ const FilePreview = (() => {
     }).catch(fail);
     return reader.signal;
   }
-  return { open, close };
+  return { open, close, controlPage };
 })();

@@ -12,7 +12,7 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 
 
-def compile_test(repo, binary):
+def compile_test(repo, binary, uploads=False):
     # Use Cargo's actual artifacts. Matching filenames by glob can silently link
     # against another checkout or older build with different features.
     build = subprocess.run(
@@ -31,8 +31,9 @@ def compile_test(repo, binary):
                 dependencies.add(Path(path).parent)
                 if path.endswith(".rlib"):
                     libraries[message["target"]["name"]] = Path(path)
+    unit = "upload" if uploads else "scale"
     command = [
-        "rustc", "--edition=2021", "--crate-name", "scale_native", HERE / "scale.native.rs",
+        "rustc", "--edition=2021", "--crate-name", unit + "_native", HERE / (unit + ".native.rs"),
         "-o", binary,
     ]
     for path in sorted(dependencies):
@@ -47,6 +48,7 @@ def main():
     parser.add_argument("--epixnet", type=Path, default=HERE.parents[1] / "EpixNet")
     parser.add_argument("--workspace", type=Path, required=True,
                         help="Scratch directory with space for at least 100,000 small files")
+    parser.add_argument("--uploads", action="store_true", help="Exercise fresh and resumed public and encrypted uploads")
     args = parser.parse_args()
     if not (args.epixnet / "crates/epix-ui").is_dir():
         parser.error("Pass --epixnet /path/to/EpixNet")
@@ -54,9 +56,10 @@ def main():
         parser.error("Pass an existing directory as --workspace")
     with tempfile.TemporaryDirectory(prefix="lockr-scale-build-") as build:
         binary = Path(build).resolve() / "scale_native"
-        compile_test(args.epixnet.resolve(), binary)
+        compile_test(args.epixnet.resolve(), binary, args.uploads)
         with tempfile.TemporaryDirectory(prefix="lockr-scale-", dir=args.workspace) as profile:
-            subprocess.run([binary], cwd=profile, check=True)
+            command = ["node", HERE / "upload.native.cjs", binary] if args.uploads else [binary]
+            subprocess.run(command, cwd=profile, check=True)
 
 
 if __name__ == "__main__":

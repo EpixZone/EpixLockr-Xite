@@ -2,7 +2,11 @@
 
 const Files = (() => {
   const CHUNK = 1024 * 1024;
-  const MAX_BYTES = 256 * CHUNK;
+  // Historical catalogs listed one root declaration per MiB. Bound only
+  // that legacy wire format, especially when iterating untrusted cleanup lists.
+  const LEGACY_PARTS = 256;
+  const isObject = file => file.layout === 3 || file.layout === 4;
+  const upgrade = "Update EpixNet to upload and resume this file.";
   // fileWrite carries base64 in a single wrapper request.
   const CATALOG_LIMIT = 8 * CHUNK;
   const MAX_FILES = 100000;
@@ -129,7 +133,10 @@ const Files = (() => {
   }
   function decode(base64) {
     check(typeof base64 === "string", "Missing file data.");
-    return Uint8Array.from(atob(base64), char => char.codePointAt(0));
+    const raw = atob(base64);
+    const bytes = new Uint8Array(raw.length);
+    for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+    return bytes;
   }
   function metadata(value) {
     check(validLabel(value?.name, 255) && !/[\\/]/u.test(value.name), "Invalid file name.");
@@ -154,14 +161,19 @@ const Files = (() => {
   const validPublicPath = objects.validPath;
   function validateCatalogFiles(catalog, lockrAddress) {
     const ids = new Set();
-    const objects = new Set();
+    const objectIds = new Set();
     for (const entry of catalog.files) {
       registerId(ids, entry?.id);
-      registerId(objects, entry.object ?? entry.id);
-      if (entry.layout !== undefined) {
-        check(entry.layout === 3 && !entry.envelope && !entry.object && matches(messageId, entry.sha512));
+      registerId(objectIds, entry.object ?? entry.id);
+      check(Number.isSafeInteger(entry.size) && entry.size > 0);
+      if (isObject(entry)) {
+        check(matches(messageId, entry.sha512));
+        if (entry.layout === 3) check(!entry.envelope && !entry.object);
+        objects.storedSize(entry);
+      } else {
+        check(entry.layout === undefined && chunks(entry.size) <= LEGACY_PARTS);
+        if (entry.envelope) check(!Object.hasOwn(entry, "sha512"));
       }
-      check(Number.isSafeInteger(entry.size) && entry.size > 0 && entry.size <= MAX_BYTES);
       check(Number.isSafeInteger(entry.created) && entry.created > 0 && entry.created < 8_640_000_000_000_000);
       if (Object.hasOwn(entry, "envelope")) {
         validateEncryptedEntry(entry, lockrAddress, catalog.access || (catalog.indexed && catalog.protected));
@@ -174,9 +186,9 @@ const Files = (() => {
     if (!Object.hasOwn(catalog, "retired")) return;
     check(Array.isArray(catalog.retired) && catalog.retired.length <= MAX_FILES);
     for (const item of catalog.retired) {
-      registerId(objects, item?.id);
+      registerId(objectIds, item?.id);
       if (item.publicFile) check(item.count === 1 && validPublicPath(item.publicFile));
-      check(Number.isSafeInteger(item.count) && item.count > 0 && item.count <= chunks(MAX_BYTES));
+      check(Number.isSafeInteger(item.count) && item.count > 0 && item.count <= LEGACY_PARTS);
     }
   }
 
@@ -208,7 +220,13 @@ const Files = (() => {
     }
     validateCatalogFiles(catalog, lockrAddress);
     const tree = publicTree.index(catalog);
-    if (catalog.files.some(file => file.layout === 3)) objects.paths(catalog, tree);
+    if (catalog.files.some(isObject)) {
+      const active = objects.paths(catalog, tree);
+      if (catalog.retired) {
+        const paths = new Set(active.values());
+        for (const old of catalog.retired) check(!paths.has(old.publicFile));
+      }
+    }
     return catalog;
   }
 
@@ -930,7 +948,7 @@ const Files = (() => {
         catalog.access = this.sealPolicy(acl.pin(policy, []));
       }
       const edits = await this.movePublic(catalog, remove);
-      if (remove && remove.layout !== 3) {
+      if (remove && !isObject(remove)) {
         const paths = chunkPaths([{ id: remove.object ?? remove.id, count: chunks(remove.size) }]);
         await forEachInOrder(paths, async path => {
           check(await this.cmd("fileDelete", [path]) === "ok", "Check unfinished chunk removal.");
@@ -940,7 +958,7 @@ const Files = (() => {
     }
 
     async movePublic(catalog, remove) {
-      if (!this.catalog.files.some(file => file.layout === 3)) {
+      if (!this.catalog.files.some(isObject)) {
         await this.writeCatalog(catalog);
         return [];
       }
@@ -1174,8 +1192,40 @@ const Files = (() => {
       return { raw: this.raw, policy, resetLink: entry.id, changes: [change], bytes: entry.size, units: chunks(entry.size) };
     }
 
+    async #rotateFile(entry, oldKey, replacement, key, batch, step) {
+      const { object, envelope } = replacement;
+      const target = batch.transfers.get(entry.id);
+      const transfer = target && new objects.Transfer(this.cmd, target, object, objects.storedSize(replacement));
+      try {
+        if (transfer) await transfer.begin("{}");
+        await forEachInOrder(this.readChunks(entry, batch.chunks), async (bytes, index) => {
+          const plain = oldKey ? cipher.decrypt(entry.envelope, oldKey, index, bytes) : bytes;
+          try {
+            const data = cipher.encrypt(envelope, key, index, plain);
+            if (transfer) {
+              await transfer.append(data);
+            } else {
+              const path = chunkPath(object, index);
+              check(await this.cmd("fileWrite", [path, encode(data)]) === "ok", "Replacement write failed.");
+              batch.staged.push(path);
+            }
+            await step(plain.length);
+          } finally { plain.fill(0); }
+        });
+        if (!transfer) return {};
+        const sha512 = await transfer.finish();
+        batch.staged.push(target);
+        return { layout: 4, sha512 };
+      } finally {
+        if (transfer) {
+          transfer.close();
+          await transfer.cancel().catch(() => {});
+        }
+      }
+    }
+
     async updateEntry(entry, mode, rule, batch, step) {
-      const { policy, view, fresh, staged } = batch;
+      const { policy, view, fresh } = batch;
       const oldKey = this.fileKey(entry);
       let key = oldKey;
       try {
@@ -1185,24 +1235,19 @@ const Files = (() => {
         const { id, created, size } = entry;
         await step(details.name);
         let { object, envelope } = entry;
+        let storage = isObject(entry) ? { layout: entry.layout, sha512: entry.sha512 } : {};
         if (mode === "rotate") {
           const readers = this.recipients(policy, rule, fresh, view);
           ({ envelope, key } = cipher.sealV2({ hub: this.address, id, size, author: this.activeAuthor }, readers));
-          object = acl.id();
-          await forEachInOrder(this.readChunks(entry, batch.chunks), async (bytes, index) => {
-            const plain = oldKey ? cipher.decrypt(entry.envelope, oldKey, index, bytes) : bytes;
-            const data = cipher.encrypt(envelope, key, index, plain);
-            const path = chunkPath(object, index);
-            check(await this.cmd("fileWrite", [path, encode(data)]) === "ok", "Replacement write failed.");
-            staged.push(path);
-            await step(details.name, plain.length);
-          });
+          object = batch.replacements.get(id);
+          storage = await this.#rotateFile(entry, oldKey, { size, object, envelope }, key, batch,
+            length => step(details.name, length));
         } else {
           if (mode === "grant") envelope = cipher.rewrap(envelope, key, this.recipients(policy, rule, fresh, view));
           await step(details.name, 0);
         }
         const sealed = encode(cipher.encrypt(envelope, key, -1, encoder.encode(JSON.stringify(details))));
-        return { id, created, size, ...(object ? { object } : {}), envelope, sealed };
+        return { id, created, size, ...(object ? { object } : {}), ...storage, envelope, sealed };
       } finally {
         key?.fill(0);
         oldKey?.fill(0);
@@ -1226,16 +1271,30 @@ const Files = (() => {
       const verified = this.pinEdits(this.policy(), policy, fresh);
       check(Object.keys(policy.pins).every(id => samePin(policy, verified, id)),
         "Recipient key changed. Refresh and check the fingerprint.");
-      const replacements = new Set(changes.filter(item => item.mode === "rotate").map(item => item.id));
-      this.checkManifest(snapshot, this.catalog.files.reduce((sum, file) =>
-        sum + (replacements.has(file.id) ? chunks(file.size) : 0), 0));
+      const replacements = new Map(changes.filter(item => item.mode === "rotate").map(item => [item.id, acl.id()]));
+      const transfers = new Map();
+      if (replacements.size && await this.#supportsUpload()) {
+        for (const [id, object] of replacements) {
+          transfers.set(id, objects.path(null, { layout: 4, object }));
+        }
+      } else if (replacements.size) {
+        let parts = 0;
+        for (const file of this.catalog.files) {
+          if (!replacements.has(file.id)) continue;
+          check(chunks(file.size) <= LEGACY_PARTS, upgrade);
+          parts += chunks(file.size);
+        }
+        this.checkManifest(snapshot, parts);
+      }
       this.checkRoot(this.catalog, policy);
       const groups = reset ? {} : await this.groupNotices(policy, fresh, report);
       const catalog = { ...this.catalog, files: [...this.catalog.files], ...groups };
       const byId = new Map(catalog.files.map((file, index) => [file.id, index]));
       const rules = new Map(policy.files.map(rule => [rule.id, rule]));
       const retired = [], staged = [];
-      const batch = { policy, view: acl.resolve(policy), fresh, staged, chunks: snapshot.chunks };
+      const batch = { policy, view: acl.resolve(policy), fresh, staged, chunks: snapshot.chunks, transfers, replacements };
+      const edits = [...transfers.values()];
+      await objects.prepare(this.cmd, this.address, edits);
       let done = 0, processed = 0;
       try {
         await forEachInOrder(changes, async ({ id, mode }, position) => {
@@ -1250,8 +1309,8 @@ const Files = (() => {
               done, total: units, bytes, processed });
           });
           if (mode === "rotate") {
-            retired.push(entry.layout === 3
-              ? { id, count: 1, publicFile: objects.path(this.publicFolders(), entry) }
+            retired.push(isObject(entry)
+              ? { id: entry.object ?? id, count: 1, publicFile: objects.path(this.publicFolders(), entry) }
               : { id: entry.object ?? id, count: chunks(entry.size) });
           }
         });
@@ -1271,7 +1330,7 @@ const Files = (() => {
       // Signing must precede deleting old copies. Once the catalog has been
       // written, keep the new chunks even if signing fails.
       await report({ phase: "signing" });
-      await this.sign(catalog, false);
+      await this.sign(catalog, false, edits);
       return this.publish(report);
     }
 
@@ -1325,8 +1384,8 @@ const Files = (() => {
         check(this.contacts.includes(contact), "Unknown recipient. Refresh before sharing.");
         return contact.author;
       });
-      const rule = { id, folder: options.folder ?? null, groups: options.groups ?? [], people };
-      if (Object.hasOwn(options, "exclude")) rule.exclude = options.exclude;
+      const rule = { id, folder: options.folder ?? null, groups: structuredClone(options.groups ?? []), people };
+      if (Object.hasOwn(options, "exclude")) rule.exclude = structuredClone(options.exclude);
       const next = this.policy();
       next.files.push(rule);
       const policy = acl.validate(acl.pin(next, recipients), this.activeAuthor);
@@ -1360,22 +1419,146 @@ const Files = (() => {
       return this.sign(catalog, true, [target]);
     }
 
+    async #supportsUpload() {
+      // Older nodes can still upload files in the historical layout. Never
+      // retry a failed resumable transfer through that non-resumable path.
+      try {
+        return (await this.cmd("serverInfo"))?.file_upload === true;
+      } catch (error) {
+        if (/unknown|unsupported|unexpected command/i.test(error.message)) return false;
+        throw error;
+      }
+    }
+
+    #uploadDraft(entry, file, options, access) {
+      // Keep upload locators separate from stable public links. Changing an
+      // inherited grant, verified reader key or directory revision creates an
+      // independent draft and cannot silently reuse another file's key.
+      const rule = access?.rule;
+      const sorted = items => items ? [...items].sort() : [];
+      const upload = cipher.uploadId([
+        this.address, this.signer, cipher.digest(this.raw), file.name, file.size, media(file.type, file.name),
+        options.folder, sorted(rule?.people), sorted(rule?.groups), sorted(rule?.exclude?.people),
+        sorted(rule?.exclude?.groups), access?.readers
+      ], access?.seed);
+      if (entry.envelope || !this.indexed || !objects.supportsName(file.name)) {
+        entry.layout = 4;
+        entry.object = upload;
+      } else {
+        entry.layout = 3;
+      }
+      const scope = JSON.stringify(["upload-envelope", upload]);
+      const metadata = access ? JSON.stringify(cipher.sealAccess(access.seed, scope, entry.envelope)) : "{}";
+      return { upload, scope, metadata, raw: this.raw };
+    }
+
+    #resumeKey(draft, saved, entry, catalog, access) {
+      const { seed, rule, policy, readers, details } = access;
+      const envelope = cipher.openAccess(seed, draft.scope, JSON.parse(saved));
+      cipher.validateEnvelope(envelope);
+      check(envelope.hub === this.address && envelope.size === entry.size && envelope.author === this.signer &&
+        envelope.kind === "file-v2" && envelope.boxes.length === readers.length, "Invalid upload envelope.");
+      entry.envelope = envelope;
+      entry.id = envelope.id;
+      rule.id = envelope.id;
+      catalog.access = this.sealPolicy(acl.validate(policy, this.activeAuthor));
+      const key = cipher.recover(envelope, this.signer, seed);
+      try {
+        entry.sealed = encode(cipher.encrypt(envelope, key, -1, encoder.encode(JSON.stringify(details))));
+        return key;
+      } catch (error) {
+        key.fill(0);
+        throw error;
+      }
+    }
+
+    async #transferFile(transfer, file, progress, entry, key, active) {
+      const total = chunks(file.size);
+      await forEachInOrder(fileChunks(file), async (buffer, index) => {
+        active();
+        const plain = new Uint8Array(buffer);
+        const resume = transfer.resuming;
+        try {
+          check(plain.length === Math.min(CHUNK, file.size - index * CHUNK), "Incomplete source file.");
+          if (resume) {
+            const stored = await transfer.read(plain.length + (key ? cipher.OVERHEAD : 0));
+            active();
+            const prior = key ? cipher.decrypt(entry.envelope, key, index, stored) : stored;
+            try {
+              check(plain.every((byte, i) => byte === prior[i]),
+                "The selected file differs from this upload. Select the original or start over.");
+            } finally { prior.fill(0); }
+          } else {
+            await transfer.append(key ? cipher.encrypt(entry.envelope, key, index, plain) : plain);
+          }
+        } finally { plain.fill(0); }
+        await progress(index + 1, total, resume ? "checking" : "uploading");
+        active();
+      });
+      await progress(total, total, "finishing");
+      active();
+    }
+
+    async #uploadObject(catalog, entry, file, progress, options, access) {
+      check(catalog.files.length <= MAX_FILES, capacityError);
+      if (!access) acl.checkFolderCounts(catalog.files.filter(file => !file.envelope));
+      const draft = this.#uploadDraft(entry, file, options, access);
+      const active = () => {
+        options.signal?.throwIfAborted();
+        check(this.raw === draft.raw, "This Lockr changed. Refresh before retrying.");
+        if (access) check(this.seed === access.seed && this.activeAuthor === this.signer, changedIdentity);
+      };
+      active();
+      const target = objects.paths(catalog, this.publicFolders()).get(entry.id);
+      await objects.prepare(this.cmd, this.address, [target]);
+      const transfer = new objects.Transfer(this.cmd, target, draft.upload, objects.storedSize(entry));
+      let key;
+      try {
+        active();
+        const saved = await transfer.begin(draft.metadata, options.restart === true);
+        active();
+        if (access) key = saved === draft.metadata ? access.key : this.#resumeKey(draft, saved, entry, catalog, access);
+        else check(saved === draft.metadata, "Invalid public upload session.");
+        await this.#transferFile(transfer, file, progress, entry, key, active);
+        await this.owner();
+        if (access) {
+          const { policy, rule } = access;
+          this.recipients(policy, rule, await this.freshContacts(policy));
+        }
+        check(await this.readCatalog() === draft.raw, "This Lockr changed. Refresh before retrying.");
+        active();
+        entry.sha512 = await transfer.finish();
+      } finally {
+        key?.fill(0);
+        transfer.close();
+      }
+      // Keep the completed session until the catalog commits. An interrupted
+      // final reply can be retried without sending any payload again.
+      await this.writeCatalog(catalog);
+      const result = await this.sign(catalog, true, [target]);
+      await transfer.cancel().catch(() => {});
+      return result;
+    }
+
     async upload(file, recipients, progress, options = {}) {
       this.requireClean();
       await this.owner();
       check(!this.store || options.folder, "Choose a folder before uploading.");
-      check(file?.size > 0 && file.size <= MAX_BYTES, "Choose a nonempty file up to 256 MiB.");
+      check(Number.isSafeInteger(file?.size) && file.size > 0, "Choose a nonempty file.");
+      options.signal?.throwIfAborted();
+      const resumable = await this.#supportsUpload();
+      if (!resumable) check(chunks(file.size) <= LEGACY_PARTS, upgrade);
       const snapshot = {};
       check(await this.readCatalog(snapshot) === this.raw, "This Lockr changed. Refresh before uploading.");
-      // Never expose a script or a page as an executable resource of this
-      // Xite. Unknown formats keep the existing binary chunk representation.
+      // The older uploader exposes only passive formats under their real names.
+      // New nodes keep unsupported extensions inside opaque binary objects.
       const named = this.indexed && recipients === null && objects.supportsName(file.name);
       if (this.indexed && recipients === null) check(objects.validName(file.name), "Choose a portable file name.");
-      if (!named) this.checkManifest(snapshot, chunks(file.size));
+      if (!named && !resumable) this.checkManifest(snapshot, chunks(file.size));
       const id = acl.id();
       const entry = { id, created: Date.now(), size: file.size };
       const details = metadata(file);
-      let key, written = 0;
+      let key, access, written = 0;
       const catalog = { ...this.catalog, files: [entry, ...this.catalog.files] };
       try {
         // null is the only public mode. An empty array is private to the sender.
@@ -1389,9 +1572,11 @@ const Files = (() => {
           if (rule.folder) details.path = acl.path(policy, rule.folder);
           const sealed = cipher.sealV2({ hub: this.address, id, size: entry.size, author: this.activeAuthor }, readers);
           key = sealed.key;
+          access = { policy, rule, readers, details, seed: this.seed, key };
           entry.envelope = sealed.envelope;
           entry.sealed = encode(cipher.encrypt(entry.envelope, key, -1, encoder.encode(JSON.stringify(details))));
         }
+        if (resumable) return await this.#uploadObject(catalog, entry, file, progress, options, access);
         if (named) return await this.uploadPublic(catalog, entry, file, progress);
         if (this.store) validateCatalog(catalog, this.address);
         else parseCatalog(JSON.stringify(catalog), this.address);
@@ -1484,14 +1669,15 @@ const Files = (() => {
     }
 
     async peerReports(entry) {
-      check(entry.layout === 3 && !entry.envelope);
+      check(isObject(entry));
+      const stored = objects.storedSize(entry);
       // Looking at diagnostics must not fetch a page or start playback.
       const inner_path = objects.path(this.publicFolders(), entry);
       const stats = await this.cmd("fileTransferStats", { inner_path });
       if (!Array.isArray(stats?.peers)) return [];
       return stats.peers.map(({ peer, availability }) => {
         const { size, have, map, age } = availability || {};
-        const known = size === entry.size && Number.isSafeInteger(have) && have >= 0 && have <= size &&
+        const known = size === stored && Number.isSafeInteger(have) && have >= 0 && have <= size &&
           Number.isSafeInteger(age) && age >= 0 && typeof map === "string" && /^[hp.]{1,100}$/.test(map);
         return { peer, coverage: known ? { have, map, age, percent: Math.floor(100 * have / size) } : null };
       });
@@ -1508,9 +1694,21 @@ const Files = (() => {
     }
 
     async readChunk(entry, index, declarations, active = () => {}) {
-      if (entry.layout === 3) return this.publicRange(entry, index * CHUNK, Math.min(CHUNK, entry.size - index * CHUNK), active);
-      const inner_path = chunkPath(entry.object ?? entry.id, index);
+      check(Number.isSafeInteger(index) && index >= 0 && index < chunks(entry.size));
       const length = Math.min(CHUNK, entry.size - index * CHUNK);
+      if (isObject(entry)) {
+        const overhead = entry.envelope ? cipher.OVERHEAD : 0;
+        const offset = index * (CHUNK + overhead);
+        const stored = length + overhead;
+        // Keep each verified node request within its 1 MiB window, even
+        // when a full encrypted record includes an extra nonce and tag.
+        if (stored <= CHUNK) return this.publicRange(entry, offset, stored, active);
+        const frame = new Uint8Array(stored);
+        frame.set(await this.publicRange(entry, offset, CHUNK, active));
+        frame.set(await this.publicRange(entry, offset + CHUNK, stored - CHUNK, active), CHUNK);
+        return frame;
+      }
+      const inner_path = chunkPath(entry.object ?? entry.id, index);
       const limit = length + (entry.envelope ? cipher.OVERHEAD : 0);
       const info = declarations ? declarations[inner_path] : await this.cmd("optionalFileInfo", { inner_path });
       active();
@@ -1599,7 +1797,7 @@ const Files = (() => {
           active();
           check(Number.isSafeInteger(start) && Number.isSafeInteger(end) && start >= 0 &&
             start < end && end <= size && end - start <= CHUNK, "Invalid file range.");
-          if (entry.layout === 3) return this.publicRange(entry, start, end - start, active);
+          if (isObject(entry) && !entry.envelope) return this.publicRange(entry, start, end - start, active);
           const index = Math.floor(start / CHUNK);
           const first = await part(index);
           const split = (index + 1) * CHUNK;
@@ -1641,7 +1839,7 @@ const Files = (() => {
 
     async download(entry, progress) {
       if (this.#guestEntry) return this.#guestDownload(entry, progress);
-      if (entry.layout === 3) {
+      if (isObject(entry) && !entry.envelope) {
         const inner_path = await this.openPublic(entry);
         check(await this.cmd("fileNeed", { inner_path }) === "ok", "File unavailable.");
       }
