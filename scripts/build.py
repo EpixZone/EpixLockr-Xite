@@ -38,7 +38,8 @@ def default_destination(relative, sources):
 
 
 def validate_sources(sources):
-    for asset in ("crypto.js", "pdf.js", "pdf-worker.js", "pdf-LICENSE.txt"):
+    for asset in ("crypto.js", "pdf.js", "pdf-worker.js", "pdf-LICENSE.txt",
+                  "RemovalRegistry.js", "RemovalRegistry-LICENSE.txt"):
         if "vendor/" + asset not in sources:
             raise ValueError(f"Missing vendor/{asset}. Run npm ci and npm run build first.")
     if CHILD not in sources:
@@ -60,7 +61,7 @@ def public_sources():
     """Map public output names to sources. Only the two public trees recurse."""
     root_files = (
         "index.html", "favicon.svg", "app.js", "access.js", "identity.js", "library.js", "frame.js", "style.css",
-        "spaces.js", "recipient-picker.js", "public-folders.js", "object-store.js", "collection.js",
+        "spaces.js", "index-policy.js", "recipient-picker.js", "public-folders.js", "object-store.js", "collection.js",
         "folder-shares.js", "folder-store.js", "preview.js", "preview-worker.js", "pdf-viewer.js", MANIFEST, CLONE_TEMPLATE,
     )
     sources = {name: ROOT / name for name in root_files}

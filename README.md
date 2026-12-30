@@ -55,10 +55,33 @@ before showing the names and addresses. Search locally and choose
 **Open Lockr** to visit one. Adding the index never downloads the listed
 Lockrs or their file chunks.
 
-The directory signer chooses the entries. Creating a Lockr does not
-list it automatically. The starter index is empty.
+Creating a Lockr does not list it automatically. The starter index is empty.
 Anyone with your address can still open your Lockr and read its public
 files. Encrypt files you want to restrict.
+
+### Vote on a listing
+
+Choose **Vote** next to a Lockr. You can vote to keep it or report malware,
+abuse or a scam without opening the Lockr. Your xID and vote are public.
+Each verified xID gets one vote per address across all linked identities.
+The app checks the signature and the active xID link before counting it.
+
+Explore hides a listing automatically as soon as a peer verifies both rules.
+
+- At least 10 distinct xIDs voted to remove it.
+- At least 75% of all votes on that Lockr favor removal, including keep
+  votes in the total. For example, 12 remove and 4 keep qualifies.
+  With 10 remove and 4 keep the listing stays visible.
+
+There is no owner approval step. Peers can see different totals while
+votes sync. Each peer remembers removals locally, and the index publisher
+records them in the signed registry. Changing the name cannot bypass an
+address block. A clone with a different address is a separate listing.
+
+Votes and removal records identify the target by a hash of its address.
+They contain no target name, link, thumbnail or free text. Someone with
+an address can check its hash. Previously downloaded listings and old
+releases can still reveal an address. Delisting affects Explore only.
 
 ## Use your Lockr
 
@@ -388,7 +411,7 @@ again. Changing a backup label alone will not migrate it.
 2. Copy the new `index.html`, `favicon.svg`, `style.css`, `app.js`,
    `access.js`, `identity.js`, `recipient-picker.js`, `folder-shares.js`,
    `folder-store.js`, `public-folders.js`, `object-store.js`, `collection.js`, `library.js`,
-   `spaces.js`, `frame.js`, `preview.js`,
+   `spaces.js`, `index-policy.js`, `frame.js`, `preview.js`,
    `preview-worker.js`, `pdf-viewer.js` and `vendor/` to the personal Xite.
 3. Edit its **own** root `content.json` to set `"merged_type": "EpixLockr"`.
    Keep its address, signing policy, include rules, `data/`, defaults
@@ -487,7 +510,11 @@ can also edit the app assets in their own xite and sign the changes.
 
 The shipped public files in `scripts/index-starter/` form a signed empty
 index. To seed it unchanged, run this from the project root. The ZIP
-contains only three public files under the index address.
+contains five public files under the index address. These are the signed
+root, the landing page, `lockrs.json`, `removals.json` and the signed xID
+directory policy in `data/users/content.json`. Each voter publishes their
+own data separately. Use Node.js 22.13+, Python 3.10+ and a build of
+EpixNet with `manifestGetVerified`. Older nodes cannot verify this index.
 
 ```sh
 python3 scripts/build_index.py --starter --server /path/to/epix-server --output-dir dist
@@ -514,8 +541,45 @@ the public output. To update the list, use the same profile, pass
 `--address` with the index address and choose a fresh output directory.
 Seed the new signed release. Changing the directory address requires
 setting `lockr_directory` in the main manifest and signing the manager
-again. Updates to listings at the same address only require the directory
-signer.
+again. The first signed update of an old three-file index adds voting and
+initializes the removal registry. Keep the signing profile and its latest
+checkpoint together. The publisher rejects a previously removed address.
+
+### Run the automatic index publisher
+
+Explore enforces the vote on each peer, even if the index signer is
+offline. Only the index key can change the original signed listing file.
+For an index you host, run this worker as a service alongside the node
+that serves it. Set it up once. No browser or manual review is needed.
+
+```sh
+mkdir -m 700 /path/to/release-queue
+node scripts/watch_index.cjs --server /path/to/epix-server \
+  --address "$index" --peer-port "$port" --node-dir /path/to/serving-node \
+  --data-dir /path/to/private/index-profile --output-dir /path/to/release-queue
+```
+
+Use the index address and the local node’s file server port. Run as the
+node user on Unix. Use three separate directories outside the repository.
+The dedicated signing profile must hold the same signed revision as the
+serving node. Keep its key private. Never expose the local admin socket,
+the signing profile or the release queue through a web server.
+
+The worker checks the local node every minute. It requires two complete
+scans with the same qualifying addresses and root before signing. Only
+hashes and the expected revision go to the signer through a local pipe.
+The signer removes those listings and advances the checkpoint. A temporary
+peer serves the five public files until the local node verifies the update.
+This peer uses direct networking and its file listener can accept incoming
+connections. The worker retries a pending delivery without signing again.
+
+Every peer checks the root and snapshot before showing listings. A known
+incomplete vote scan prevents a decision. Current limits are 2,048 voter
+directories, 256 votes per xID and 65,536 verified ballots per scan.
+The registry is limited to 10,000 records or 2 MiB, whichever comes first.
+The hash format and verifier come from the MIT-licensed
+[EpixSites removal registry](https://github.com/EpixZone/EpixSites-Xite/tree/bc6cf6ff4f782553a526922dd75103889418f99e).
+See `vendor/RemovalRegistry-LICENSE.txt`.
 
 ### Test the release
 
@@ -538,14 +602,16 @@ node tests/bulk.cjs
 ```
 
 Run the directory tests with `EPIX_SERVER` set to include offline
-creation and update of a signed index. The native clone test uses an
+creation and update of a signed index. The delivery test runs two local
+nodes when launched inside a loopback-only network namespace.
+The native clone test uses an
 EpixNet checkout with cached build dependencies. It verifies the manager,
 two generations of personal Lockrs, a named upload, range reads and a
 rename without network peers. Substitute your own manager ZIP if you
 built a new address.
 
 ```sh
-node --test tests/spaces.test.cjs
-EPIX_SERVER=/path/to/epix-server python3 tests/test_build_index.py
+node --test tests/spaces.test.cjs tests/index*.test.cjs tests/identity.test.cjs
+EPIX_SERVER=/path/to/epix-server python3 -m unittest discover -s tests -p 'test_*index.py'
 python3 tests/clone.native.py dist/epix18ketw9pqv0lyu9qfclfqf3qmsvge8d9655a8lkhzqxckc0hjvd2qfnkx2a.zip --epixnet ../EpixNet
 ```

@@ -210,3 +210,226 @@ test("a concurrent replacement is preserved and never published by a stale page"
   assert.equal(node.raw, "newer");
   assert.equal(node.calls.includes("sitePublish"), false);
 });
+
+const index = { ...site, content: { address, merged_type: "EpixLockrIndex" } };
+const report = { removedKey: "ab".repeat(32), reason: "malware" };
+const voteRoom = "epix-lockr-index/1/report";
+
+function indexNode() {
+  const node = wrapper();
+  node.current = index;
+  return node;
+}
+
+test("only the index can publish ballots and ordinary messages never accept the report room", async () => {
+  const node = indexNode();
+  for (const invalid of [site, { ...index, address: first }, { ...index, content: { ...index.content, address: first } },
+    { ...index, content: { address, merged_type: "EpixLockr" } }]) {
+    await assert.rejects(identity.vote(node.cmd, address, invalid, report), /index/);
+    await assert.rejects(identity.readVotes(node.cmd, address, invalid), /index/);
+  }
+  await assert.rejects(identity.vote(node.cmd, address, { ...index, xid_directory: null }, report), /linked xID/);
+  await assert.rejects(identity.post(node.cmd, address, site, { room: voteRoom, text: JSON.stringify(report) }), /Unknown/);
+  await assert.rejects(identity.post(node.cmd, address, index, comment), /index voting/);
+  assert.deepEqual(node.calls, []);
+  await identity.vote(node.cmd, address, index, report);
+  const view = await identity.read(node.cmd, address, site);
+  assert.deepEqual(view.public_messages, []);
+  assert.equal(view.truncated, true);
+  await assert.rejects(identity.post(node.cmd, address, site, comment), /Unknown/);
+});
+
+test("each ballot signs the index, linked signer, digest, closed choice and proof metadata", async () => {
+  const node = indexNode();
+  const expected = [];
+  for (const [i, reason] of ["malware", "abuse", "scam", "keep"].entries()) {
+    const ballot = { removedKey: String(i).repeat(64), reason };
+    if (i === 3) node.publish = "offline";
+    const posted = await identity.vote(node.cmd, address, index, ballot);
+    assert.equal(posted.publish.status, i === 3 ? "local_only" : "published");
+    const item = JSON.parse(node.raw).messages.at(-1);
+    assert.equal(item.room, voteRoom);
+    assert.equal(item.text, JSON.stringify(ballot));
+    const { id, sent_at, signature } = item;
+    const payload = JSON.stringify(["Epix Lockr public message", 1, address, name, first, id, voteRoom, item.text, sent_at]);
+    assert.equal(await node.cmd("ecdsaVerify", [payload, first, signature]), true);
+    expected.push({ name, author: first, ...ballot, id, sent_at, signature });
+  }
+  const visitor = { address, content: index.content };
+  assert.deepEqual(await identity.readVotes(node.cmd, address, visitor), { votes: expected, truncated: false });
+  assert.equal(node.calls.filter(c => c === "fileWriteSign").length, 3);
+});
+
+test("ballots reject notes, addresses, noncanonical digests, extra fields and withdrawals before signing", async () => {
+  const node = indexNode();
+  for (const patch of [{ note: "private" }, { address }, { name: "target" }, { reason: "spam" }, { reason: null },
+    { removedKey: "epix://" + address }, { removedKey: report.removedKey.toUpperCase() }, { removedKey: "c".repeat(63) },
+    { removedKey: ["c".repeat(64)] }, { removedKey: null }, { reason: ["keep"] }]) {
+    await assert.rejects(identity.vote(node.cmd, address, index, { ...report, ...patch }), /valid report/);
+  }
+  assert.deepEqual(node.calls, []);
+});
+
+test("a second linked key cannot replace its xID's ballot or cast another on the same listing", async () => {
+  const node = indexNode();
+  await identity.vote(node.cmd, address, index, report);
+  const previous = node.raw;
+  node.current = { ...index, auth_address: second };
+  node.calls.length = 0;
+  for (const reason of ["malware", "keep"]) {
+    await assert.rejects(identity.vote(node.cmd, address, node.current, { ...report, reason }), /already voted/);
+  }
+  assert.equal(node.raw, previous);
+  assert.equal(node.calls.includes("ecdsaSign"), false);
+  await identity.vote(node.cmd, address, node.current, { ...report, removedKey: "d".repeat(64) });
+  node.snapshot.identities[0].revoked_at_time = 1;
+  const result = await identity.readVotes(node.cmd, address, index);
+  assert.deepEqual(result.votes.map(row => row.author), [second]);
+  assert.equal(result.truncated, false);
+  node.current = index;
+  await assert.rejects(identity.vote(node.cmd, address, index, { ...report, removedKey: "f".repeat(64) }), /active/);
+});
+
+test("forgeries and duplicate votes cannot suppress or multiply a valid ballot", async () => {
+  const node = indexNode();
+  await identity.vote(node.cmd, address, index, report);
+  const original = await identity.readVotes(node.cmd, address, index);
+  const doc = JSON.parse(node.raw);
+  const [valid] = doc.messages;
+  const duplicate = { ...valid, author: second, id: "1".repeat(64), text: JSON.stringify({ ...report, reason: "keep" }) };
+  node.current = { ...index, auth_address: second };
+  duplicate.signature = await node.cmd("ecdsaSign", [JSON.stringify(["Epix Lockr public message", 1, address, name,
+    second, duplicate.id, voteRoom, duplicate.text, duplicate.sent_at])]);
+  node.current = index;
+  doc.messages = [null, { ...valid, sent_at: 1 }, { ...valid, author: second }, { ...valid, text: "{" },
+    { ...valid, text: JSON.stringify({ ...report, note: "extra" }) }, { ...valid, room: comment.room },
+    { ...valid, signature: "invalid" }, valid, valid, duplicate];
+  node.raw = JSON.stringify(doc);
+  node.sign();
+  assert.deepEqual(await identity.readVotes(node.cmd, address, index), original);
+  node.calls.length = 0;
+  await assert.rejects(identity.vote(node.cmd, address, index, { ...report, removedKey: "f".repeat(64) }));
+  assert.equal(node.calls.includes("ecdsaSign"), false);
+});
+
+test("unavailable index files or verification yield a partial result with no unverified votes", async () => {
+  const node = indexNode();
+  await identity.vote(node.cmd, address, index, report);
+  for (const failure of ["dirList", "fileRules", "fileGet", "xidResolveName", "ecdsaVerify"]) {
+    const cmd = async (command, params) => {
+      if (command === failure) throw new Error("Unavailable");
+      return node.cmd(command, params);
+    };
+    assert.deepEqual(await identity.readVotes(cmd, address, index), { votes: [], truncated: true });
+  }
+  node.raw += " ";
+  assert.deepEqual(await identity.readVotes(node.cmd, address, index), { votes: [], truncated: true });
+  node.raw = null;
+  assert.deepEqual(await identity.readVotes(node.cmd, address, index), { votes: [], truncated: true });
+});
+
+test("an unsigned directory cannot block reading the index or be silently overwritten", async () => {
+  const node = indexNode();
+  node.raw = "local draft";
+  assert.deepEqual(await identity.readVotes(node.cmd, address, index), { votes: [], truncated: false });
+  assert.deepEqual(node.calls, ["dirList", "fileGet"]);
+  await assert.rejects(identity.vote(node.cmd, address, index, report), /incomplete/);
+  assert.equal(node.raw, "local draft");
+  assert.equal(node.calls.includes("ecdsaSign"), false);
+});
+
+test("invalid or forged reports need no chain service and cannot block other voters", async () => {
+  const node = indexNode();
+  await identity.vote(node.cmd, address, index, report);
+  const doc = JSON.parse(node.raw);
+  doc.messages[0].sent_at++;
+  doc.messages.push(null, { ...doc.messages[0], text: "{" });
+  node.raw = JSON.stringify(doc);
+  node.sign();
+  node.calls.length = 0;
+  node.snapshot = null;
+  assert.deepEqual(await identity.readVotes(node.cmd, address, index), { votes: [], truncated: false });
+  assert.equal(node.calls.includes("xidResolveName"), false);
+  assert.equal(node.calls.filter(c => c === "ecdsaVerify").length, 1);
+});
+
+test("missing governing rules and a changing index cannot authorize a vote", async () => {
+  const node = indexNode();
+  await identity.vote(node.cmd, address, index, report);
+  // fileRules may return only a fallback signer when its parent is missing.
+  node.rules = { signers: [first] };
+  assert.deepEqual(await identity.readVotes(node.cmd, address, index), { votes: [], truncated: true });
+  const fresh = indexNode();
+  await assert.rejects(identity.post(fresh.cmd, address, site, comment), /index voting/);
+  assert.equal(fresh.calls.includes("ecdsaSign"), false);
+});
+
+test("changing the selected index signer blocks every subsequent write or publish", async () => {
+  for (const [after, forbidden] of [["xidResolveName", "ecdsaSign"], ["ecdsaVerify", "fileWrite"],
+    ["fileWrite", "siteSign"], ["siteSign", "sitePublish"], ["fileWriteSign", "sitePublish"]]) {
+    const node = indexNode();
+    if (after === "fileWriteSign") await identity.vote(node.cmd, address, index, { ...report, removedKey: "e".repeat(64) });
+    node.calls.length = 0;
+    const cmd = async (command, params) => {
+      const result = await node.cmd(command, params);
+      if (command === after) node.current = { ...index, auth_address: second };
+      return result;
+    };
+    await assert.rejects(identity.vote(cmd, address, index, report), /changed/);
+    assert.equal(node.calls.includes(forbidden), false);
+  }
+});
+
+test("the index verifies more than 64 distinct xIDs and keeps other ballots on a partial read", async () => {
+  const node = indexNode();
+  const entries = Array.from({ length: 80 }, (_, i) => ({ name: "voter" + i + ".epix", is_dir: true }));
+  const files = new Map();
+  for (const { name: xid } of entries) {
+    const record = { author: first, id: randomBytes(32).toString("hex"), room: voteRoom,
+      text: JSON.stringify(report), sent_at: 1_750_000_000 };
+    record.signature = await node.cmd("ecdsaSign", [JSON.stringify(["Epix Lockr public message", 1,
+      address, xid, first, record.id, voteRoom, record.text, record.sent_at])]);
+    // More than 16,384 rows in total. Only the 80 verified ballots count.
+    const messages = [...Array(255).fill(null), record];
+    const raw = JSON.stringify({ version: 1, lockr: address, xid, messages });
+    const bytes = Buffer.from(raw);
+    const folder = "data/users/" + xid + "/";
+    files.set(folder + "data.json", raw);
+    files.set(folder + "content.json", JSON.stringify({
+      address, inner_path: folder + "content.json", cert_user_id: xid.slice(0, -5) + "@xid.epix",
+      cert_auth_type: "xid", files: { "data.json": { sha512: cipher.sha512(bytes), size: bytes.length } }
+    }));
+  }
+  const cmd = async (command, params) => {
+    if (command === "dirList") return [...entries, entries[0]];
+    if (command === "fileRules") {
+      const xid = params[0].split("/")[2];
+      return { ...node.rules, user_address: xid, signers: [xid] };
+    }
+    if (command === "fileGet") return files.get(params.inner_path) ?? null;
+    if (command === "xidResolveName") return { ...node.snapshot, name: params[0].slice(0, -5) };
+    return node.cmd(command, params);
+  };
+  const all = await identity.readVotes(cmd, address, index);
+  assert.equal(all.truncated, false);
+  assert.deepEqual(all.votes.map(v => v.name), entries.map(e => e.name));
+  files.delete("data/users/voter20.epix/data.json");
+  const partial = await identity.readVotes(cmd, address, index);
+  assert.equal(partial.truncated, true);
+  assert.deepEqual(partial.votes, all.votes.filter(v => v.name !== "voter20.epix"));
+});
+
+test("the index caps directory work and distinguishes an empty index from an incomplete one", async () => {
+  const entries = [];
+  let inspected = 0;
+  const cmd = async command => {
+    if (command === "dirList") return entries;
+    assert.equal(command, "fileGet");
+    inspected++;
+    return null;
+  };
+  assert.deepEqual(await identity.readVotes(cmd, address, index), { votes: [], truncated: false });
+  for (let i = 0; i < 2049; i++) entries.push({ name: "v" + i + ".epix", is_dir: true });
+  assert.deepEqual(await identity.readVotes(cmd, address, index), { votes: [], truncated: true });
+  assert.equal(inspected, 2048);
+});

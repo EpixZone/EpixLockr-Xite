@@ -8,6 +8,7 @@
   const fileTypes = { audio: "Audio", video: "Video", image: "Images", pdf: "PDF", zip: "ZIP" };
   const views = { folder: "Folders", all: "All files", ...fileTypes, encrypted: "Encrypted" };
   let host, manager, accountXid, identityTimer, guest;
+  let exploring = false, indexTimer, indexSearch = "";
   let library, cmd, busy = false, view = "folder", timer, preview, linked = query.get("file");
   let folderId = null, folderType = null, folderPage = 0;
   let unlocked, scanTimer, activity;
@@ -342,6 +343,11 @@
   // Merger pages also receive updates for other Lockrs. Only copy sync data
   // for the open one, leaving its catalog, identity and key access untouched.
   function syncChanged(info) {
+    if (exploring && info?.address === manager.directory &&
+      ["file_done", "file_deleted", "site_changed"].includes(info.event?.[0])) {
+      clearTimeout(indexTimer);
+      indexTimer = setTimeout(refreshIndex, 350);
+    }
     if (!library?.site || info?.address !== library.address) return;
     if (typeof info.settings?.autodownloadoptional !== "boolean") return;
     const site = library.site;
@@ -1756,6 +1762,8 @@
 
   function clearSpace() {
     clearTimeout(scanTimer);
+    clearTimeout(indexTimer);
+    exploring = false;
     close();
     library?.lock();
     library = null;
@@ -1778,6 +1786,8 @@
 
   function managerPage(active, title, ...actions) {
     clearSpace();
+    exploring = active === "explore";
+    if (!exploring) indexSearch = "";
     managerNav(active);
     $("welcome").hidden = $("toolbar").hidden = true;
     $("library").hidden = false;
@@ -1908,30 +1918,100 @@
     render();
   }
 
+  function refreshIndex() {
+    if (!exploring) return;
+    if (busy) indexTimer = setTimeout(refreshIndex, 350);
+    else void run(explore);
+  }
+
+  function voteSummary(ballot) {
+    if (!ballot) return node("small", "No votes yet");
+    const { remove, total } = ballot;
+    return node("small", remove + " to remove · " + (total - remove) + " to keep",
+      remove >= 2 ? "flagged" : "");
+  }
+
+  async function reviewListing(item, vote) {
+    try {
+      await manager.checkListing(item);
+    } catch (error) {
+      await explore();
+      throw error;
+    }
+    const ballot = manager.ballot(item);
+    const details = group("listing-details", node("strong", item.name), node("code", item.address), voteSummary(ballot));
+    if (!vote) {
+      const warning = ballot?.remove >= 2
+        ? "Several people have reported this Lockr. Only continue if you trust the source."
+        : "Opening this Lockr visits a separate Xite.";
+      return show("Open Lockr", details, node("p", warning, "note"), lockrLink(item.address));
+    }
+    const xid = Files.selectedXid(manager.moderation.site);
+    if (!xid || ballot?.own) return explore();
+    const choice = node("select");
+    choice.required = true;
+    choice.append(Object.assign(node("option", "Choose a vote"), { value: "" }));
+    for (const [value, label] of Object.entries(IndexPolicy.reasons)) {
+      const text = value === "keep" ? label : "Remove · " + label;
+      choice.append(Object.assign(node("option", text), { value }));
+    }
+    show("Vote on this listing", details,
+      node("p", "Your xID, vote and the hash of this address will be public. You can vote once per Lockr. Your vote is final.", "note"),
+      form("Submit vote", async () => {
+        let result;
+        try {
+          result = await manager.vote(item, choice.value);
+        } finally {
+          await explore();
+        }
+        return result.publish.status === "published" ? "Vote published." :
+          "Vote signed locally. EpixNet could not confirm delivery to other peers.";
+      }, field("Vote as " + xid, choice)));
+  }
+
+  function listingRow(item) {
+    const ballot = manager.ballot(item);
+    const signedIn = Files.selectedXid(manager.moderation.site);
+    const vote = ballot?.own
+      ? node("small", "You voted · " + IndexPolicy.reasons[ballot.own])
+      : button(signedIn ? "Vote" : "Select xID to vote", signedIn ? () => reviewListing(item, true) : chooseXid, "", "moderation");
+    return group("row listing", group("tile", icon("lockr")),
+      group("grow listing-details", node("strong", item.name), node("code", item.address), voteSummary(ballot)),
+      group("actions", vote, button("Open Lockr", () => reviewListing(item, false))));
+  }
+
   async function explore(add = false) {
     const body = managerPage("explore", "Explore Lockrs", button("Refresh", explore));
     const intro = node("p", "The optional index lists public Lockr names and addresses. Only opening a listing visits its Xite.");
     body.append(intro);
     if (add) status("Finding peers for the Lockr index…", false, true);
-    const entries = await manager.explore(add);
+    let entries;
+    try {
+      entries = await manager.explore(add);
+    } catch (error) {
+      body.append(node("p", "Listings are hidden until EpixNet can verify the index and its votes. Try Refresh when sync finishes.", "note"));
+      throw error;
+    }
     if (!entries) {
       return empty(body, "Add the Lockr index?",
         "This downloads a separate directory. It won’t add your Lockrs to the list or download anyone’s files.",
         "Add index", () => explore(true));
     }
     body.append(group("owner", node("span", "Index", "tag"), node("code", manager.directory)));
-    if (!entries.length) return body.append(node("p", "No Lockrs listed yet.", "note"));
-    const search = input(100);
+    body.append(node("p", "Each verified xID gets one vote per Lockr. Explore automatically hides a listing when at least " +
+      IndexPolicy.minimum + " xIDs vote to remove it and they account for at least " + IndexPolicy.percent + "% of all votes on that listing.", "note"));
+    if (!entries.length) return body.append(node("p", "No Lockrs to show."));
+    const search = input(100, indexSearch);
     search.type = "search";
     search.placeholder = "Search by name or address";
     const list = group("rows");
     function filter() {
-      const text = search.value.toLowerCase().trim();
+      indexSearch = search.value;
+      const text = indexSearch.toLowerCase().trim();
       list.replaceChildren();
       for (const item of entries) {
         if (!(item.name + " " + item.address).toLowerCase().includes(text)) continue;
-        list.append(group("row", group("tile", icon("lockr")),
-          group("grow", node("strong", item.name), node("code", item.address)), lockrLink(item.address)));
+        list.append(listingRow(item));
       }
       if (!list.childElementCount) list.append(node("p", "No matching Lockrs.", "row"));
     }
@@ -1944,6 +2024,7 @@
     await host("certXid", {});
     clearTimeout(identityTimer);
     accountXid = Files.selectedXid(await host("siteInfo"));
+    if (exploring) return explore();
     if (!library) return myLockrs();
     close();
     await refresh();
@@ -2027,6 +2108,8 @@
       if (library) {
         close();
         await refresh();
+      } else if (exploring) {
+        await explore();
       } else if (manager) {
         $("account").replaceChildren(button(accountXid || "Select xID", chooseXid, "", "profile"));
       }

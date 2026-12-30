@@ -92,6 +92,16 @@ small { display: block; font-size: 14px }
 .empty .icon { width: 36px; height: 36px; color: var(--green) }
 .label { color: var(--muted); font-size: 11px; font-weight: 650; letter-spacing: 1.2px; text-transform: uppercase }
 .rows .row + .row { border-top: 1px solid var(--line) }
+.listing { flex-wrap: wrap }
+.listing .listing-details { flex-basis: 230px }
+.listing-details { display: grid; gap: 4px; overflow-wrap: anywhere; grid-template-columns: minmax(0, 1fr) }
+.listing-details small { color: var(--muted) }
+.listing-details .flagged { color: #8a3b09; font-weight: 650 }
+.listing .actions { margin-left: auto }
+@media (max-width: 550px) {
+  .listing .tile { display: none }
+  .listing .actions { width: 100%; justify-content: space-between }
+}
 .row { padding: 16px 18px; gap: 16px }
 .row-title { justify-content: start; border: 0; padding: 0; text-align: left; background: transparent; max-width: 100%; font-size: 15px }
 .row-title:hover { text-decoration: underline; background: transparent }

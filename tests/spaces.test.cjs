@@ -59,7 +59,10 @@ function fixture() {
           settings: { serving: true }
         };
         return "ok";
-      case "fileGet": return files[params[0]];
+      case "fileGet": return files[params[0] || params.inner_path];
+      case "manifestGetVerified": return files[params.inner_path];
+      case "dirList": return [];
+      case "wrapperGetLocalStorage": return null;
       case "mergerSetting": return setting(params);
       default: return "ok";
     }
@@ -248,15 +251,20 @@ test("an existing index permission does not cause a download on refresh", async 
 test("only explicit exploration adds the index, verifies its bytes and never adds listed Lockrs", async () => {
   const { manager, files, paramsFor } = fixture();
   const prefix = "merged-EpixLockrIndex/" + index + "/";
-  files[prefix + "content.json"] = JSON.stringify({
-    address: index, merged_type: "EpixLockrIndex", files: { "lockrs.json": declaration(raw) }
-  });
+  const root = structuredClone(require("../scripts/index-starter/content.json"));
+  root.files["lockrs.json"] = declaration(raw);
+  root.settings.lockrsSha512 = root.files["lockrs.json"].sha512;
+  files[prefix + "content.json"] = JSON.stringify(root);
+  files[prefix + "removals.json"] = require("node:fs").readFileSync(
+    require.resolve("../scripts/index-starter/removals.json"), "utf8");
   files[prefix + "lockrs.json"] = raw;
   assert.equal(await manager.explore(), null);
   assert.deepEqual(paramsFor("wrapperPermissionAdd"), []);
   assert.deepEqual(paramsFor("fileGet"), []);
   assert.deepEqual(await manager.explore(true), entries);
-  assert.deepEqual(paramsFor("fileGet"), [[prefix + "content.json", false], [prefix + "lockrs.json", false]]);
+  assert.deepEqual(paramsFor("manifestGetVerified").map(p => p.inner_path), Array(2).fill(prefix + "content.json"));
+  assert.deepEqual(paramsFor("fileGet").map(p => p.inner_path), [prefix + "removals.json", prefix + "lockrs.json"]);
+  assert.ok(paramsFor("fileGet").every(p => p.required === false && p.max_bytes > 0));
   files[prefix + "lockrs.json"] = raw.replace("Gallery", "Changed");
   await assert.rejects(manager.explore(), /Index changed/);
   assert.deepEqual(paramsFor("wrapperPermissionAdd"), [["Merger:EpixLockrIndex"]]);

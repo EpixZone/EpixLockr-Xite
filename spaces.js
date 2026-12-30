@@ -8,6 +8,8 @@ const Spaces = (() => {
   const acl = typeof Access !== "undefined" ? Access : require("./access.js");
   const storage = typeof FolderStore !== "undefined" ? FolderStore : require("./folder-store.js");
   const objects = typeof ObjectStore !== "undefined" ? ObjectStore : require("./object-store.js");
+  const policy = typeof IndexPolicy !== "undefined" ? IndexPolicy : require("./index-policy.js");
+  const identity = typeof LockrIdentity !== "undefined" ? LockrIdentity : require("./identity.js");
   const PERSONAL = "EpixLockr";
   const DIRECTORY = "EpixLockrIndex";
   const INDEX_LIMIT = 256 * 1024;
@@ -99,6 +101,7 @@ const Spaces = (() => {
       this.call = call;
       this.address = site.content.address;
       this.directory = site.content.lockr_directory;
+      this.history = new policy.History(this.directory);
       check(cipher.isLockrAddress(this.address) && site.content.lockr_manager === true &&
         !site.content.merged_type, "Invalid Lockr manager.");
     }
@@ -232,6 +235,7 @@ const Spaces = (() => {
     // Only the explicit "Add index" action may request this second permission
     // and enqueue a download. Never add the Lockrs mentioned by the directory.
     async explore(add = false) {
+      this.moderation = null;
       const address = this.directory;
       check(cipher.isLockrAddress(address) && address !== this.address, "This manager has no index configured.");
       if (!await this.allow(DIRECTORY, add)) return null;
@@ -246,16 +250,32 @@ const Spaces = (() => {
           await new Promise(resolve => setTimeout(resolve, 500));
         }
       }
-      const read = path => this.call("fileGet", [mergedPath(DIRECTORY, address, path), false]);
-      const root = JSON.parse(await read("content.json"));
-      const file = root?.files?.["lockrs.json"];
-      check(root?.address === address && root.merged_type === DIRECTORY && Number.isSafeInteger(file?.size) &&
-        file.size > 0 && file.size <= INDEX_LIMIT, "Waiting for a signed Lockr index. Try Refresh.");
-      const raw = await read("lockrs.json");
-      check(typeof raw === "string" && raw.length <= file.size, "Index download incomplete. Try Refresh.");
-      const bytes = encoder.encode(raw);
-      check(bytes.length === file.size && cipher.sha512(bytes) === file.sha512, "Index changed. Try Refresh.");
-      return parseDirectory(raw);
+      const cmd = policy.commands(this.call, address);
+      const state = await policy.read(cmd, address, parseDirectory);
+      const entries = await policy.project(state, this.history, this.call);
+      this.moderation = { counts: state.counts, site: state.site, cmd };
+      return entries;
+    }
+
+    ballot(item) {
+      return this.moderation?.counts.get(policy.targetKey(item.address));
+    }
+
+    async checkListing(item) {
+      const entries = await this.explore();
+      check(entries?.some(current => current.address === item.address && current.name === item.name),
+        "This listing is no longer available.");
+    }
+
+    async vote(item, reason) {
+      const before = this.moderation?.site;
+      check(before?.xid_directory && Object.hasOwn(policy.reasons, reason), "Select a linked xID first.");
+      await this.checkListing(item);
+      const { site, cmd } = this.moderation;
+      check(site.xid_directory === before.xid_directory && site.auth_address === before.auth_address,
+        "The selected xID changed. Check the account before voting.");
+      check(!this.ballot(item)?.own, "This xID already voted on this listing.");
+      return identity.vote(cmd, this.directory, site, { removedKey: policy.targetKey(item.address), reason });
     }
   }
 
