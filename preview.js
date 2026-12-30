@@ -153,7 +153,7 @@ const FilePreview = (() => {
     session.fail = attached.fail;
   }
 
-  function open(lockr, entry, details, container) {
+  function open(lockr, entry, details, container, onFailure) {
     close();
     const { type, name } = details;
     const pdf = type === "application/pdf";
@@ -184,6 +184,7 @@ const FilePreview = (() => {
       close();
       info.textContent = error.message || "Could not open this file.";
       container.replaceChildren(info);
+      onFailure?.();
     }
     reader.signal.addEventListener("abort", () => {
       if (current === active) current = null;

@@ -10,6 +10,7 @@ const Spaces = (() => {
   const objects = typeof ObjectStore !== "undefined" ? ObjectStore : require("./object-store.js");
   const policy = typeof IndexPolicy !== "undefined" ? IndexPolicy : require("./index-policy.js");
   const catalogs = typeof PublicCatalog !== "undefined" ? PublicCatalog : require("./public-catalog.js");
+  const { Library } = typeof Files !== "undefined" ? Files : require("./library.js");
   const PERSONAL = "EpixLockr";
   const DIRECTORY = "EpixLockrIndex";
   const SETTING = "fileKey";
@@ -298,6 +299,7 @@ const Spaces = (() => {
       await this.#verifySource(source);
       return {
         folders: catalog.folders,
+        modified: catalog.modified,
         hasUnfiled: catalog.hasUnfiled,
         files: async (folder = null) => {
           await this.#verifySource(source);
@@ -322,14 +324,14 @@ const Spaces = (() => {
         if (filter && snapshot.counts.get(policy.fileKey(address, row.id))?.removed) continue;
         const file = Object.freeze({ address, xid, id: row.id, name: row.name,
           size: row.size, type: row.type, folder: row.folder });
-        this.#fileSources.set(file, source);
+        this.#fileSources.set(file, { source, preview: row.preview });
         visible.push(file);
       }
       return visible;
     }
 
     async checkFile(file) {
-      const source = this.#fileSources.get(file);
+      const source = this.#fileSources.get(file)?.source;
       const unavailable = "This file is no longer available. Refresh the listing.";
       check(source, unavailable);
       await this.#verifySource(source);
@@ -340,6 +342,31 @@ const Spaces = (() => {
       check(current.revision === source.revision, unavailable);
       await this.#verifySource(source);
       check(!this.fileBallot(file)?.removed, unavailable);
+      return current;
+    }
+
+    canPreview(file) {
+      return !!this.#fileSources.get(file)?.preview;
+    }
+
+    // Use the existing source grant and the normal verified range reader.
+    // No owner session, lookup, thumbnail or companion file is available.
+    async previewFile(file) {
+      const current = await this.checkFile(file);
+      const { preview } = this.#fileSources.get(file);
+      check(preview, "Open this file in the source Lockr.");
+      const { id, name, size, type, folder } = file;
+      const entry = Object.freeze({ id, name, size, type, folder, ...preview });
+      const reader = new Library((command, params) => {
+        const pageRead = command === "fileNeed" && params.inner_path === page;
+        const fileRead = ["optionalFileInfo", "fileReadRange", "fileTransferStats"].includes(command) && params.inner_path === path;
+        check(pageRead || fileRead, "Invalid preview request.");
+        return this.call(command, { ...params, inner_path: "cors-" + file.address + "/" + params.inner_path });
+      });
+      reader.catalog = { folders: current.folders, files: [entry] };
+      const path = objects.path(reader.publicFolders(), entry);
+      const page = objects.pageFor(path);
+      return { entry, page, path, openReader: (item, transfer) => reader.openReader(item, transfer) };
     }
 
     async voteFile(file, reason) {

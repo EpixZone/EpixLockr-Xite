@@ -902,6 +902,40 @@ test("an ordinary range failure with an unchanged grant preserves the error and 
   stream.close();
 });
 
+test("a failed preview still observes a later signed revocation without reopening the file", async () => {
+  const { alice, item, stream, root, setReaders } = await activeVideo();
+  const failure = holdReply(alice.library, "fileReadRange", new Error("Range unavailable"));
+  const failed = assert.rejects(stream.read(mib, mib + 1), /Range unavailable/);
+  await failure.started;
+  failure.release();
+  await failed;
+  stream.close();
+  const result = Promise.withResolvers();
+  const stop = alice.library.watchFailedPreview(item, result.resolve);
+  await setReaders([]);
+  alice.library.siteChanged({ address, event: ["checking"], content: { modified: root.modified } });
+  const reason = await result.promise;
+  assert.equal(reason.name, "NotAllowedError");
+  assert.equal(reason.message, "Access revoked");
+  assert.throws(() => alice.library.openReader(item), /Access revoked/);
+  assert.equal(alice.paths("fileReadRange").length, 1);
+  stop();
+});
+
+test("closing a failed preview cancels pending and future access checks", async () => {
+  const { alice, item, stream, root, setReaders } = await activeVideo();
+  stream.close();
+  await setReaders([]);
+  const check = holdReply(alice.library, "manifestGetVerified");
+  const stop = alice.library.watchFailedPreview(item, () => assert.fail("closed dialog was updated"));
+  await check.started;
+  stop();
+  check.release();
+  notifyReader(alice.library, root);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(alice.paths("manifestGetVerified").length, 1);
+});
+
 test("a missing range cannot mask a pending revocation on a Lockr opened by alias", async () => {
   const { alice, root, setReaders, stream } = await activeVideo();
   const response = holdReply(alice.library, "fileReadRange", new Error("Range unavailable"));

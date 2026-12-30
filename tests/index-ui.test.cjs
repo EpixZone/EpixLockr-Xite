@@ -96,6 +96,15 @@ async function page() {
   }
   let onSync, onIdentity;
   const timers = new Set();
+  const previews = [];
+  const FilePreview = {
+    open(lockr, entry) {
+      const reader = lockr.openReader(entry);
+      previews.push(reader);
+      return reader.signal;
+    },
+    close() { previews.at(-1)?.close(); }
+  };
   const browser = {
     document: { getElementById: get, querySelector: get, createElement: element, body: element("body"),
       createElementNS: (_, tag) => element(tag) },
@@ -106,7 +115,7 @@ async function page() {
       return timer;
     },
     clearTimeout(fn) { timers.delete(fn); },
-    FilePreview: { close() {} }, Files, IndexPolicy, Spaces: { Manager: Directory }, async requireXid() {},
+    FilePreview, Files, IndexPolicy, Spaces: { Manager: Directory }, async requireXid() {},
     connectLockr(ready, reset, window, identityChanged, syncChanged) {
       onSync = syncChanged;
       onIdentity = identityChanged;
@@ -115,14 +124,14 @@ async function page() {
   };
   runInNewContext(readFileSync(require.resolve("../app.js"), "utf8"), browser);
   await settle();
-  async function notify(address, event = "community_index", content) {
-    if (address) onSync({ address, event: [event, true], content });
+  async function notify(address, event = "community_index", content, path = true) {
+    if (address) onSync({ address, event: [event, path], content });
     for (const fn of [...timers]) {
       if (timers.delete(fn)) fn();
     }
     await settle();
   }
-  return { get, find, text, click, index, notify, onIdentity };
+  return { get, find, text, click, index, notify, onIdentity, previews };
 }
 
 test("Explore waits for opt-in, selects an xID and refreshes after a vote", async () => {
@@ -236,7 +245,7 @@ async function publicPage(t) {
   const { index, click } = ui;
   index.itemVotes = true;
   const catalog = {
-    revision: "one", requests: [], reads: [], rows: [unfiled], folders: [folder, subfolder],
+    revision: "one", modified: 11, requests: [], reads: [], rows: [unfiled], folders: [folder, subfolder],
     async files(id) {
       this.reads.push(id);
       await this.delay;
@@ -292,7 +301,7 @@ test("folder navigation reads only the selected listings and filters removals be
   await browse();
   assert.deepEqual(catalog.reads, [null]);
   assert.match(text("body"), /Guide\.pdf/);
-  assert.match(text("body"), /Select xID to vote/);
+  assert.doesNotMatch(text("body"), /Select xID to vote|Vote on file/);
   assert.doesNotMatch(text("body"), /Summer|Image 1/);
   await click("Photos");
   assert.doesNotMatch(text("body"), /Guide\.pdf/);
@@ -347,12 +356,70 @@ test("confirmation links target one file in a new wrapper and disappear on sync"
   assert.ok(index.requests.every(add => add === false));
 });
 
-test("file ballots review every reason, voter and finality, then refresh without visiting the source again", async t => {
-  const { index, catalog, get, find, text, click, browse } = await publicPage(t);
+test("selecting an xID for a file vote is offered only inside the file dialog", async t => {
+  const { index, text, click, browse, previews } = await publicPage(t);
+  await browse();
+  assert.doesNotMatch(text("body"), /Select xID to vote|Vote on file/);
+  await click("Open file");
+  assert.match(text("panel-body"), /Select xID to vote/);
+  assert.doesNotMatch(text("panel-body"), /Vote on file|Read PDF/);
+  await click("Select xID to vote", "panel-body");
+  assert.equal(index.selected, voter);
+  assert.deepEqual(previews, []);
+  assert.deepEqual(index.fileVotes, []);
+});
+
+test("the modal opens a preview only on request and closes it on voting, dismissal or sync", async t => {
+  const { index, catalog, previews, browse, click, get, notify } = await publicPage(t);
+  index.selected = voter;
+  catalog.rows = [{ ...unfiled, preview: { layout: 3, sha512: "1".repeat(64) } }];
+  await browse();
+  for (const action of ["Close preview", "close", "Vote on file", "sync"]) {
+    await click("Open file");
+    assert.ok(previews.every(item => item.signal.aborted));
+    await click("Read PDF", "panel-body");
+    const reader = previews.at(-1);
+    assert.equal(reader.size, unfiled.size);
+    await notify(hybrid, "file_done", undefined, "data/public/content.json");
+    await notify(hybrid, "file_done", undefined, "data/public/Guide.pdf");
+    await notify(hybrid, "updated");
+    await notify(hybrid, "updated", { modified: 11 });
+    assert.equal(reader.signal.aborted, false);
+    if (action === "sync") await notify(hybrid, "updated", { modified: 12 });
+    else if (action === "close") get("close").onclick();
+    else await click(action, "panel-body");
+    assert.equal(reader.signal.aborted, true);
+    if (get("panel").open) get("close").onclick();
+  }
+  assert.deepEqual(index.fileVotes, []);
+  assert.equal(catalog.requests.filter(Boolean).length, 1);
+});
+
+test("a removal while the modal is open prevents the preview from starting", async t => {
+  const { index, catalog, previews, browse, click, get, find } = await publicPage(t);
+  catalog.rows = [{ ...unfiled, preview: { layout: 3, sha512: "1".repeat(64) } }];
+  await browse();
+  await click("Open file");
+  const [link] = find("panel-body", "a");
+  index.counts.set(guideKey, removed);
+  await click("Read PDF", "panel-body");
+  assert.equal(get("panel").open, false);
+  assert.equal(link.href, undefined);
+  assert.deepEqual(previews, []);
+});
+
+test("file ballots review every reason, voter and finality without starting a preview", async t => {
+  const { index, catalog, get, find, text, click, browse, previews } = await publicPage(t);
   index.selected = voter;
   index.counts.set(guideKey, { total: 6, remove: 2 });
+  catalog.rows = [{ ...unfiled, preview: { layout: 3, sha512: "1".repeat(64) } }];
   await browse();
-  await click("Vote on file");
+  assert.doesNotMatch(text("body"), /Vote on file|Select xID to vote/);
+  await click("Open file");
+  assert.match(text("panel-body"), /Read PDF.*Open in Lockr.*Vote on file/);
+  const [link] = find("panel-body", "a");
+  await click("Vote on file", "panel-body");
+  assert.equal(link.href, undefined);
   const [choice] = find("panel-body", "select");
   assert.deepEqual(choice.children.map(option => option.value), ["", ...Object.keys(IndexPolicy.reasons)]);
   assert.ok(choice.required);
@@ -366,13 +433,16 @@ test("file ballots review every reason, voter and finality, then refresh without
   await settle();
   assert.deepEqual(index.fileVotes, [{ address: hybrid, id: unfiled.id, reason: "abuse" }]);
   assert.deepEqual(index.votes, []);
-  assert.deepEqual(catalog.requests, [true, false, false]);
+  assert.deepEqual(catalog.requests, [true, false, false, false]);
+  assert.deepEqual(previews, []);
   assert.equal(get("panel").open, false);
   assert.match(text("notice"), /Vote signed/);
   assert.doesNotMatch(text("body"), /Guide|Photos/);
   await browse();
-  assert.match(text("body"), /You voted · Abuse or exploitation/);
   assert.doesNotMatch(text("body"), /Vote on file/);
+  await click("Open file");
+  assert.match(text("panel-body"), /You voted · Abuse or exploitation/);
+  assert.doesNotMatch(text("panel-body"), /Vote on file/);
 });
 
 test("a changed identity, source revision or removal prevents acting on stale rows", async t => {
@@ -385,13 +455,15 @@ test("a changed identity, source revision or removal prevents acting on stale ro
   assert.equal(find("panel-body", "a").length, 0);
   assert.doesNotMatch(text("body"), /Guide/);
   await browse();
+  await click("Open file");
   index.selected = null;
-  await click("Vote on file");
+  await click("Vote on file", "panel-body");
   assert.equal(get("panel").open, false);
   assert.match(text("notice"), /selected xID changed/);
   index.selected = voter;
   await browse();
-  await click("Vote on file");
+  await click("Open file");
+  await click("Vote on file", "panel-body");
   index.counts.set(guideKey, removed);
   find("panel-body", "select")[0].value = "keep";
   find("panel-body", "form")[0].onsubmit({ preventDefault() {} });
@@ -406,7 +478,8 @@ test("source changes, account changes and leaving Explore invalidate detached fo
   const { index, catalog, get, find, text, click, notify, onIdentity, browse } = await publicPage(t);
   index.selected = voter;
   await browse();
-  await click("Vote on file");
+  await click("Open file");
+  await click("Vote on file", "panel-body");
   const [form] = find("panel-body", "form");
   find("panel-body", "select")[0].value = "malware";
   await notify(hybrid, "site_changed");
@@ -487,13 +560,16 @@ test("only the index owner can pause and resume voting without an xID", async ()
 });
 
 test("file lists remain accessible without vote controls while community voting is paused", async t => {
-  const { index, browse, text } = await publicPage(t);
+  const { index, browse, text, click } = await publicPage(t);
   index.moderation = false;
   index.selected = voter;
   await browse();
   assert.match(text("body"), /Community voting is off/);
   assert.match(text("body"), /Open file/);
   assert.doesNotMatch(text("body"), /Vote on file|No votes yet/);
+  await click("Open file");
+  assert.match(text("panel-body"), /Open in Lockr/);
+  assert.doesNotMatch(text("panel-body"), /Vote on file|Select xID to vote|No votes yet/);
 });
 
 test("a peer policy update closes a stale vote and restores voting after re-enable", async () => {

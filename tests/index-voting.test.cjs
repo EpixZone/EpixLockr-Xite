@@ -197,6 +197,62 @@ test("a removal received during a read is applied before returning any results",
   await assert.rejects(rows(), /no longer available/);
 });
 
+test("public previews reuse the existing grant for exactly one signed file and no companion assets", async () => {
+  for (const layout of [3, 4]) {
+    const { source, manager, rows } = await fixture();
+    const object = "c".repeat(32);
+    const sha512 = "d".repeat(64);
+    const expected = "cors-" + hybrid + "/data/public/" + (layout === 3 ? file.name : "objects/cc/" + object + ".bin");
+    const page = expected.slice(0, expected.lastIndexOf("/") + 1) + "content.json";
+    source.files[0] = { ...file, layout, sha512, ...(layout === 4 ? { object } : {}),
+      thumbnail: { id: sibling.id }, playback: { sources: [sibling] } };
+    const [selected, other] = await rows();
+    assert.equal(manager.canPreview(selected), true);
+    assert.equal(manager.canPreview(other), false);
+    assert.equal(manager.canPreview({ ...selected }), false);
+    assert.equal(selected.preview, undefined);
+    const calls = [];
+    const host = manager.call;
+    manager.call = async (command, params) => {
+      assert.notEqual(command, "corsPermission");
+      if (["fileNeed", "optionalFileInfo", "fileReadRange"].includes(command)) {
+        calls.push([command, params.inner_path]);
+        if (command === "fileNeed") return "ok";
+        if (command === "optionalFileInfo") return { size: file.size, sha512 };
+        assert.equal(params.sha512, sha512);
+        assert.equal(params.offset, 2);
+        assert.equal(params.length, 3);
+        return Buffer.from("abc").toString("base64");
+      }
+      return host(command, params);
+    };
+    const preview = await manager.previewFile(selected);
+    assert.equal(preview.entry.thumbnail, undefined);
+    assert.equal(preview.entry.playback, undefined);
+    assert.throws(() => preview.openReader(other), /listing changed/);
+    const reader = preview.openReader(preview.entry);
+    assert.deepEqual(calls, []);
+    assert.equal(Buffer.from(await reader.read(2, 5)).toString(), "abc");
+    reader.close();
+    await assert.rejects(reader.read(2, 5), { name: "AbortError" });
+    assert.deepEqual(calls, [["fileNeed", page], ["optionalFileInfo", expected], ["fileReadRange", expected]]);
+  }
+});
+
+test("unverified storage, encrypted entries and unsupported formats cannot create a viewer", async () => {
+  const { source, manager, rows } = await fixture();
+  for (const fields of [
+    { layout: 4, object: "../private" }, { layout: 3, object: file.id },
+    { layout: 3, sha512: "invalid" }, { type: "text/html" }, { type: "application/zip" }, { layout: 2 }
+  ]) {
+    source.files = [{ ...file, layout: 3, sha512: "f".repeat(64), ...fields }, { ...sibling, sealed: "secret" }];
+    const visible = await rows();
+    assert.equal(visible.length, 1);
+    assert.equal(manager.canPreview(visible[0]), false);
+    await assert.rejects(manager.previewFile(visible[0]), /source Lockr/);
+  }
+});
+
 test("stale file actions fail closed on current index, identity and source changes", async () => {
   for (const change of [
     f => { f.result.counts[item] = removed; },
@@ -212,6 +268,7 @@ test("stale file actions fail closed on current index, identity and source chang
     await f.manager.checkFile(entry);
     change(f);
     await assert.rejects(f.manager.checkFile(entry));
+    await assert.rejects(f.manager.previewFile(entry));
     await assert.rejects(f.manager.voteFile(entry, "abuse"));
     assert.deepEqual(f.writes, []);
   }

@@ -6,13 +6,14 @@
   const notice = $("notice");
   const query = new URLSearchParams(location.search);
   const fileTypes = { audio: "Audio", video: "Video", image: "Images", pdf: "PDF", zip: "ZIP" };
+  const previewLabels = { audio: "Play audio", video: "Play video", image: "View image", pdf: "Read PDF" };
   const views = { folder: "Folders", all: "All files", ...fileTypes, encrypted: "Encrypted" };
   let host, manager, accountXid, identityTimer, guest;
   let exploring = false, indexView, indexTimer, indexSearch = "";
   let library, cmd, busy = false, view = "folder", timer, linked = query.get("file");
   let bulk, dragged, dropQueue;
   let folderId = null, folderType = null, folderPage = 0;
-  let unlocked, scanTimer, activity, dialogThumbnail;
+  let unlocked, scanTimer, activity, dialogThumbnail, stopAccessWatch;
   const rowThumbnails = new Map();
   let filePage = 0, fileIndex, typesExpanded = false;
   const pageSize = 40;
@@ -89,7 +90,12 @@
     if (!panel.open) panel.showModal();
     panel.scrollTop = 0;
   }
+  function clearAccessWatch() {
+    stopAccessWatch?.();
+    stopAccessWatch = null;
+  }
   function discardPreview() {
+    clearAccessWatch();
     dropQueue = null;
     FilePreview.close();
     dialogThumbnail?.clear();
@@ -2039,12 +2045,16 @@
 
   function fileActions(lockr, entry, details, content, thumbnail, peers) {
     const actions = group("actions");
-    const action = { audio: "Play audio", video: "Play video", image: "View image", pdf: "Read PDF" }[fileCategory(details)];
+    const action = previewLabels[fileCategory(details)];
     if (action) {
       let opened;
       const toggle = button(action, () => {
         if (opened && !opened.aborted) return FilePreview.close();
-        opened = FilePreview.open(lockr, entry, details, content);
+        clearAccessWatch();
+        opened = FilePreview.open(lockr, entry, details, content, () => {
+          if (dialogThumbnail !== thumbnail || !entry.envelope || lockr.own) return;
+          stopAccessWatch = lockr.watchFailedPreview(entry, reason => previewStopped(lockr, reason));
+        });
         toggle.textContent = "Close preview";
         // The player samples the active rendition. Stop the file-level
         // panel while its transfer controls are available.
@@ -2421,6 +2431,15 @@
 
   function indexChanged(info) {
     const event = info?.event?.[0];
+    if (indexView?.source && info?.address === indexView.source.address) {
+      if (event === "updated") {
+        const modified = info.content?.modified;
+        return Number.isFinite(modified) && Number.isFinite(indexView.modified) && modified !== indexView.modified;
+      }
+      const preview = indexView.preview;
+      // Completing the selected page or range must not close its own viewer.
+      if (preview && event === "file_done" && [preview.page, preview.path].includes(info.event[1])) return false;
+    }
     // A policy signed by another peer arrives as a root update. Ignore
     // unrelated sync events so an open listing form keeps its draft.
     if (event === "updated" || !event) {
@@ -2559,10 +2578,10 @@
     }, field("Vote as " + xid, choice));
   }
 
-  function voteButtons(ballot, label, review) {
+  function voteButtons(ballot, label, review, select = chooseXid) {
     if (!votingOn()) return [];
     if (ballot?.own) return [node("small", "You voted · " + IndexPolicy.reasons[ballot.own])];
-    if (!Files.selectedXid(manager.moderation.site)) return [button("Select xID to vote", chooseXid, "", "moderation")];
+    if (!Files.selectedXid(manager.moderation.site)) return [button("Select xID to vote", select, "", "moderation")];
     return [button(label, review, "", "moderation")];
   }
 
@@ -2596,6 +2615,7 @@
     });
     if (!verified) return;
     scope.loading = false;
+    scope.modified = catalog.modified;
     if (manager.moderation?.itemVotes !== true) return explore();
     const navigate = id => {
       if (scope === indexView) return browsePublicFiles(item, catalog, id);
@@ -2678,26 +2698,57 @@
     const ballot = manager.fileBallot(file);
     const { kind } = fileItem(file);
     const details = group("grow listing-details", node("strong", file.name), node("small", size(file.size)), ...voteSummary(ballot));
-    const actions = group("actions", ...voteButtons(ballot, "Vote on file", () => reviewFile(scope, file, true)),
-      button("Open file", () => reviewFile(scope, file, false)));
+    const actions = group("actions", button("Open file", () => reviewFile(scope, file)));
     return group("row listing", group("tile " + kind, icon(kind)), details, actions);
   }
 
-  async function reviewFile(scope, file, vote) {
+  function previewPublicFile(scope, file, content) {
+    const label = previewLabels[fileCategory(file)];
+    const toggle = button(label, async () => {
+      if (scope !== indexView || scope.review !== file) return;
+      if (scope.preview) return FilePreview.close();
+      let preview;
+      if (!await verifyIndex(scope, async () => { preview = await manager.previewFile(file); })) return;
+      if (!scope.refresh()) return explore();
+      const signal = FilePreview.open(preview, preview.entry, file, content);
+      scope.preview = preview;
+      toggle.textContent = "Close preview";
+      signal.addEventListener("abort", () => {
+        scope.preview = null;
+        toggle.textContent = label;
+      }, { once: true });
+    });
+    return toggle;
+  }
+
+  function publicFileDialog(scope, file, ballot, details) {
+    scope.review = file;
+    const url = new URL("/" + file.address + "/", $("home").href);
+    url.searchParams.set("file", file.id);
+    scope.link = Object.assign(node("a", "Open in Lockr", "button primary"),
+      { href: url.href, target: "_blank", rel: "noopener noreferrer" });
+    const warning = votingOn() && ballot?.remove >= 2 ? "Several people have reported this file. " : "";
+    const content = group("preview");
+    const actions = group("actions");
+    if (manager.canPreview(file)) actions.append(previewPublicFile(scope, file, content));
+    actions.append(scope.link, ...voteButtons(ballot, "Vote on file", () => reviewFile(scope, file, true), () => {
+      if (scope !== indexView || scope.review !== file) return;
+      close();
+      return chooseXid();
+    }));
+    show("Open public file", details, node("p", warning +
+      "Only continue if you trust this source. Open in Lockr visits the source in a new tab.", "note"), content, actions);
+  }
+
+  async function reviewFile(scope, file, vote = false) {
+    if (vote && scope.review !== file) return;
+    if (vote) close();
     if (!await verifyIndex(scope, () => manager.checkFile(file))) return;
     const ballot = manager.fileBallot(file);
     if (manager.moderation?.itemVotes !== true || ballot?.removed || !scope.refresh()) return explore();
     const details = group("listing-details", node("strong", file.name), node("small", size(file.size) + " · " + scope.source.name),
       node("code", file.address), node("code", file.id), ...voteSummary(ballot));
-    if (!vote) {
-      const url = new URL("/" + file.address + "/", $("home").href);
-      url.searchParams.set("file", file.id);
-      const warning = votingOn() && ballot?.remove >= 2 ? "Several people have reported this file. " : "";
-      scope.link = Object.assign(node("a", "Open in Lockr", "button primary"),
-        { href: url.href, target: "_blank", rel: "noopener noreferrer" });
-      return show("Open public file", details, node("p", warning +
-        "This opens the file in the source Lockr in a new tab. Continue only if you trust this source.", "note"), scope.link);
-    }
+    if (!vote) return publicFileDialog(scope, file, ballot, details);
     const xid = Files.selectedXid(manager.moderation.site);
     if (!votingOn() || !xid || ballot?.own) return;
     show("Vote on this file", details,

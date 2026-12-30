@@ -755,6 +755,30 @@ const Files = (() => {
       return files.find(file => file.id === id);
     }
 
+    // A seeder can stop serving before the new root reaches this node.
+    // Keep checking the open dialog after the failed player has released
+    // its reader. Never reopen a stream or retain decrypted chunks here.
+    watchFailedPreview(entry, changed) {
+      if (this.own || !entry.envelope || !this.catalog?.files.includes(entry)) return;
+      const controller = new AbortController();
+      const { signal } = controller;
+      const stop = () => {
+        this.#watches.delete(watch);
+        this.#readers.delete(stop);
+        controller.abort();
+      };
+      const watch = accessWatch(signal, () => this.#checkAccess(entry, signal), reason => {
+        if (reason.name !== "NetworkError") this.#retired.set(entry, reason);
+        stop();
+        changed(reason);
+      });
+      this.#readers.add(stop);
+      this.#watches.add(watch);
+      // Close the gap between the failed range check and this subscription.
+      watch.update();
+      return stop;
+    }
+
     async #checkAccess(entry, signal) {
       const current = await this.#currentFile(entry.id);
       signal.throwIfAborted();

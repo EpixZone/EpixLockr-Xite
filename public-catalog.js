@@ -69,8 +69,18 @@ const PublicCatalog = (() => {
     return data;
   }
 
-  // Keep only the five fields the listing needs. A shared root page or a
-  // legacy catalog can contain encrypted entries alongside public ones.
+  // Keep only the selected object's signed storage details for the viewer.
+  // Never follow thumbnails, other tracks or paths supplied by the source.
+  function previewStorage(entry, type) {
+    if (!/^(?:audio\/|video\/|image\/|application\/pdf$)/.test(type)) return;
+    if (typeof entry.sha512 !== "string" || !/^[0-9a-f]{64}$/.test(entry.sha512)) return;
+    const { layout, sha512, object } = entry;
+    if (layout === 3 && object === undefined) return { layout, sha512 };
+    if (layout === 4 && (object === undefined || id(object))) return { layout, sha512, object: object ?? entry.id };
+  }
+
+  // A shared root page or a legacy catalog can contain encrypted entries
+  // alongside public ones. Only public rows can provide preview metadata.
   function publicRows(entries, folders, selected) {
     const seen = new Set();
     const result = [];
@@ -83,7 +93,10 @@ const PublicCatalog = (() => {
       check(selected === undefined || folder === selected, "File listed in the wrong public folder.");
       check(!Object.hasOwn(entry, "path") && title(entry.name, 255));
       check(Number.isSafeInteger(entry.size) && entry.size > 0);
-      result.push({ id: entry.id, name: entry.name, size: entry.size, type: media(entry.type, entry.name), folder });
+      const row = { id: entry.id, name: entry.name, size: entry.size, type: media(entry.type, entry.name), folder };
+      const preview = previewStorage(entry, row.type);
+      if (preview) row.preview = Object.freeze(preview);
+      result.push(row);
     }
     return result;
   }
@@ -138,7 +151,7 @@ const PublicCatalog = (() => {
       ids.add(folder.id);
     }
     const listing = data.indexed ? indexed(data, ids, root, read, !requestGrant) : legacy(data, ids);
-    return { folders, revision, ...listing };
+    return { folders, revision, modified: root.modified, ...listing };
   }
 
   return { open };

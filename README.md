@@ -81,13 +81,18 @@ Check its address and choose **View public folders**. EpixNet may ask
 you to grant the manager read access to that Lockr. The first visit can
 fetch the required Xite files. Explore verifies the signed catalog and
 loads folder listings as you open them. It skips encrypted entries and
-doesn't request thumbnails or file contents. Search and paging cover
-the current folder. **Open file** lets you review the source before
-opening the file in a separate tab.
+doesn't request thumbnails or file contents while you browse. Search
+and paging cover the current folder.
 
-Choose **Vote on file** beside a result, or **Vote** beside a Lockr to
-vote on its entire listing. Choose **Keep listed** or report malware,
-abuse or a scam. You can vote without opening the file. Your xID and
+Choose **Open file** to review the source and vote counts. For a
+supported public image, PDF, video or audio file, choose the viewer
+button to start a preview using the existing read grant. **Open in
+Lockr** visits the source in a separate tab.
+
+Choose **Vote on file** in the file dialog, or **Select xID to vote**
+if you haven't selected one. Voting doesn't require a preview or a
+download. To vote on an entire Lockr, use **Vote** beside its listing.
+Choose **Keep listed** or report malware, abuse or a scam. Your xID and
 choice are public. Each verified xID has one final vote per file and
 a separate vote on the Lockr, across all linked identities. EpixNet
 checks the signature and active xID link when accepting a vote.
