@@ -194,7 +194,11 @@ test("managed uploads can grant one signed public page without rewriting unrelat
   assert.deepEqual(paramsFor("fileJoin"), [{ inner_path: prefix + target, size: 5, parts: [part] }]);
   await run("fileTransferStats", { inner_path: target });
   assert.deepEqual(paramsFor("fileTransferStats"), [{ inner_path: prefix + target }]);
+  const chunk = "data/objects/" + "b".repeat(32) + "/7.bin";
+  await run("fileTransferStats", { inner_path: chunk, offset: 42 });
+  assert.deepEqual(paramsFor("fileTransferStats").at(-1), { inner_path: prefix + chunk, offset: 42 });
   await assert.rejects(run("fileTransferStats", { inner_path: "data/users/file.txt" }));
+  await assert.rejects(run("fileTransferStats", { inner_path: "data/permissions/groups.json" }));
   await assert.rejects(run("fileJoin", { inner_path: target, size: 5, parts: [prefix + part] }));
 });
 

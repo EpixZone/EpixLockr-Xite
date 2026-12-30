@@ -206,6 +206,7 @@ const ObjectStore = (() => {
     check(await cmd("fileNeed", { inner_path: pageFor(file) }) === "ok", "Waiting for the signed folder listing.");
     const info = await cmd("optionalFileInfo", { inner_path: file });
     check(info?.sha512 === entry.sha512 && info.size === storedSize(entry), "The file changed. Refresh before continuing.");
+    return info.is_downloaded === true;
   }
 
   // Rebuild the digest from the actual staged bytes. The caller checks each

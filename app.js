@@ -2006,7 +2006,7 @@
       }
     }
     async function watch(signal) {
-      const player = content.firstElementChild;
+      const player = content.querySelector("video, img");
       const kind = fileCategory(details);
       if (url && kind === "video") player.poster = url;
       photo.hidden = true;
@@ -2025,7 +2025,7 @@
     return view;
   }
 
-  function fileActions(lockr, entry, details, content, thumbnail) {
+  function fileActions(lockr, entry, details, content, thumbnail, peers) {
     const actions = group("actions");
     const action = { audio: "Play audio", video: "Play video", image: "View image", pdf: "Read PDF" }[fileCategory(details)];
     if (action) {
@@ -2034,7 +2034,16 @@
         if (opened && !opened.aborted) return FilePreview.close();
         opened = FilePreview.open(lockr, entry, details, content);
         toggle.textContent = "Close preview";
-        opened.addEventListener("abort", () => { toggle.textContent = action; }, { once: true });
+        // The player samples the active rendition. Stop the file-level
+        // panel while its transfer controls are available.
+        if (peers && content.querySelector(".epix-playback")) {
+          peers.open = false;
+          peers.hidden = true;
+        }
+        opened.addEventListener("abort", () => {
+          toggle.textContent = action;
+          if (peers) peers.hidden = false;
+        }, { once: true });
         return thumbnail.watch(opened);
       }, "primary");
       actions.append(toggle);
@@ -2074,8 +2083,7 @@
     return row;
   }
 
-  function peerPanel(lockr, entry, content) {
-    let currentEntry = entry;
+  function peerPanel(lockr, entry) {
     const panel = node("details", null, "peer-panel");
     const rows = group("peer-list");
     panel.append(node("summary", "Peer availability"), rows);
@@ -2085,7 +2093,7 @@
     async function poll(id) {
       if (!active(id)) return;
       try {
-        const reports = await lockr.peerReports(currentEntry);
+        const reports = await lockr.peerReports(entry);
         if (!active(id)) return;
         const items = reports.map(report => {
           if (!names.has(report.peer)) names.set(report.peer, "Peer " + (names.size + 1));
@@ -2099,11 +2107,6 @@
       }
       if (active(id)) setTimeout(() => poll(id), 2500);
     }
-    content.addEventListener?.("playbacksource", event => {
-      currentEntry = event.detail;
-      rows.replaceChildren();
-      if (panel.open) void poll(++generation);
-    });
     panel.addEventListener("toggle", () => poll(++generation));
     return panel;
   }
@@ -2131,9 +2134,10 @@
 
   function viewFile(lockr, entry, details) {
     const title = details.name;
+    const peers = lockr !== guest && [3, 4].includes(entry.layout) ? peerPanel(lockr, entry) : null;
     const content = group("preview");
     const thumbnail = thumbnailPanel(lockr, entry, details, content);
-    const actions = fileActions(lockr, entry, details, content, thumbnail);
+    const actions = fileActions(lockr, entry, details, content, thumbnail, peers);
     if (lockr === guest) {
       actions.append(button("Lock file", close));
       show(title, node("p", size(entry.size) + " · Shared with a password"), thumbnail.photo, content, actions,
@@ -2149,7 +2153,7 @@
         if (entry.envelope) rememberName(entry, details);
         close();
         return select("folder", details.path.at(-1).id, entry.envelope ? "encrypted" : "public");
-      }, "plain", "folder")] : []), thumbnail.photo, content, actions, ...([3, 4].includes(entry.layout) ? [peerPanel(lockr, entry, content)] : []));
+      }, "plain", "folder")] : []), thumbnail.photo, content, actions, ...(peers ? [peers] : []));
     thumbnail.mount(actions);
     if (!picker && !entry.envelope && lockr.catalog.comments) showComments(lockr, entry);
   }

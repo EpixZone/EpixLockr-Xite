@@ -57,7 +57,7 @@ const Spaces = (() => {
       fileNeed: chunk || page || named,
       fileReadRange: named,
       fileUpload: named && ["begin", "append", "read", "finish", "cancel"].includes(params.action),
-      fileTransferStats: named,
+      fileTransferStats: named || (typeof path === "string" && CHUNK.test(path)),
       fileJoin: named && Array.isArray(params.parts) && params.parts.every(p => objects.staging.test(p) || objects.validPath(p)),
       optionalFileInfo: chunk || named,
       fileWrite: catalog || chunk || staged || (page && params[1] === objects.draft(address, path)) || (data && self),

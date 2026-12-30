@@ -1856,14 +1856,15 @@ const Files = (() => {
       }
     }
 
-    async openPublic(entry) {
+    async openPublic(entry, transfer) {
       const path = objects.path(this.publicFolders(), entry);
       if (!this.#openedPages.has(entry)) {
         const pending = objects.open(this.cmd, path, entry);
         this.#openedPages.set(entry, pending);
         pending.catch(() => this.#openedPages.delete(entry));
       }
-      await this.#openedPages.get(entry);
+      const downloaded = await this.#openedPages.get(entry);
+      if (downloaded && transfer && !transfer.complete) transfer.verified(0);
       return path;
     }
 
@@ -1882,9 +1883,10 @@ const Files = (() => {
       });
     }
 
-    async publicRange(entry, offset, length, active) {
-      const inner_path = await this.openPublic(entry);
+    async publicRange(entry, offset, length, active, transfer) {
+      const inner_path = await this.openPublic(entry, transfer);
       active();
+      transfer?.begin(0, offset);
       const raw = await this.cmd("fileReadRange", { inner_path, offset, length, sha512: entry.sha512, mirror: true });
       active();
       check(typeof raw === "string", "File range unavailable.");
@@ -1893,7 +1895,7 @@ const Files = (() => {
       return bytes;
     }
 
-    async readChunk(entry, index, declarations, active = () => {}) {
+    async readChunk(entry, index, declarations, active = () => {}, transfer) {
       check(Number.isSafeInteger(index) && index >= 0 && index < chunks(entry.size));
       const length = Math.min(CHUNK, entry.size - index * CHUNK);
       if (isObject(entry)) {
@@ -1902,10 +1904,10 @@ const Files = (() => {
         const stored = length + overhead;
         // Keep each verified node request within its 1 MiB window, even
         // when a full encrypted record includes an extra nonce and tag.
-        if (stored <= CHUNK) return this.publicRange(entry, offset, stored, active);
+        if (stored <= CHUNK) return this.publicRange(entry, offset, stored, active, transfer);
         const frame = new Uint8Array(stored);
-        frame.set(await this.publicRange(entry, offset, CHUNK, active));
-        frame.set(await this.publicRange(entry, offset + CHUNK, stored - CHUNK, active), CHUNK);
+        frame.set(await this.publicRange(entry, offset, CHUNK, active, transfer));
+        frame.set(await this.publicRange(entry, offset + CHUNK, stored - CHUNK, active, transfer), CHUNK);
         return frame;
       }
       const inner_path = chunkPath(entry.object ?? entry.id, index);
@@ -1923,23 +1925,36 @@ const Files = (() => {
       return data;
     }
 
-    openReader(entry) {
+    // The node reports stored bytes. A sealed single file includes the
+    // per-record tags, while older files advertise each numbered part.
+    #mediaTransfer(entry, signal, Transfer) {
+      const request = (command, params) => this.cmd(command, params);
+      if (isObject(entry)) {
+        return new Transfer({ size: objects.storedSize(entry), path: objects.path(this.publicFolders(), entry),
+          signal, request });
+      }
+      return new Transfer({ size: entry.size, path: "data/objects/" + (entry.object ?? entry.id) + "/",
+        objects: Array(chunks(entry.size)).fill("."), objectOverhead: entry.envelope ? cipher.OVERHEAD : 0,
+        signal, request });
+    }
+
+    openReader(entry, Transfer) {
       const { catalog, activeAuthor, directoryKey } = this;
       check(catalog?.files.includes(entry), "This listing changed. Reopen the file.");
       if (this.#guestEntry) {
         const key = this.#guestKey;
         check(key && entry === this.#guestEntry, "Unlock this file with its password.");
-        return this.#rangeReader(entry, () => this.#guestKey === key, () => key.slice());
+        return this.#rangeReader(entry, () => this.#guestKey === key, () => key.slice(), Transfer);
       }
       check(!entry.envelope || this.usingXid, "Select a verified xID on this Lockr first.");
       // Authenticate the metadata and reject non-readers before any chunk requests.
       this.details(entry);
       const authorized = () => !entry.envelope || (this.usingXid && this.seed &&
         this.activeAuthor === activeAuthor && this.directoryKey === directoryKey && this.profile?.author === activeAuthor);
-      return this.#rangeReader(entry, authorized, () => this.fileKey(entry));
+      return this.#rangeReader(entry, authorized, () => this.fileKey(entry), Transfer);
     }
 
-    #rangeReader(entry, authorized, keyForChunk) {
+    #rangeReader(entry, authorized, keyForChunk, Transfer) {
       const { catalog } = this;
       const { size } = entry;
       const controller = new AbortController();
@@ -1956,6 +1971,7 @@ const Files = (() => {
         signal.throwIfAborted();
       };
       active();
+      const transfer = Transfer && this.#mediaTransfer(entry, signal, Transfer);
       this.#readers.add(close);
 
       const part = async index => {
@@ -1966,10 +1982,11 @@ const Files = (() => {
         } else {
           // The wrapper cannot cancel a command already sent. Reject immediately
           // and check active() after each reply to prevent any follow-up work.
+          if (!isObject(entry)) transfer?.begin(index);
           const data = await new Promise((resolve, reject) => {
             const stop = () => reject(new DOMException("Preview closed", "AbortError"));
             signal.addEventListener("abort", stop, { once: true });
-            this.readChunk(entry, index, undefined, active).then(resolve, reject)
+            this.readChunk(entry, index, undefined, active, transfer).then(resolve, reject)
               .finally(() => signal.removeEventListener("abort", stop));
           });
           active();
@@ -1981,6 +1998,7 @@ const Files = (() => {
           const key = keyForChunk();
           try {
             bytes = key ? cipher.decrypt(entry.envelope, key, index, data) : data;
+            if (!isObject(entry)) transfer?.verified(index);
           } finally {
             key?.fill(0);
           }
@@ -1997,7 +2015,8 @@ const Files = (() => {
           active();
           check(Number.isSafeInteger(start) && Number.isSafeInteger(end) && start >= 0 &&
             start < end && end <= size && end - start <= CHUNK, "Invalid file range.");
-          if (isObject(entry) && !entry.envelope) return this.publicRange(entry, start, end - start, active);
+          transfer?.queue(start, end);
+          if (isObject(entry) && !entry.envelope) return this.publicRange(entry, start, end - start, active, transfer);
           const index = Math.floor(start / CHUNK);
           const first = await part(index);
           const split = (index + 1) * CHUNK;
@@ -2009,9 +2028,14 @@ const Files = (() => {
           return bytes;
         });
         pending = result.then(() => {}, () => {});
-        return result;
+        if (!transfer) return result;
+        return result.then(bytes => {
+          active();
+          transfer.served(start, end);
+          return bytes;
+        });
       };
-      return { size, read, close, signal };
+      return { size, read, close, signal, transfer };
     }
 
     async *readChunks(entry, declarations) {

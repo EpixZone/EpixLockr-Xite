@@ -592,8 +592,11 @@ test("encrypted range reads authenticate both chunks, wipe keys and reject non-r
     keys.push(key);
     return key;
   };
-  const handle = alice.openReader(entry);
+  const handle = alice.openReader(entry, require("../vendor/epix-playback.js").MediaTransfer);
   assert.deepEqual(await handle.read(chunk - 1, video.size), Uint8Array.of(99, 1, 2, 3));
+  assert.equal(handle.transfer.complete, true);
+  assert.equal(handle.transfer.snapshot(chunk).chunkSize, 3 + cipher.OVERHEAD);
+  assert.equal(handle.transfer.delivered, 4);
   assert.deepEqual(await handle.read(0, 1), Uint8Array.of(99));
   assert.equal(keys.length, 3, "one metadata key and one key per new chunk");
   assert.ok(keys.every(bytes => bytes.every(value => value === 0)));
@@ -1303,6 +1306,10 @@ async function libraryView(library, bindFilePicker, resumable = false, extras = 
       get elements() { return controls(this).filter(item => ["input","button","select"].includes(item.tag)); },
       get lastElementChild() { return this.children.at(-1); },
       get firstElementChild() { return this.children[0]; },
+      addEventListener(type, callback) { this["on" + type] = callback; },
+      querySelector(selector) {
+        return controls(this).find(item => selector.split(", ").includes(item.tag)) ?? null;
+      },
       remove() { this.isConnected = false; },
       removeAttribute(name) { delete this[name]; },
       setAttribute(name, value) { this[name] = String(value); },
@@ -1849,11 +1856,11 @@ function thumbnailLibrary() {
 test("only requested thumbnails load, row images become posters and are revoked on close", async () => {
   const {entry, reads, writes, lib} = thumbnailLibrary();
   const state = new AbortController();
-  const player = {removeAttribute(name) { delete this[name]; }};
+  const player = {tag: "video", children: [], removeAttribute(name) { delete this[name]; }};
   const FilePreview = {
     open(lockr,source,details,container) {
       assert.equal(source,entry);
-      container.replaceChildren(player);
+      container.replaceChildren({tag: "span", children: [{tag: "span", children: [player]}]});
       return state.signal;
     },
     close() { if (player.poster) state.abort(); }
@@ -1883,7 +1890,7 @@ test("an owner can capture an already loaded image or paused frame without a thu
   for (const image of [false,true]) {
     const {entry, lib, reads, writes} = thumbnailLibrary();
     if (image) Object.assign(entry,{name:"Image.png",type:"image/png",thumbnail:undefined});
-    const player = Object.assign(new EventTarget(), {complete:true,naturalWidth:10,paused:false,readyState:2});
+    const player = Object.assign(new EventTarget(), {tag:image ? "img" : "video",children:[],complete:true,naturalWidth:10,paused:false,readyState:2});
     const controller = new AbortController();
     const jpeg = Uint8Array.of(1,2,3);
     const Thumbnails = {async capture(element,signal) {
@@ -1892,7 +1899,7 @@ test("an owner can capture an already loaded image or paused frame without a thu
       return jpeg;
     }};
     const FilePreview = {close:noop,open(lockr,entry,details,container) {
-      container.replaceChildren(player);
+      container.replaceChildren(image ? player : {tag: "span", children: [player]});
       return controller.signal;
     }};
     const {buttons} = await libraryView(lib,null,true,{Blob,FilePreview,Thumbnails});

@@ -318,6 +318,13 @@ Open a file and choose **Play audio**, **Play video**, **View image** or
 **Read PDF**. Use **Close preview** to stop.
 Existing encrypted files can use these previews without a new upload.
 
+Audio and video use the EpixFrame player. Use the Epix play button,
+ten-second skips, seek bar, volume and speed controls. For video, choose
+**Video quality** or **Subtitles** when the owner has linked tracks.
+Open **Transfer details** with the signal bars to inspect chunks, buffer
+health and peers for the selected source. Closing the panel keeps playback
+running. **Peer availability** remains available before playback starts.
+
 | Format | What the preview reads |
 | --- | --- |
 | MP3, M4A, AAC, Ogg, Opus, WebM audio, WAV, FLAC | The player requests audio as it plays. Seeking can skip chunks. |

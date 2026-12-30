@@ -46,6 +46,14 @@ Lockr ships a local copy of EpixFrame's `dist/epix-save.js` as
 The three shared PDF assets remain the only scripts a consuming Xite
 needs from Lockr for PDF rendering.
 
+## Play media in the source Lockr
+
+Lockr vendors EpixFrame’s `dist/epix-playback.js` and `extras/epix-files.css`
+under `vendor/`. Update them together. The standalone player uses the same
+transport and transfer panel as embedded EpixFiles cards. Lockr supplies
+the reader, so encrypted records still unlock locally and playback stays
+range-based. Closing playback aborts the reader and all source monitors.
+
 ## View a public thumbnail on request
 
 For a Lockr file card, **…** then **Show thumbnail** requests only the

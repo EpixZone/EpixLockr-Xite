@@ -279,6 +279,7 @@ progress[value]::-moz-progress-bar { background: var(--green); border-radius: 99
 .peer-map .h { background: var(--green) }
 .peer-map .p { background: #81bfaa }
 .preview > small { margin-top: 8px }
+.preview > small:empty { display: none }
 dialog:has(.pdf-controls), dialog:has(video) { width: min(840px, 94vw) }
 .pdf-controls { justify-content: space-between; margin-bottom: 12px }
 .pdf-canvas { display: block; max-width: 100%; height: auto; margin: 0 auto; border: 1px solid var(--line) }
@@ -384,9 +385,6 @@ dialog .file-thumbnail {
 #notice .grow { overflow-wrap: anywhere }
 .playback-group, .playback-row { display: grid; gap: 10px; min-width: 0; grid-template-columns: minmax(0,1fr) }
 .playback-row { border: 1px solid var(--line); border-radius: 10px; padding: 12px }
-.playback-controls { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 10px }
-.playback-controls:empty { display: none }
-.playback-controls > * { min-width: 0; flex: 1 1 150px }
 @media (max-width: 820px) {
   .bulk-bar { padding-left: 13px }
   .row:has(.bulk-box) { flex-wrap: wrap }

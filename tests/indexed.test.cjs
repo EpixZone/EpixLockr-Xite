@@ -707,21 +707,30 @@ for (const encrypted of [false, true]) {
     assert.equal(target.includes(file.name), !encrypted);
     await alice.library.refresh();
     const item = await alice.library.findFile(entry.id);
-    const stream = alice.library.openReader(item);
+    const { MediaTransfer } = require("../vendor/epix-playback.js");
+    const stream = alice.library.openReader(item, MediaTransfer);
+    assert.equal(stream.transfer.path, target);
+    assert.equal(stream.transfer.size, files.get(target).length);
+    assert.equal(stream.transfer.signal, stream.signal);
     alice.calls.length = 0;
     const boundary = parts * mib;
     const left = (parts + 2) % 251, right = (parts + 3) % 251;
     assert.deepEqual(await stream.read(boundary - 1, boundary + 2), Uint8Array.of(left, right, right));
     assert.deepEqual(alice.paths("fileNeed"), [disk.pageFor(target)]);
     assert.equal(alice.paths("fileReadRange").length, encrypted ? 3 : 1);
+    assert.equal(stream.transfer.delivered, 3);
+    assert.equal(stream.transfer.requested, encrypted ? parts * stride : boundary - 1);
+    assert.equal(stream.transfer.reads, 1);
     stream.close();
     if (encrypted) {
       const password = cipher.newSharePassword();
       const { share } = require("../library.js").parseLink(await restarted.createPasswordLink(entry, password));
       const guest = await Library.passwordGuest(guestNode(restarted.cmd).cmd, entry.id);
       await guest.visitor.unlockPasswordFile(share, password);
-      const preview = guest.visitor.openReader(guest.entry);
+      const preview = guest.visitor.openReader(guest.entry, MediaTransfer);
+      assert.equal(preview.transfer.size, files.get(target).length);
       assert.deepEqual(await preview.read(file.size - 1, file.size), Uint8Array.of(right));
+      assert.equal(preview.transfer.delivered, 1);
       preview.close();
     }
     await restarted.save({ ...restarted.catalog, files: [] }, entry);
