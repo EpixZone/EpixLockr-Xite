@@ -90,7 +90,7 @@ const UploadQueue = (() => {
     const fallback = () => content.replaceChildren(field("Choose files", native));
     if (host.bindFilePicker) {
       const choose = Object.assign(node("button", host.multipleFiles ? "Choose files" : "Choose file"), { type: "button" });
-      host.bindFilePicker(choose, data => filesChanged([].concat(data)), fallback, true);
+      host.bindFilePicker(choose, data => filesChanged(Array.isArray(data) ? data : [data]), fallback, true);
       content.append(choose);
     } else fallback();
     return content;

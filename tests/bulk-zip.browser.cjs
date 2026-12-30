@@ -2,11 +2,11 @@
 
 // EPIX_BROWSER_TEST_TOOLS=/path/to/node_modules node tests/bulk-zip.browser.cjs
 const assert = require("node:assert/strict");
-const { spawnSync } = require("node:child_process");
+const verifyZip = require("./zip-verify.cjs");
 const { readFileSync } = require("node:fs");
 const { createServer } = require("node:http");
 const path = require("node:path");
-const { hybrid } = require("./lockrs.cjs");
+const { hybrid, contentURL } = require("./lockrs.cjs");
 const tools = process.env.EPIX_BROWSER_TEST_TOOLS;
 const { chromium } = require(tools ? path.join(tools, "playwright") : "playwright");
 
@@ -14,7 +14,7 @@ const scripts = ["bulk-zip.js", "vendor/crypto.js", "preview.js"];
 const server = createServer((request, response) => {
   if (request.url === "/") {
     response.setHeader("Content-Type", "text/html");
-    const src = "http://" + hybrid + ".localhost:" + server.address().port + "/inner";
+    const src = new URL("/inner", contentURL(server));
     return response.end('<iframe sandbox="allow-same-origin allow-scripts allow-downloads" src="' + src + '"></iframe>');
   }
   if (request.url === "/inner") {
@@ -68,7 +68,7 @@ async function run() {
     assert.equal(result.skipped[0].name, "Offline.bin");
     assert.equal(file.suggestedFilename(), "Lockr files.zip");
     assert.equal(await file.failure(), null);
-    const verify = spawnSync("python3", ["-c", `
+    verifyZip(await file.path(), `
 import sys, zipfile
 with zipfile.ZipFile(sys.argv[1], 'r') as z:
     assert z.namelist() == ['Archive.jpg', 'Video.bin', 'Archive (2).jpg']
@@ -76,8 +76,7 @@ with zipfile.ZipFile(sys.argv[1], 'r') as z:
     assert z.read('Archive (2).jpg') == bytes([22]) * 22
     assert z.getinfo('Video.bin').file_size == 17 * 1024 * 1024 + 13
     assert z.testzip() is None
-`, await file.path()], { encoding: "utf8" });
-    assert.equal(verify.status, 0, verify.stderr);
+`);
     console.log("Streaming ZIP passed in an isolated Chromium iframe with the real preview worker.");
   } finally {
     server.close();

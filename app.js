@@ -659,23 +659,25 @@
     };
   }
 
+  function fileRow({ entry, label, kind }) {
+    const open = () => openEntry(entry);
+    const row = group(view === "folder" ? "row folder-file" : "row");
+    if (!picker) row.append(bulk.checkbox(entry, label));
+    draggable(row, entry);
+    row.append(fileTile(entry, kind, label),
+      group("grow", button(label, open, "row-title"), node("small", size(entry.size))),
+      visibility(entry.envelope ? "encrypted" : "public"),
+      node("small", new Date(entry.created).toLocaleDateString(), "date"),
+      button(entry.envelope && !detailsFor(entry) ? "Unlock" : "Open", open));
+    if (picker) row.append(picker.select(entry));
+    else if (entry.envelope && library.own) row.append(button("Remove", () => removeFile(library, entry), "danger"));
+    return row;
+  }
+
   function fileRows(body, visible, matches) {
     const count = matches.length;
     const list = group("rows");
-    for (const { entry, label, kind } of visible) {
-      const open = () => openEntry(entry);
-      const row = group(view === "folder" ? "row folder-file" : "row");
-      if (!picker) row.append(bulk.checkbox(entry, label));
-      draggable(row, entry);
-      row.append(fileTile(entry, kind, label),
-        group("grow", button(label, open, "row-title"), node("small", size(entry.size))),
-        visibility(entry.envelope ? "encrypted" : "public"),
-        node("small", new Date(entry.created).toLocaleDateString(), "date"),
-        button(entry.envelope && !detailsFor(entry) ? "Unlock" : "Open", open));
-      if (picker) row.append(picker.select(entry));
-      else if (entry.envelope && library.own) row.append(button("Remove", () => removeFile(library, entry), "danger"));
-      list.append(row);
-    }
+    for (const item of visible) list.append(fileRow(item));
     const flip = next => {
       filePage = next;
       render();
@@ -1773,6 +1775,20 @@
     return summary + ". " + result;
   }
 
+  function sendBatch(context, choices, transfer) {
+    const { lockr, queue, grants, resumable } = context;
+    const { signal, discard, ready, report, thumbnails } = transfer;
+    return queue.run(signal, file => {
+      if (!ready()) throw new Error("The destination changed. Reopen this folder.");
+      const options = { ...choices };
+      if (resumable) Object.assign(options, { signal, restart: discard });
+      const recipients = grants ? choices.people.map(author => lockr.contacts.find(user => user.author === author)) : null;
+      const progress = queueReport(report, queue, file);
+      progress(0, file.size, "uploading");
+      return uploadSelected(lockr, file, recipients, options, thumbnails && supportedThumbnail(file), progress);
+    });
+  }
+
   async function submitQueue(context) {
     const { lockr, queue, grants, editor, list, thumbnail, restart, resumable, type } = context;
     const ready = () => library === lockr && canUpload(lockr) && folderId === queue.folder && folderType === type;
@@ -1787,15 +1803,7 @@
     for (const control of controls) control.disabled = true;
     restart.checked = false;
     try {
-      await queue.run(paused.signal, async file => {
-        if (!ready()) throw new Error("The destination changed. Reopen this folder.");
-        const options = { ...choices };
-        if (resumable) Object.assign(options, { signal: paused.signal, restart: discard });
-        const recipients = grants ? choices.people.map(author => lockr.contacts.find(user => user.author === author)) : null;
-        const progress = queueReport(report, queue, file);
-        progress(0, file.size, "uploading");
-        return uploadSelected(lockr, file, recipients, options, thumbnails && supportedThumbnail(file), progress);
-      });
+      await sendBatch(context, choices, { signal: paused.signal, discard, ready, report, thumbnails });
     } catch (error) {
       if (!ready()) return;
       list.draw();
@@ -2081,6 +2089,16 @@
     });
   }
 
+  function appendOwnerActions(actions, lockr, entry, details) {
+    const edit = () => editFile(entry);
+    if (!entry.envelope && [3, 4].includes(entry.layout) && entry.folder && fileCategory(details) === "video") {
+      actions.append(button("Subtitles and quality", () => editPlayback(lockr, entry)));
+    }
+    if (!entry.envelope) actions.append(button("Move or rename", () => editPublicFile(lockr, entry)));
+    actions.append(button(entry.envelope ? "Manage access" : "Encrypt file", () => lockr.seed ? edit() : unlockKey(edit)),
+      button("Remove", () => removeFile(lockr, entry), "danger"));
+  }
+
   function viewFile(lockr, entry, details) {
     const title = details.name;
     const content = group("preview");
@@ -2095,15 +2113,7 @@
     }
     if (picker) actions.append(picker.select(entry));
     else actions.append(button("Share", () => share(lockr, entry)));
-    if (!picker && lockr.own) {
-      const edit = () => editFile(entry);
-      if (!entry.envelope && [3, 4].includes(entry.layout) && entry.folder && fileCategory(details) === "video") {
-        actions.append(button("Subtitles and quality", () => editPlayback(lockr, entry)));
-      }
-      if (!entry.envelope) actions.append(button("Move or rename", () => editPublicFile(lockr, entry)));
-      actions.append(button(entry.envelope ? "Manage access" : "Encrypt file", () => lockr.seed ? edit() : unlockKey(edit)),
-        button("Remove", () => removeFile(lockr, entry), "danger"));
-    }
+    if (!picker && lockr.own) appendOwnerActions(actions, lockr, entry, details);
     show(title, node("p", lockrName(lockr) + " · " + size(entry.size) + (entry.envelope ? " · Encrypted" : " · Public")),
       node("code", lockr.address), ...(details.path?.length ? [button(details.path.map(f => f.name).join(" / "), () => {
         if (entry.envelope) rememberName(entry, details);

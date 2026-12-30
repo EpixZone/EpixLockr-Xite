@@ -4,7 +4,7 @@
 // node --max-old-space-size=96 tests/bulk-zip-large.cjs <test-directory>
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
-const { spawnSync } = require("node:child_process");
+const verifyZip = require("./zip-verify.cjs");
 const fs = require("node:fs");
 const path = require("node:path");
 const LockrZip = require("../bulk-zip.js");
@@ -58,7 +58,7 @@ test("ZIP64 streams across 4 GiB, preserves the next offset and skips an unavail
   assert.equal(bytesRead, result.bytes);
   assert.deepEqual(result.skipped.map(x => x.name), ["Offline.txt"]);
   assert.ok(offset > big && offset < big + 1024);
-  const verify = spawnSync("python3", ["-c", `
+  verifyZip(output, `
 import sys, zipfile
 with zipfile.ZipFile(sys.argv[1], 'r') as z:
     assert z.namelist() == ['Photo.jpg', 'Large.bin', 'Photo (2).jpg']
@@ -67,6 +67,5 @@ with zipfile.ZipFile(sys.argv[1], 'r') as z:
     assert z.read('Photo.jpg') == bytes([17]) * 17
     assert z.read('Photo (2).jpg') == bytes([3]) * 3
     assert z.testzip() is None
-`, output], { encoding: "utf8" });
-  assert.equal(verify.status, 0, verify.stderr);
+`);
 });

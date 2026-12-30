@@ -3,7 +3,8 @@
 // Run through scale.native.py --bulk. The transport is local and offline.
 // Use native signed folders, uploads, pin state, verified reads and ZIP export.
 const assert = require("node:assert/strict");
-const { spawn, execFileSync } = require("node:child_process");
+const { spawn } = require("node:child_process");
+const verifyZip = require("./zip-verify.cjs");
 const { createInterface } = require("node:readline");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -21,7 +22,7 @@ async function bridge(node) {
   }
   const { address } = await receive();
   let previous = Promise.resolve();
-  function call(cmd, params = {}) {
+  async function call(cmd, params = {}) {
     if (cmd === "sitePublish") return "ok";
     if (cmd === "xitePrerequisite") return { address:params.address, status:"ready" };
     if (cmd === "dirList") return [];
@@ -36,8 +37,8 @@ async function bridge(node) {
 }
 
 async function load(page, address, call) {
-  const origin = "http://127.0.0.1:42222";
-  const content = "http://" + address + ".localhost:42222";
+  const origin = "https://127.0.0.1:42222";
+  const content = "https://" + address + ".localhost:42222";
   const frame = content + "/index.html?wrapper_nonce=fixture";
   const wrapper = `<!doctype html><style>iframe{position:fixed;inset:0;width:100%;height:100%;border:none}</style>
     <script>addEventListener("message",async e=>{
@@ -122,12 +123,12 @@ async function manage(page, frame, button, call) {
   const saved = await download;
   assert.equal(await saved.failure(),null);
   const archive = await saved.path();
-  execFileSync(process.env.PYTHON || "python3",["-c",[
+  verifyZip(archive, [
     "import sys,zipfile","with zipfile.ZipFile(sys.argv[1]) as z:",
     " assert sorted(z.namelist()) == ['English.vtt','Original.webm']",
     " assert z.read('Original.webm')==b'original' and b'Hello' in z.read('English.vtt')",
     " assert z.testzip() is None"
-  ].join("\n"),archive]);
+  ].join("\n"));
 }
 
 async function main() {

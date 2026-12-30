@@ -9,7 +9,7 @@ const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
 const { tmpdir } = require("node:os");
-const { hybrid } = require("./lockrs.cjs");
+const { contentURL } = require("./lockrs.cjs");
 const tools = process.env.EPIX_BROWSER_TEST_TOOLS;
 const { chromium } = require(tools ? path.join(tools, "playwright") : "playwright");
 
@@ -27,12 +27,12 @@ async function movie(page, dir, width) {
   execFileSync(process.env.EPIX_TEST_FFMPEG || "ffmpeg", [
     "-v", "error", "-f", "image2pipe", "-vcodec", "mjpeg", "-r", "6", "-i", "pipe:0",
     "-pix_fmt", "yuv420p", "-vcodec", "libvpx", "-g", "1", "-f", "webm", output
-  ], {input: Buffer.concat(Array(36).fill(Buffer.from(jpeg, "base64")))});
+  ], {input: Buffer.concat(new Array(36).fill(Buffer.from(jpeg, "base64")))});
   return fs.readFileSync(output, "base64");
 }
 
 function start({ original, low }) {
-  const bytes = encoded => Uint8Array.from(atob(encoded), c => c.charCodeAt(0));
+  const bytes = encoded => Uint8Array.from(atob(encoded), c => c.codePointAt(0));
   const open = new Set();
   const data = new Map();
   const files = [];
@@ -132,7 +132,7 @@ async function main() {
     const page = await browser.newPage();
     const errors = [];
     page.on("pageerror", error => errors.push(error.message));
-    await page.goto("http://" + hybrid + ".localhost:" + server.address().port + "/");
+    await page.goto(contentURL(server).href);
     assert.deepEqual(errors, []);
     await verify(page, dir);
     assert.deepEqual(errors, []);

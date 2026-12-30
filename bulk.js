@@ -87,6 +87,16 @@ const BulkFiles = (() => {
     await flush();
   }
 
+  function pinBatch(batch, confirmed) {
+    return (signal, report) => pin({
+      ...batch, signal,
+      progress(count, total) {
+        confirmed(count);
+        report(count, total, "files");
+      }
+    });
+  }
+
   function create(ui) {
     const { node, group, button, show, size, fileCount, state, label } = ui;
     const selection = new Selection();
@@ -183,10 +193,7 @@ const BulkFiles = (() => {
         if (!current()) throw new Error(changed);
         let done = 0;
         try {
-          await ui.transfer(verb, (signal, report) => pin({
-            lockr, entries, enable, signal,
-            progress(count, total) { done = count; report(count, total, "files"); }
-          }));
+          await ui.transfer(verb, pinBatch({ lockr, entries, enable }, count => { done = count; }));
         } catch (error) {
           if (!current()) return;
           const reason = error.name === "AbortError" ? "Stopped." : error.message;

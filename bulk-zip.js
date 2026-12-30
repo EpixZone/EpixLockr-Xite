@@ -13,7 +13,7 @@ const LockrZip = (() => {
   });
 
   function checksum(crc, bytes) {
-    for (let i = 0; i < bytes.length; i++) crc = (crc >>> 8) ^ crcTable[(crc ^ bytes[i]) & 255];
+    for (const byte of bytes) crc = (crc >>> 8) ^ crcTable[(crc ^ byte) & 255];
     return crc;
   }
 

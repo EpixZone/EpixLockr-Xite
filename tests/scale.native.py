@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 
 
@@ -66,7 +67,8 @@ def main():
                 # Run the local driver beside its freshly compiled test binary.
                 driver = "bulk.native.cjs" if args.bulk else "upload.native.cjs"
                 subprocess.run(["node", HERE / driver], cwd=binary.parent,
-                               env=dict(os.environ, LOCKR_TEST_PROFILE=str(Path(profile).resolve())),
+                               env=dict(os.environ, LOCKR_TEST_PROFILE=str(Path(profile).resolve()),
+                                        EPIX_TEST_PYTHON=sys.executable),
                                check=True)
             else:
                 subprocess.run([binary], cwd=profile, check=True)
