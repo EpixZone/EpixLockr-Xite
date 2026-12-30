@@ -31,7 +31,7 @@ const identity = {
 };
 
 async function start(address) {
-  const child = spawn(process.platform === "win32" ? ".\\upload_native.exe" : "./upload_native",
+  const child = spawn(process.platform === "win32" ? String.raw`.\upload_native.exe` : "./upload_native",
     address ? [address] : [], {stdio:["pipe","pipe","inherit"]});
   const lines = createInterface({input:child.stdout})[Symbol.asyncIterator]();
   async function receive() {
