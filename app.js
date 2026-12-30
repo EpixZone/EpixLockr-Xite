@@ -2404,6 +2404,13 @@
 
   function indexChanged(info) {
     const event = info?.event?.[0];
+    // A policy signed by another peer arrives as a root update. Ignore
+    // unrelated sync events so an open listing form keeps its draft.
+    if (event === "updated" || !event) {
+      if (info?.address !== manager.directory) return false;
+      const policy = info.content?.settings?.communityIndex;
+      return policy && (policy.moderation ?? true) !== votingOn();
+    }
     if (!["community_index", "file_done", "file_deleted", "site_changed"].includes(event)) return false;
     if (info.address === manager.directory) return true;
     // A metadata request can itself complete a file on the remote Lockr.

@@ -115,8 +115,8 @@ async function page() {
   };
   runInNewContext(readFileSync(require.resolve("../app.js"), "utf8"), browser);
   await settle();
-  async function notify(address, event = "community_index") {
-    if (address) onSync({ address, event: [event, true] });
+  async function notify(address, event = "community_index", content) {
+    if (address) onSync({ address, event: [event, true], content });
     for (const fn of [...timers]) {
       if (timers.delete(fn)) fn();
     }
@@ -494,4 +494,27 @@ test("file lists remain accessible without vote controls while community voting 
   assert.match(text("body"), /Community voting is off/);
   assert.match(text("body"), /Open file/);
   assert.doesNotMatch(text("body"), /Vote on file|No votes yet/);
+});
+
+test("a peer policy update closes a stale vote and restores voting after re-enable", async () => {
+  const { index, get, click, text, notify, find } = await page();
+  index.selected = voter;
+  await click("Explore Lockrs", "navigation");
+  await click("Vote");
+  const [form] = find("panel-body", "form");
+  const on = { settings: { communityIndex: { version: 1 } } };
+  const off = { settings: { communityIndex: { version: 1, moderation: false } } };
+  await notify(hybrid, "updated", off);
+  await notify(content.lockr_directory, "updated", on);
+  assert.equal(get("panel").open, true);
+  index.moderation = false;
+  await notify(content.lockr_directory, "updated", off);
+  assert.equal(get("panel").open, false);
+  assert.match(text("body"), /Community voting is off/);
+  form.onsubmit({ preventDefault() {} });
+  await settle();
+  assert.deepEqual(index.votes, []);
+  index.moderation = true;
+  await notify(content.lockr_directory, null, on);
+  assert.match(text("body"), /Community voting is on/);
 });
