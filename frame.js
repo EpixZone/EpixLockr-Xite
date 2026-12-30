@@ -58,9 +58,11 @@ function bindFilePicker(frame, origin, nonce, input, select, unavailable) {
 }
 
 // Only the parent wrapper owns the socket. Never replay a write after disconnect.
-function connectLockr(onOpen, onClose, frame = window, onIdentity = () => {}, onSite = () => {}) {
+function connectLockr(onOpen, onClose, frame = window, onIdentity = () => {}, onSite = () => {}, onPicker) {
   const { parent, location } = frame;
-  const nonce = new URLSearchParams(location.search).get("wrapper_nonce");
+  const query = new URLSearchParams(location.search);
+  const nonce = query.get("wrapper_nonce");
+  let pickerReady = false, connected = false;
   let origins = wrapperOrigins(location);
   const pending = new Map();
   let sequence = 0;
@@ -96,7 +98,19 @@ function connectLockr(onOpen, onClose, frame = window, onIdentity = () => {}, on
     onClose("Open this xite through your EpixNet node.");
     return;
   }
-  frame.addEventListener("message", ({ source, origin, data }) => {
+  function requestPicker(origin, supported) {
+    if (!onPicker || !supported || pickerReady || connected || query.get("pick") !== "1") return;
+    pickerReady = true;
+    parent.postMessage({ cmd: "wrapperPickerReady", wrapper_nonce: nonce }, origin);
+  }
+  function acceptPicker(address, ports) {
+    if (!pickerReady || ports?.length !== 1 || !(ports[0] instanceof frame.MessagePort)) return;
+    if (typeof address !== "string" || !/^epix1[a-z0-9]{38}(?:[a-z0-9]{20})?$/.test(address)) return;
+    connected = true;
+    pickerReady = false;
+    onPicker(address, ports[0]);
+  }
+  frame.addEventListener("message", ({ source, origin, data, ports }) => {
     if (source !== parent || !origins.includes(origin) || !data) return;
     // Browsers without ancestorOrigins learn the exact alias on first reply.
     if (origins.length > 1) origins = [origin];
@@ -111,13 +125,16 @@ function connectLockr(onOpen, onClose, frame = window, onIdentity = () => {}, on
         if (data.params?.event?.[0] === "cert_changed") onIdentity();
         break;
       case "wrapperReady": send({ cmd: "innerReady" }); break;
+      case "wrapperPicker": acceptPicker(data.address, ports); break;
       case "wrapperOpenedWebsocket":
         cmd.bindFilePicker = data.filePicker === true && frame.MessageChannel
           ? (input, select, unavailable) => bindFilePicker(frame, origin, nonce, input, select, unavailable)
           : undefined;
+        requestPicker(origin, data.xitePicker === true);
         onOpen(cmd, origin);
         break;
       case "wrapperClosedWebsocket":
+        pickerReady = false;
         for (const callback of pending.values()) callback({ error: "Connection lost. Refresh to check your files." });
         pending.clear();
         onClose("Reconnecting to EpixNet…");

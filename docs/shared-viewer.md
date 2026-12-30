@@ -45,3 +45,35 @@ Lockr ships a local copy of EpixFrame's `dist/epix-save.js` as
 `preview-worker.js`. Keep the helper and worker in sync when updating.
 The three shared PDF assets remain the only scripts a consuming Xite
 needs from Lockr for PDF rendering.
+
+## Let editors attach files from Lockr
+
+Use an EpixNet release with the wrapper's Xite picker and matching
+EpixFrame and EpixFiles clients. The main manager hosts the picker.
+Keep its address in your signed app configuration. The attachment code
+runs inside the installed manager. Your editor needs no merger grant,
+signing privileges or access to the user's Lockr key.
+
+```js
+const files = EpixFiles.create({frame});
+const disconnect = files.installAttachments(form, "textarea", {
+  address: "epix18ketw9pqv0lyu9qfclfqf3qmsvge8d9655a8lkhzqxckc0hjvd2qfnkx2a"
+});
+```
+
+Custom send actions should check `files.attachmentsPending(form)`. Call
+`files.cancelAttachments(form)` when replacing a draft and `disconnect()`
+when unmounting the editor. Give each new draft a fresh session.
+
+The wrapper opens `?pick=1` from a user action and supplies the caller
+address and a single message port. Lockr verifies its manager role first.
+After `ready`, each `request` carries only an array of up to 100 nonempty
+browser Files. An empty array opens the picker for manual selection.
+The caller cannot specify an upload path, access grants or automatic
+approval. The manager checks ownership, current identity and signed
+catalog before returning links. The result contains only ordinary file
+links and a `keepOpen` flag. Progress reports carry numeric counts.
+Neither password links nor decrypted names, keys or group lists cross
+the port. Files pasted into the calling editor are already visible to it.
+Choose sensitive files directly in Lockr when the editor should only
+receive a link.

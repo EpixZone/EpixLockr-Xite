@@ -285,5 +285,44 @@ dialog:has(.pdf-controls), dialog:has(video) { width: min(840px, 94vw) }
   .pdf-controls button { font-size: 12px; padding-inline: 6px }
 }
 
+/* The picker uses the same library and file rows as My Lockrs. */
+#attachments {
+  display: grid; gap: 10px; grid-template-columns: minmax(0,1fr); padding: 18px;
+  border: 1px solid #aecdc2; border-radius: 15px; background: #eff8f1;
+  margin-bottom: 24px; overflow-wrap: anywhere;
+}
+#attachments > strong { font-size: 18px; color: var(--dark); letter-spacing: -.4px }
+#attachments > .actions { gap: 8px }
+#attachments > button { justify-self: start }
+#attachments progress { margin: 0 }
+.attach-address { display: flex; align-items: baseline; gap: 3px 10px; flex-wrap: wrap }
+.attach-address small { font-weight: 600 }
+.attach-address code { font-size: 12px }
+.attach-add { position: relative; overflow: hidden }
+.attach-add:hover { border-color: #88ad9c }
+.attach-add:focus-within { outline: 3px solid #669af3; outline-offset: 2px }
+.attach-add input { position: absolute; inset: 0; width: 100%; opacity: 0; cursor: pointer }
+.attach-add input::file-selector-button { cursor: pointer }
+.attach-target { display: grid; gap: 4px; background: #edf5ef; border-radius: 10px; padding: 14px; overflow-wrap: anywhere }
+.attach-target > strong + p { color: var(--dark) }
+.attach-target > small + strong { margin-top: 10px }
+.attach-list { max-height: 31dvh; overflow-y: auto; border-block: 1px solid var(--line) }
+.attach-item { display: flex; align-items: center; gap: 12px; padding: 10px 0 }
+.attach-item + .attach-item { border-top: 1px solid var(--line) }
+.attach-item bdi { font-weight: 600; overflow-wrap: anywhere }
+.attach-error { color: #9e3227 }
+.attach-opt small { font-size: 13px }
+@media (min-width: 821px) {
+  #toolbar[hidden] + #content #attachments { padding-right: 68px }
+}
+@media (max-width: 550px) {
+  #attachments { padding: 14px; gap: 8px; margin-bottom: 16px }
+  #attachments .actions > * { flex: 1 1 auto }
+  #attachments .actions .primary { order: -1; flex-basis: 100% }
+  #attachments:not([hidden]) ~ #library .row:has([aria-pressed]) { flex-wrap: wrap }
+  #attachments:not([hidden]) ~ #library .row:has([aria-pressed]) .tile { display: none }
+  #attachments:not([hidden]) ~ #library .row:has([aria-pressed]) .grow { flex-basis: 98px }
+}
+
 /* Keep hidden controls out of the layout even when they normally use flex or grid. */
 [hidden], #welcome[hidden] { display: none }

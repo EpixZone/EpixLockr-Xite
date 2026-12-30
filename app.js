@@ -322,12 +322,13 @@
       fileNavigation(nav, tab);
       nav.append(tab("encrypted", views.encrypted, "encrypted"));
     }
+    $("account").replaceChildren(button(lockr.xid || "Select xID", profile, "", "profile"));
+    if (picker) return;
     if (lockr.own) {
       nav.append(node("div", "Lockr", "label"));
       nav.append(tab("groups", "Groups", "groups"), button("Manage Lockr", () => manage(lockr), "", "lockr"), tab("moderate", "Moderation", "moderation"));
     }
     else nav.append(tab("groups", "My groups", "groups"));
-    $("account").replaceChildren(button(lockr.xid || "Select xID", profile, "", "profile"));
   }
 
   function canUpload(lockr) {
@@ -346,7 +347,7 @@
   function renderSync(site) {
     const control = $("sync");
     const enabled = site?.settings?.autodownloadoptional;
-    control.hidden = typeof enabled !== "boolean";
+    control.hidden = !!picker || typeof enabled !== "boolean";
     if (control.hidden) return;
     control.setAttribute("aria-pressed", String(enabled));
     control.textContent = syncLabel(site);
@@ -392,8 +393,11 @@
   function renderToolbar(lockr) {
     renderSync(lockr.site);
     const actions = $("actions");
-    actions.replaceChildren(button("Share Lockr", () => share(lockr)));
-    if (manager) actions.append(lockrLink(lockr.address));
+    actions.replaceChildren();
+    if (!picker) {
+      actions.append(button("Share Lockr", () => share(lockr)));
+      if (manager) actions.append(lockrLink(lockr.address));
+    }
     const search = $("query");
     const prompts = { folder: "Search this folder", groups: "Search groups" };
     search.placeholder = prompts[view] || "Search files";
@@ -403,7 +407,7 @@
     const section = views[view] || (view === "groups" ? groupTitle : "Moderation");
     $("title").textContent = view === "all" || (view === "folder" && !folderType) ? lockrName(lockr) : section;
     const main = $("upload");
-    main.hidden = !canUpload(lockr);
+    main.hidden = !!picker || !canUpload(lockr);
     if (!main.hidden) main.replaceChildren(icon("upload"), node("span", "Upload"));
   }
 
@@ -414,6 +418,7 @@
     if (fileIndex && fileIndex.files !== lockr.catalog.files) fileIndex = null;
     renderNavigation(lockr);
     renderToolbar(lockr);
+    picker?.draw();
     const body = $("body");
     body.replaceChildren();
     if (lockr.own && lockr.catalog.retired) body.append(group("note", node("p", "Some old file chunks still need cleanup."), button("Publish again", retryPublish)));
@@ -512,7 +517,8 @@
         visibility(entry.envelope ? "encrypted" : "public"),
         node("small", new Date(entry.created).toLocaleDateString(), "date"),
         button(entry.envelope && !detailsFor(entry) ? "Unlock" : "Open", open));
-      if (entry.envelope && library.own) row.append(button("Remove", () => removeFile(library, entry), "danger"));
+      if (picker) row.append(picker.select(entry));
+      else if (entry.envelope && library.own) row.append(button("Remove", () => removeFile(library, entry), "danger"));
       list.append(row);
     }
     const flip = next => {
@@ -1725,8 +1731,9 @@
         node("small", "Closing this window locks the file. Downloads you save will remain on this device."));
       return;
     }
-    actions.append(button("Share", () => share(lockr, entry)));
-    if (lockr.own) {
+    if (picker) actions.append(picker.select(entry));
+    else actions.append(button("Share", () => share(lockr, entry)));
+    if (!picker && lockr.own) {
       const edit = () => editFile(entry);
       if (!entry.envelope) actions.append(button("Move or rename", () => editPublicFile(lockr, entry)));
       actions.append(button(entry.envelope ? "Manage access" : "Encrypt file", () => lockr.seed ? edit() : unlockKey(edit)),
@@ -1738,7 +1745,7 @@
         close();
         return select("folder", details.path.at(-1).id, entry.envelope ? "encrypted" : "public");
       }, "plain", "folder")] : []), content, actions, ...([3, 4].includes(entry.layout) ? [peerPanel(lockr, entry)] : []));
-    if (!entry.envelope && lockr.catalog.comments) showComments(lockr, entry);
+    if (!picker && !entry.envelope && lockr.catalog.comments) showComments(lockr, entry);
   }
 
   function showComments(lockr, entry) {
@@ -1834,12 +1841,13 @@
 
   function managerNav(active) {
     const nav = $("navigation");
-    nav.replaceChildren(button("My Lockrs", myLockrs, active === "mine" ? "active" : "", "lockr"),
-      button("Explore Lockrs", explore, active === "explore" ? "active" : "", "lockrs"));
+    nav.replaceChildren(button("My Lockrs", myLockrs, active === "mine" ? "active" : "", "lockr"));
+    if (!picker) nav.append(button("Explore Lockrs", explore, active === "explore" ? "active" : "", "lockrs"));
   }
 
   function managerPage(active, title, ...actions) {
     clearSpace();
+    picker?.draw();
     exploring = active === "explore";
     if (!exploring) indexSearch = "";
     managerNav(active);
@@ -1871,7 +1879,8 @@
 
   async function myLockrs() {
     const sites = await manager.mine();
-    const body = managerPage("mine", "My Lockrs", button("Open file link", openFileLink), button("Refresh", myLockrs));
+    const actions = picker ? [] : [button("Open file link", openFileLink)];
+    const body = managerPage("mine", "My Lockrs", ...actions, button("Refresh", myLockrs));
     if (!sites) {
       return empty(body, "Your own space on EpixNet",
         "Connect to manage Lockrs you own on this node. Your files stay in separate Xites. Exploring other Lockrs is optional.",
@@ -2166,6 +2175,12 @@
       $("connect").hidden = true;
       const request = Files.passwordRequest(query);
       if (request) return await openGuest(request);
+      // Verify the provider before signaling readiness. The editor can stage
+      // files while the user approves xID or connects their personal Lockrs.
+      if (picker) {
+        manager = new Spaces.Manager(host, await host("siteInfo"));
+        picker.authorize(manager);
+      }
       await requireXid(host, message => { $("hint").textContent = message; });
       const site = await host("siteInfo");
       accountXid = Files.selectedXid(site);
@@ -2174,11 +2189,13 @@
         await myLockrs();
         return;
       }
+      if (picker) throw new Error("Open the attachment picker from the main Epix Lockr Xite.");
       manager = null;
       cmd = host;
       library = new Files.Library(cmd);
       await refresh();
     } catch (error) {
+      picker?.unavailable();
       $("hint").textContent = error.message;
       $("connect").hidden = false;
       return;
@@ -2198,6 +2215,7 @@
 
   function identityChanged() {
     if (query.has("share")) return;
+    picker?.invalidate();
     clearTimeout(identityTimer);
     activity?.cancel();
     library?.lock();
@@ -2222,6 +2240,7 @@
   }
 
   function reset(message) {
+    picker?.unavailable();
     host = null;
     clearTimeout(identityTimer);
     activity?.cancel();
@@ -2241,7 +2260,19 @@
   $("upload").onclick = () => run(upload);
   $("close").onclick = () => { if (!busy) { close(); status(""); } };
   panel.oncancel = event => { event.preventDefault(); $("close").click(); };
-  addEventListener("pagehide", () => { activity?.cancel(); library?.lock(); close(); if (library?.catalog) render(); });
+  const picking = query.get("pick") === "1" && !query.has("file") && !query.has("share");
+  const picker = picking ? AttachmentPicker.create({
+    root: $("attachments"), panel, node, group, button, show, close, run, size, render, status,
+    busy: () => busy, lockrName, grantSummary, detailsFor, rememberName, unlock: unlockKey,
+    state: () => ({ lockr: library, folder: folderId, type: folderType, destination: canUpload(library) })
+  }) : null;
+  addEventListener("pagehide", () => {
+    picker?.cancel();
+    activity?.cancel();
+    library?.lock();
+    close();
+    if (library?.catalog) render();
+  });
   connectLockr((call, origin) => {
     // The content iframe can have a different host from the node wrapper.
     const home = $("home");
@@ -2249,5 +2280,5 @@
     host = call;
     $("connect").disabled = false;
     void run(start);
-  }, reset, window, identityChanged, syncChanged);
+  }, reset, window, identityChanged, syncChanged, picker?.bind);
 })();

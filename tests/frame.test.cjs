@@ -227,3 +227,41 @@ test("long transfers wrap below privileged IDs without reusing an outstanding re
   session.receive(alias, {cmd:"response", to:reserved, result:"saved"});
   assert.equal(await start, "saved");
 });
+
+test("the attachment session accepts one transferred port from the pinned parent in picker mode", () => {
+  const { MessageChannel, MessagePort } = require("node:worker_threads");
+  const { port1, port2 } = new MessageChannel();
+  const parent = { postMessage: (message, origin) => sent.push({ message, origin }) };
+  const sent = [], bindings = [];
+  function open(search) {
+    const location = locationFor(hybrid + ".localhost", local);
+    location.search += search;
+    const frame = { parent, location, MessagePort, addEventListener(name, handler) { this[name] = handler; } };
+    connectLockr(() => {}, assert.fail, frame, undefined, undefined, (...args) => bindings.push(args));
+    return (data, ports, source = parent, origin = local) => frame.message({ source, origin, data, ports });
+  }
+  const ready = { cmd: "wrapperOpenedWebsocket", xitePicker: true };
+  const pick = { cmd: "wrapperPicker", address: legacy };
+  const normal = open("");
+  normal(ready);
+  normal(pick, [port1]);
+  const picker = open("&pick=1");
+  picker({ ...ready, xitePicker: false });
+  picker(pick, [port1]);
+  assert.equal(sent.some(({ message }) => message.cmd === "wrapperPickerReady"), false);
+  picker(ready);
+  assert.deepEqual(sent.at(-1), { origin: local, message: { cmd: "wrapperPickerReady", wrapper_nonce: "test" } });
+  picker(pick, [port1], {});
+  picker(pick, [port1], parent, alias);
+  picker(pick, [port1, port2]);
+  picker(pick, [{}]);
+  picker({ ...pick, address: "example.org" }, [port1]);
+  assert.equal(bindings.length, 0);
+  picker(pick, [port1]);
+  picker(pick, [port2]);
+  assert.equal(bindings.length, 1);
+  assert.equal(bindings[0][0], legacy);
+  assert.equal(bindings[0][1], port1);
+  port1.close();
+  port2.close();
+});

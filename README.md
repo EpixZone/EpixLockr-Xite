@@ -162,6 +162,35 @@ draft and final file. Older nodes support up to 256 MiB without resume.
    Once **Verifying and signing** starts, keep the tab open until it
    finishes. The node checks the whole stored file before Lockr signs it.
 
+## Attach files to a draft
+
+1. In a supported editor, choose **Attach from Lockr**, paste a screenshot
+   or drop files into your draft. Allow the EpixNet popup if prompted.
+2. In **My Lockrs**, open a Lockr you own. Choose **Select** on existing
+   files, including files in different folders. To upload, open a
+   destination folder. You can also use **Add files**, paste or drop
+   files in the picker. Review up to 100 files per batch.
+3. Choose **Review attachments**. Check the requesting Xite address,
+   selected Lockr, upload folder and readers. Public uploads are visible
+   to anyone. Encrypted uploads inherit the folder's groups and readers.
+   Unlock with your linked xID or existing Lockr key to review those files.
+4. Choose **Attach links** or **Upload and attach**. The picker returns
+   ordinary `epix://` file links to your draft. Attaching an encrypted
+   file leaves its permissions unchanged. Send the post separately.
+
+If a transfer fails, **Review and retry** keeps the completed files and
+uploads only the outstanding ones. Cancelling leaves completed uploads in
+your Lockr. A signed file may still need **Publish again** if peers were
+offline.
+
+With a verified xID, **Automatically upload future files from this draft**
+lets the same editor send more files to this folder without asking again.
+Only enable this for a trusted Xite. It can supply files of its own, even
+when you have not pasted anything. Return to your draft and keep the
+picker open. Changing folders, switching xID or editing permissions ends
+automatic approval. Choose **Stop automatic uploads** or close the picker
+to disconnect. The next session requires a new review.
+
 ## Browse all files
 
 In a Lockr you own, **All files** lists files across folders, newest first.
@@ -451,7 +480,7 @@ again. Changing a backup label alone will not migrate it.
 
 1. Back up the Lockr, private node profile and encrypted file key.
 2. Copy the new `index.html`, `favicon.svg`, `style.css`, `app.js`,
-   `access.js`, `identity.js`, `recipient-picker.js`, `folder-shares.js`,
+   `access.js`, `identity.js`, `attachment-picker.js`, `recipient-picker.js`, `folder-shares.js`,
    `folder-store.js`, `public-folders.js`, `object-store.js`, `collection.js`, `library.js`,
    `spaces.js`, `index-policy.js`, `frame.js`, `preview.js`,
    `preview-worker.js`, `pdf-viewer.js` and `vendor/` to the personal Xite.
