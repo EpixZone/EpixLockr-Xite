@@ -15,6 +15,14 @@ const IndexPolicy = (() => {
     if (!ok) throw new Error(message);
   }
 
+  // The immutable ID follows a file through moves and renames. A different
+  // source with the same ID is independent. EpixNet binds the signed vote
+  // to this particular directory.
+  function fileKey(address, itemId) {
+    check(cipher.isLockrAddress(address) && typeof itemId === "string" && /^[a-f0-9]{32}$/.test(itemId));
+    return Registry.targetKey("epix-xite-removal-v1", "item", { address, itemId });
+  }
+
   function project(result, own) {
     check(result?.version === 1 && result.minimum === minimum && result.percent === percent &&
       Array.isArray(result.entries) && result.entries.length <= 8192 && result.counts &&
@@ -24,6 +32,7 @@ const IndexPolicy = (() => {
       check(/^[0-9a-f]{64}$/.test(key) && Number.isSafeInteger(count?.total) && count.total >= 0 &&
         Number.isSafeInteger(count.remove) && count.remove >= 0 && count.remove <= count.total &&
         (count.own === null || Object.hasOwn(reasons, count.own)) && typeof count.removed === "boolean");
+      check(count.removed || count.remove < minimum || count.remove * 100 < count.total * percent);
     }
     const visible = new Map();
     for (const item of result.entries) {
@@ -33,7 +42,7 @@ const IndexPolicy = (() => {
       if (counts.get(key)?.removed || !acl.isName(xid) || !acl.validLabel(value?.name, 60)) continue;
       if (!visible.has(key) || xid === own) visible.set(key, { address, name: value.name, xid });
     }
-    return { entries: [...visible.values()], counts };
+    return { entries: [...visible.values()], counts, itemVotes: result.itemVotes === true };
   }
 
   async function siteFor(call, address) {
@@ -69,6 +78,14 @@ const IndexPolicy = (() => {
         check(Object.hasOwn(reasons, reason) && state.entries.some(item => item.address === target));
         return write("communityIndexVote", { address: target, reason });
       },
+      voteFile(address, itemId, reason) {
+        check(state.itemVotes && Object.hasOwn(reasons, reason));
+        check(state.entries.some(item => item.address === address), "This listing is no longer available.");
+        const ballot = state.counts.get(fileKey(address, itemId));
+        check(!ballot?.removed, "This file is no longer listed.");
+        check(!ballot?.own, "This xID already voted on this file.");
+        return write("communityIndexVote", { address, itemId, reason });
+      },
       publish(target, name) {
         check(cipher.isLockrAddress(target) && (name === null || acl.validLabel(name, 60)));
         check(!state.counts.get(targetKey(target))?.removed, "This address is no longer listed.");
@@ -77,7 +94,7 @@ const IndexPolicy = (() => {
     };
   }
 
-  return { targetKey, minimum, percent, reasons, read, project, sameIdentity };
+  return { targetKey, fileKey, minimum, percent, reasons, read, project, sameIdentity };
 })();
 
 if (typeof module !== "undefined") module.exports = IndexPolicy;

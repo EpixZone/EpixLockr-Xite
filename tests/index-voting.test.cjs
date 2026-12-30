@@ -3,7 +3,8 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const { Manager } = require("../spaces.js");
-const { targetKey } = require("../index-policy.js");
+const { createHash } = require("node:crypto");
+const { targetKey, fileKey, project } = require("../index-policy.js");
 const { legacy, hybrid } = require("./lockrs.cjs");
 const { address: main } = require("../scripts/starter/content.json");
 const starter = require("../scripts/index-starter/content.json");
@@ -12,10 +13,36 @@ const inner_path = "merged-EpixLockrIndex/" + index + "/content.json";
 const target = { address: hybrid, name: "Gallery", xid: "editor.epix" };
 const key = targetKey(hybrid);
 
+const file = { id: "a".repeat(32), name: "Example.pdf", size: 123, type: "application/pdf" };
+const sibling = { ...file, id: "b".repeat(32), name: "Second.pdf" };
+const removed = { total: 16, remove: 12, own: null, removed: true };
+const undecided = { total: 14, remove: 10, own: null, removed: false };
+const item = fileKey(hybrid, file.id);
+
+function sourceCatalog() {
+  const source = { files: [file, sibling], grant: "ok", reads: [], onRead() {} };
+  source.get = params => {
+    source.reads.push(params.inner_path);
+    const [prefix, ...path] = params.inner_path.split("/");
+    const address = prefix.slice(5);
+    assert.ok([hybrid, legacy].includes(address));
+    const body = JSON.stringify({ version: 1, files: source.files });
+    if (path.join("/") === "data/catalog.json") {
+      source.onRead();
+      return body;
+    }
+    assert.deepEqual(path, ["content.json"]);
+    const sha512 = createHash("sha512").update(body).digest("hex").slice(0, 64);
+    return JSON.stringify({ address, merged_type: "EpixLockr",
+      files: { "data/catalog.json": { size: Buffer.byteLength(body), sha512 } } });
+  };
+  return source;
+}
+
 async function fixture() {
   const site = {
     content: { ...require("../content.json"), address: main },
-    settings: { permissions: ["Merger:EpixLockrIndex", "Merger:EpixLockr"] }
+    settings: { permissions: ["Merger:EpixLockrIndex", "Merger:EpixLockr", "Cors:" + hybrid, "Cors:" + legacy] }
   };
   const directory = {
     address: index, content: starter, settings: { serving: true },
@@ -26,10 +53,11 @@ async function fixture() {
     settings: { serving: true, own: true }, privatekey: true
   };
   const result = {
-    version: 1, minimum: 10, percent: 75,
+    version: 1, minimum: 10, percent: 75, itemVotes: true,
     entries: [{ key, address: hybrid, xid: target.xid, slot: "listing", value: { name: target.name } }],
     counts: { [key]: { total: 12, remove: 9, own: null, removed: false } }
   };
+  const source = sourceCatalog();
   const writes = [];
   const reply = { status: "ok" };
   const manager = new Manager(async (command, params) => {
@@ -39,6 +67,11 @@ async function fixture() {
       case "communityIndexList":
         assert.deepEqual(params, { inner_path });
         return structuredClone(result);
+      case "corsPermission": return source.grant;
+      case "fileNeed":
+        assert.ok(params.inner_path.endsWith("/data/catalog.json"));
+        return "ok";
+      case "fileGet": return source.get(params);
       case "communityIndexVote":
       case "communityIndexPut":
         writes.push([command, params]);
@@ -47,7 +80,8 @@ async function fixture() {
     }
   }, site);
   assert.deepEqual(await manager.explore(), [target]);
-  return { manager, result, directory, personal, writes, reply };
+  const rows = async (listing = target) => (await manager.browseFiles(listing)).files();
+  return { manager, result, directory, personal, writes, reply, site, source, rows };
 }
 
 test("vote uses the merged directory and the native signer for both keep and remove", async () => {
@@ -109,4 +143,94 @@ test("a rejected write is never reported as saved", async () => {
   const { manager, reply } = await fixture();
   reply.status = null;
   await assert.rejects(manager.vote(target, "keep"), /confirm/);
+});
+
+test("registry vectors bind a stable file ID to its Lockr independently of the listing hash", async () => {
+  assert.equal(item, "9aca77a7693b9d79f75f78686be99509399c2ddb9823e3d2ff636ec60b315cb2");
+  assert.equal(fileKey(legacy, file.id), "9369cfe61922caf2aee58a2f0a923318d771ead48b1c49aa47ac906e139a2396");
+  for (const id of ["", file.id.toUpperCase(), file.name, [file.id], "../file"]) assert.throws(() => fileKey(legacy, id));
+  assert.throws(() => fileKey("example", file.id));
+  const { result } = await fixture();
+  result.counts[item] = { ...removed, removed: false };
+  assert.throws(() => project(result), /verify/);
+});
+
+test("both thresholds apply per file before discovery, including after a rename", async () => {
+  const { result, manager, source, rows } = await fixture();
+  result.counts[item] = undecided;
+  result.counts[fileKey(hybrid, sibling.id)] = { ...undecided, total: 9, remove: 9 };
+  assert.equal((await rows()).length, 2);
+  result.counts[item] = removed;
+  source.files = [{ ...file, name: "Renamed.pdf" }, sibling];
+  assert.deepEqual((await rows()).map(row => row.name), [sibling.name]);
+  result.entries.push({ ...result.entries[0], key: targetKey(legacy), address: legacy });
+  assert.equal((await rows({ ...target, address: legacy })).length, 2);
+  assert.equal(manager.moderation.entries.length, 2);
+  assert.doesNotMatch(JSON.stringify(result), /Renamed|Second|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/);
+});
+
+test("file votes pass only the merged path, source, ID and choice to EpixNet and reject repeats", async () => {
+  for (const reason of ["keep", "malware", "abuse", "scam"]) {
+    const { manager, result, writes, rows } = await fixture();
+    result.counts[item] = undecided;
+    const [entry] = await rows();
+    assert.deepEqual(manager.fileBallot(entry), undecided);
+    assert.ok(Object.isFrozen(entry));
+    await assert.rejects(manager.voteFile({ ...entry }, reason), /no longer available/);
+    await assert.rejects(manager.voteFile(entry, "delete"), /Choose/);
+    await manager.voteFile(entry, reason);
+    result.counts[item] = { ...undecided, own: reason };
+    await assert.rejects(manager.voteFile(entry, "keep"), /already voted/);
+    assert.deepEqual(writes, [["communityIndexVote", { inner_path, address: hybrid, itemId: file.id, reason }]]);
+  }
+});
+
+test("a removal received during a read is applied before returning any results", async () => {
+  const { source, result, rows } = await fixture();
+  source.onRead = () => { result.counts[item] = removed; };
+  assert.deepEqual((await rows()).map(row => row.id), [sibling.id]);
+  source.onRead = () => { result.counts[key] = removed; };
+  await assert.rejects(rows(), /no longer available/);
+});
+
+test("stale file actions fail closed on current index, identity and source changes", async () => {
+  for (const change of [
+    f => { f.result.counts[item] = removed; },
+    f => { f.result.entries.shift(); },
+    f => { f.directory.auth_address = hybrid; },
+    f => { f.result.itemVotes = false; },
+    f => { f.site.settings.permissions = []; },
+    f => { f.source.files = [sibling]; },
+    f => { f.source.onRead = () => { f.result.counts[item] = removed; }; }
+  ]) {
+    const f = await fixture();
+    const [entry] = await f.rows();
+    await f.manager.checkFile(entry);
+    change(f);
+    await assert.rejects(f.manager.checkFile(entry));
+    await assert.rejects(f.manager.voteFile(entry, "abuse"));
+    assert.deepEqual(f.writes, []);
+  }
+});
+
+test("older nodes can still vote on Lockrs but never cast a file vote as an address vote", async () => {
+  const { manager, result, rows, writes, source } = await fixture();
+  delete result.itemVotes;
+  await assert.rejects(rows(), /Update EpixNet/);
+  await manager.vote(target, "keep");
+  assert.deepEqual(writes, [["communityIndexVote", { inner_path, address: hybrid, reason: "keep" }]]);
+  assert.deepEqual(source.reads, []);
+});
+
+test("anonymous readers may browse with consent but cannot vote", async () => {
+  const { manager, directory, rows, writes, source } = await fixture();
+  delete directory.xid_directory;
+  await manager.explore();
+  source.grant = "denied";
+  await assert.rejects(rows(), /not granted/);
+  assert.deepEqual(source.reads, []);
+  source.grant = "ok";
+  const [entry] = await rows();
+  await assert.rejects(manager.voteFile(entry, "keep"), /linked xID/);
+  assert.deepEqual(writes, []);
 });

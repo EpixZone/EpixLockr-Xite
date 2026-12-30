@@ -6,6 +6,7 @@ const { readFileSync } = require("node:fs");
 const { runInNewContext } = require("node:vm");
 const Files = require("../library.js");
 const IndexPolicy = require("../index-policy.js");
+const PublicCatalog = require("../public-catalog.js");
 const { Manager } = require("../spaces.js");
 const { legacy, hybrid } = require("./lockrs.cjs");
 const content = { ...require("../content.json"), address: require("../scripts/starter/content.json").address };
@@ -21,6 +22,7 @@ function element(tag) {
     replaceChildren(...items) { this.children = items; },
     cloneNode() { return element(tag); },
     setAttribute() {},
+    removeAttribute(key) { delete this[key]; },
     showModal() { this.open = true; },
     close() { this.open = false; }
   };
@@ -44,7 +46,8 @@ async function page() {
     await button.onclick();
   };
 
-  const index = { entries: [listing], requests: [], submissions: [], votes: [], counts: new Map(), selected: null };
+  const index = { entries: [listing], requests: [], submissions: [], votes: [], counts: new Map(), selected: null,
+    itemVotes: false, fileVotes: [] };
   async function host(command) {
     if (command === "siteInfo") return { content, ...index.selected };
     if (command === "certXid") {
@@ -61,7 +64,15 @@ async function page() {
       this.moderation = null;
       if (index.error) throw new Error(index.error);
       if (add) index.entries = [listing];
-      this.moderation = { site: await host("siteInfo"), counts: index.counts, entries: index.entries };
+      this.moderation = {
+        site: await host("siteInfo"), counts: index.counts, entries: index.entries, itemVotes: index.itemVotes,
+        voteFile(address, id, reason) {
+          index.fileVotes.push({ address, id, reason });
+          if (index.voteError) throw new Error(index.voteError);
+          index.counts.set(IndexPolicy.fileKey(address, id), { own: reason, total: 1, remove: Number(reason !== "keep") });
+          return "ok";
+        }
+      };
       return index.entries;
     }
     async mine() {
@@ -78,7 +89,7 @@ async function page() {
       return "ok";
     }
   }
-  let onSync;
+  let onSync, onIdentity;
   const timers = new Set();
   const browser = {
     document: { getElementById: get, querySelector: get, createElement: element, body: element("body"),
@@ -93,19 +104,20 @@ async function page() {
     FilePreview: { close() {} }, Files, IndexPolicy, Spaces: { Manager: Directory }, async requireXid() {},
     connectLockr(ready, reset, window, identityChanged, syncChanged) {
       onSync = syncChanged;
+      onIdentity = identityChanged;
       ready(host, "http://localhost:42231");
     }
   };
   runInNewContext(readFileSync(require.resolve("../app.js"), "utf8"), browser);
   await settle();
-  async function notify(address) {
-    onSync({ address, event: ["community_index", true] });
+  async function notify(address, event = "community_index") {
+    if (address) onSync({ address, event: [event, true] });
     for (const fn of [...timers]) {
       if (timers.delete(fn)) fn();
     }
     await settle();
   }
-  return { get, find, text, click, index, notify };
+  return { get, find, text, click, index, notify, onIdentity };
 }
 
 test("Explore waits for opt-in, selects an xID and refreshes after a vote", async () => {
@@ -206,4 +218,243 @@ test("listing and withdrawing a personal Lockr require explicit confirmation", a
   await settle();
   assert.deepEqual(index.submissions[1], { address: hybrid, name: null });
   assert.match(text("body"), /No Lockrs to show/);
+});
+
+const folder = { name: "Photos", id: "a".repeat(32), parent: null };
+const subfolder = { name: "Summer", id: "b".repeat(32), parent: folder.id };
+const unfiled = { id: "c".repeat(32), folder: null, name: "Guide.pdf", type: "application/pdf", size: 2048 };
+const guideKey = IndexPolicy.fileKey(hybrid, unfiled.id);
+const removed = { removed: true, total: 13, remove: 10 };
+
+async function publicPage(t) {
+  const ui = await page();
+  const { index, click } = ui;
+  index.itemVotes = true;
+  const catalog = {
+    revision: "one", requests: [], reads: [], rows: [unfiled], folders: [folder, subfolder],
+    async files(id) {
+      this.reads.push(id);
+      await this.delay;
+      return this.rows.filter(row => row.folder === id);
+    }
+  };
+  // Keep the manager's actual verification, visibility and voting paths.
+  // Replace only the remote metadata reader.
+  t.mock.method(PublicCatalog, "open", async (_, address, grant = true) => {
+    assert.equal(address, hybrid);
+    catalog.requests.push(grant);
+    if (catalog.error) throw new Error(catalog.error);
+    return catalog;
+  });
+  async function browse() {
+    await click("Explore Lockrs", "navigation");
+    await click("Browse public files");
+    await click("View public folders", "panel-body");
+  }
+  return { ...ui, catalog, browse };
+}
+
+test("file browsing requires a capable index and separate approval before a source read", async t => {
+  const { index, catalog, get, text, click, find } = await publicPage(t);
+  index.itemVotes = false;
+  await click("Explore Lockrs", "navigation");
+  assert.doesNotMatch(text("body"), /Browse public files/);
+  index.itemVotes = true;
+  await click("Refresh", "actions");
+  await click("Browse public files");
+  assert.match(text("panel-body"), /signed public catalog/);
+  assert.match(text("panel-body"), /read access/);
+  assert.equal(find("panel-body", "a").length, 0);
+  assert.deepEqual(catalog.requests, []);
+  catalog.error = "Permission denied";
+  await click("View public folders", "panel-body");
+  assert.deepEqual(catalog.requests, [true]);
+  assert.deepEqual(catalog.reads, []);
+  assert.equal(get("panel").open, false);
+  assert.match(text("notice"), /Permission denied/);
+  assert.doesNotMatch(text("body"), /Photos|Guide/);
+  assert.ok(index.requests.every(add => add === false));
+});
+
+test("folder navigation reads only the selected listings and filters removals before search and paging", async t => {
+  const { index, catalog, text, click, find, browse } = await publicPage(t);
+  for (let i = 1; i <= 41; i++) {
+    catalog.rows.push({ ...unfiled, id: i.toString(16).padStart(32, "0"), name: "Image " + i, folder: subfolder.id });
+  }
+  const hidden = { ...unfiled, id: "e".repeat(32), name: "Hidden.jpg", folder: subfolder.id };
+  catalog.rows.unshift(hidden);
+  index.counts.set(IndexPolicy.fileKey(hybrid, hidden.id), removed);
+  await browse();
+  assert.deepEqual(catalog.reads, [null]);
+  assert.match(text("body"), /Guide\.pdf/);
+  assert.match(text("body"), /Select xID to vote/);
+  assert.doesNotMatch(text("body"), /Summer|Image 1/);
+  await click("Photos");
+  assert.doesNotMatch(text("body"), /Guide\.pdf/);
+  await click("Summer");
+  assert.deepEqual(catalog.reads, [null, folder.id, subfolder.id]);
+  assert.match(text("body"), /1 to 40 of 41 items/);
+  assert.doesNotMatch(text("body"), /Hidden|Image 41/);
+  await click("Next");
+  assert.match(text("body"), /41 to 41 of 41 items/);
+  assert.match(text("body"), /Image 41/);
+  const [search] = find("body", "input");
+  search.value = "hidden";
+  search.oninput();
+  assert.match(text("body"), /No matches in this folder/);
+  assert.doesNotMatch(text("body"), /Hidden|41 items/);
+  search.value = " image 3 ";
+  search.oninput();
+  assert.match(text("body"), /Image 39/);
+  assert.doesNotMatch(text("body"), /Image 41/);
+  await click("Photos");
+  await click("All folders");
+  assert.deepEqual(catalog.reads, [null, folder.id, subfolder.id, folder.id, null]);
+  assert.deepEqual(catalog.requests, [true]);
+  assert.equal(find("body", "input")[0].value, "");
+  for (const tag of ["a", "img", "video", "audio", "iframe"]) assert.equal(find("body", tag).length, 0);
+});
+
+test("confirmation links target one file in a new wrapper and disappear on sync", async t => {
+  const { index, catalog, get, find, text, click, notify, browse } = await publicPage(t);
+  await browse();
+  const [search] = find("body", "input");
+  index.counts.set(guideKey, { remove: 3, total: 5, removed: false });
+  await click("Open file");
+  assert.deepEqual(catalog.requests, [true, false]);
+  assert.match(text("panel-body"), /3 to remove · 2 to keep/);
+  assert.match(text("panel-body"), /Several people have reported this file/);
+  const [link] = find("panel-body", "a");
+  assert.equal(link.href, "http://localhost:42231/" + hybrid + "/?file=" + unfiled.id);
+  assert.equal(link.target, "_blank");
+  assert.equal(link.rel, "noopener noreferrer");
+  index.counts.set(guideKey, removed);
+  await notify(content.lockr_directory);
+  search.value = "Guide";
+  search.oninput();
+  assert.equal(get("panel").open, false);
+  assert.equal(link.href, undefined);
+  assert.doesNotMatch(text("body"), /Guide|Photos/);
+  assert.equal(find("panel-body", "a").length, 0);
+  assert.deepEqual(catalog.requests, [true, false]);
+  await browse();
+  assert.doesNotMatch(text("body"), /Guide/);
+  assert.ok(index.requests.every(add => add === false));
+});
+
+test("file ballots review every reason, voter and finality, then refresh without visiting the source again", async t => {
+  const { index, catalog, get, find, text, click, browse } = await publicPage(t);
+  index.selected = voter;
+  index.counts.set(guideKey, { total: 6, remove: 2 });
+  await browse();
+  await click("Vote on file");
+  const [choice] = find("panel-body", "select");
+  assert.deepEqual(choice.children.map(option => option.value), ["", ...Object.keys(IndexPolicy.reasons)]);
+  assert.ok(choice.required);
+  assert.match(text("panel-body"), /Vote as reader\.epix/);
+  assert.match(text("panel-body"), /2 to remove · 4 to keep/);
+  assert.match(text("panel-body"), /vote is final/);
+  assert.match(text("panel-body"), /10 xIDs.*75%/);
+  assert.deepEqual(index.fileVotes, []);
+  choice.value = "abuse";
+  find("panel-body", "form")[0].onsubmit({ preventDefault() {} });
+  await settle();
+  assert.deepEqual(index.fileVotes, [{ address: hybrid, id: unfiled.id, reason: "abuse" }]);
+  assert.deepEqual(index.votes, []);
+  assert.deepEqual(catalog.requests, [true, false, false]);
+  assert.equal(get("panel").open, false);
+  assert.match(text("notice"), /Vote signed/);
+  assert.doesNotMatch(text("body"), /Guide|Photos/);
+  await browse();
+  assert.match(text("body"), /You voted · Abuse or exploitation/);
+  assert.doesNotMatch(text("body"), /Vote on file/);
+});
+
+test("a changed identity, source revision or removal prevents acting on stale rows", async t => {
+  const { index, catalog, get, find, text, click, browse } = await publicPage(t);
+  index.selected = voter;
+  await browse();
+  catalog.revision = "two";
+  await click("Open file");
+  assert.equal(get("panel").open, false);
+  assert.equal(find("panel-body", "a").length, 0);
+  assert.doesNotMatch(text("body"), /Guide/);
+  await browse();
+  index.selected = null;
+  await click("Vote on file");
+  assert.equal(get("panel").open, false);
+  assert.match(text("notice"), /selected xID changed/);
+  index.selected = voter;
+  await browse();
+  await click("Vote on file");
+  index.counts.set(guideKey, removed);
+  find("panel-body", "select")[0].value = "keep";
+  find("panel-body", "form")[0].onsubmit({ preventDefault() {} });
+  await settle();
+  assert.equal(get("panel").open, false);
+  assert.deepEqual(index.fileVotes, []);
+  assert.doesNotMatch(text("body"), /Guide/);
+  assert.match(text("notice"), /no longer available/);
+});
+
+test("source changes, account changes and leaving Explore invalidate detached forms and searches", async t => {
+  const { index, catalog, get, find, text, click, notify, onIdentity, browse } = await publicPage(t);
+  index.selected = voter;
+  await browse();
+  await click("Vote on file");
+  const [form] = find("panel-body", "form");
+  find("panel-body", "select")[0].value = "malware";
+  await notify(hybrid, "site_changed");
+  assert.equal(get("panel").open, false);
+  form.onsubmit({ preventDefault() {} });
+  await settle();
+  assert.deepEqual(index.fileVotes, []);
+  await browse();
+  await click("Open file");
+  const [link] = find("panel-body", "a");
+  index.selected = null;
+  onIdentity();
+  assert.equal(link.href, undefined);
+  assert.doesNotMatch(text("body"), /Guide/);
+  await settle();
+  await browse();
+  const [search] = find("body", "input");
+  const before = catalog.requests.length;
+  await click("My Lockrs", "navigation");
+  search.oninput();
+  assert.doesNotMatch(text("body"), /Guide|Photos/);
+  assert.equal(catalog.requests.length, before);
+});
+
+test("a late public directory response cannot restore rows after an index update", async t => {
+  const { index, catalog, text, notify, browse } = await publicPage(t);
+  let release;
+  catalog.delay = new Promise(resolve => { release = resolve; });
+  const pending = browse();
+  await settle();
+  assert.deepEqual(catalog.reads, [null]);
+  await notify(content.lockr_directory);
+  release();
+  await pending;
+  assert.doesNotMatch(text("body"), /Guide|Photos/);
+  await notify();
+  assert.match(text("body"), /Browse public files/);
+  assert.deepEqual(catalog.requests, [true]);
+  assert.ok(index.requests.every(add => add === false));
+});
+
+test("a newly reported removal on another file also invalidates the visible folder", async t => {
+  const { index, catalog, get, click, text, find, browse } = await publicPage(t);
+  const sibling = { ...unfiled, name: "Old.pdf", id: "f".repeat(32) };
+  catalog.rows.push(sibling);
+  await browse();
+  const [search] = find("body", "input");
+  index.counts.set(IndexPolicy.fileKey(hybrid, sibling.id), removed);
+  await click("Open file");
+  search.value = "Old";
+  search.oninput();
+  assert.equal(get("panel").open, false);
+  assert.doesNotMatch(text("body"), /Old\.pdf|Guide\.pdf/);
+  assert.match(text("body"), /Browse public files/);
+  assert.deepEqual(catalog.requests, [true, false]);
 });

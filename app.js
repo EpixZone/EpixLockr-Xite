@@ -8,7 +8,7 @@
   const fileTypes = { audio: "Audio", video: "Video", image: "Images", pdf: "PDF", zip: "ZIP" };
   const views = { folder: "Folders", all: "All files", ...fileTypes, encrypted: "Encrypted" };
   let host, manager, accountXid, identityTimer, guest;
-  let exploring = false, indexTimer, indexSearch = "";
+  let exploring = false, indexView, indexTimer, indexSearch = "";
   let library, cmd, busy = false, view = "folder", timer, linked = query.get("file");
   let folderId = null, folderType = null, folderPage = 0;
   let unlocked, scanTimer, activity, dialogThumbnail;
@@ -94,6 +94,11 @@
     dialogThumbnail = null;
   }
   function close() {
+    if (indexView) {
+      indexView.link?.removeAttribute("href");
+      indexView.link = null;
+      indexView.review = null;
+    }
     discardPreview();
     guest?.lock();
     guest = null;
@@ -370,8 +375,8 @@
   // Merger pages also receive updates for other Lockrs. Only copy sync data
   // for the open one, leaving its catalog, identity and key access untouched.
   function syncChanged(info) {
-    if (exploring && info?.address === manager.directory &&
-      ["community_index", "file_done", "file_deleted", "site_changed"].includes(info.event?.[0])) {
+    if (exploring && indexChanged(info)) {
+      invalidateIndex();
       clearTimeout(indexTimer);
       indexTimer = setTimeout(refreshIndex, 350);
     }
@@ -2043,6 +2048,7 @@
     clearTimeout(indexTimer);
     exploring = false;
     close();
+    indexView = null;
     library?.lock();
     library = null;
     fileIndex = null;
@@ -2066,7 +2072,8 @@
     clearSpace();
     picker?.draw();
     exploring = active === "explore";
-    if (!exploring) indexSearch = "";
+    if (exploring) indexView = {};
+    else indexSearch = "";
     managerNav(active);
     $("welcome").hidden = $("toolbar").hidden = true;
     $("library").hidden = false;
@@ -2095,9 +2102,9 @@
   }
 
   async function myLockrs() {
-    const sites = await manager.mine();
     const actions = picker ? [] : [button("Open file link", openFileLink)];
     const body = managerPage("mine", "My Lockrs", ...actions, button("Refresh", myLockrs));
+    const sites = await manager.mine();
     if (!sites) {
       return empty(body, "Your own space on EpixNet",
         "Connect to manage Lockrs you own on this node. Your files stay in separate Xites. Exploring other Lockrs is optional.",
@@ -2198,6 +2205,26 @@
     render();
   }
 
+  function indexChanged(info) {
+    const event = info?.event?.[0];
+    if (!["community_index", "file_done", "file_deleted", "site_changed"].includes(event)) return false;
+    if (info.address === manager.directory) return true;
+    // A metadata request can itself complete a file on the remote Lockr.
+    // Its result still passes the manager's verification before rendering.
+    if (!indexView?.source || info.address !== indexView.source.address) return false;
+    return !indexView.loading || event !== "file_done";
+  }
+
+  // Detach results and confirmation links immediately. The next peer update
+  // may arrive while an earlier read or vote is still outstanding.
+  function invalidateIndex() {
+    close();
+    indexView = null;
+    $("title").textContent = "Explore Lockrs";
+    $("actions").replaceChildren(button("Refresh", explore));
+    $("body").replaceChildren(node("small", "Checking the index…"));
+  }
+
   function refreshIndex() {
     if (!exploring) return;
     if (busy) indexTimer = setTimeout(refreshIndex, 350);
@@ -2211,23 +2238,48 @@
       remove >= 2 ? "flagged" : "");
   }
 
-  async function reviewListing(item, vote) {
+  async function verifyIndex(scope, check) {
+    if (scope !== indexView) return false;
     try {
-      await manager.checkListing(item);
+      await check();
+      return scope === indexView;
     } catch (error) {
+      if (scope !== indexView) return false;
       await explore();
       throw error;
     }
+  }
+
+  async function reviewListing(scope, item, action) {
+    if (!await verifyIndex(scope, () => manager.checkListing(item))) return;
+    scope.refresh();
     const ballot = manager.ballot(item);
     const details = group("listing-details", node("strong", item.name), node("code", item.address), voteSummary(ballot));
-    if (!vote) {
+    if (action === "browse") {
+      if (!manager.moderation.itemVotes) return explore();
+      scope.review = item;
+      return show("Browse public files", details,
+        node("p", "Allow Epix Lockr to read this source’s signed public catalog and the listings of folders you open? EpixNet may ask for read access."),
+        node("p", "Browsing names does not download files or thumbnails.", "note"),
+        button("View public folders", () => {
+          if (scope === indexView && scope.review === item) return browsePublicFiles(item);
+        }, "primary", "folder"));
+    }
+    if (action === "open") {
       const warning = ballot?.remove >= 2
         ? "Several people have reported this Lockr. Only continue if you trust the source."
         : "Opening this Lockr visits a separate Xite.";
-      return show("Open Lockr", details, node("p", warning, "note"), lockrLink(item.address));
+      scope.link = lockrLink(item.address);
+      return show("Open Lockr", details, node("p", warning, "note"), scope.link);
     }
     const xid = Files.selectedXid(manager.moderation.site);
     if (!xid || ballot?.own) return explore();
+    show("Vote on this listing", details,
+      node("p", "Your xID, vote and the hash of this address will be public. You can vote once per Lockr. Your vote is final.", "note"),
+      voteForm(scope, xid, reason => manager.vote(item, reason)));
+  }
+
+  function voteForm(scope, xid, submit) {
     const choice = node("select");
     choice.required = true;
     choice.append(Object.assign(node("option", "Choose a vote"), { value: "" }));
@@ -2235,34 +2287,162 @@
       const text = value === "keep" ? label : "Remove · " + label;
       choice.append(Object.assign(node("option", text), { value }));
     }
-    show("Vote on this listing", details,
-      node("p", "Your xID, vote and the hash of this address will be public. You can vote once per Lockr. Your vote is final.", "note"),
-      form("Submit vote", async () => {
-        try {
-          await manager.vote(item, choice.value);
-        } finally {
-          await explore();
-        }
-        return "Vote signed. EpixNet will sync it with peers.";
-      }, field("Vote as " + xid, choice)));
+    scope.review = choice;
+    return form("Submit vote", async () => {
+      if (scope !== indexView || scope.review !== choice) return;
+      try {
+        await submit(choice.value);
+      } finally {
+        if (scope === indexView) await explore();
+      }
+      return "Vote signed. EpixNet will sync it with peers.";
+    }, field("Vote as " + xid, choice));
   }
 
-  function listingVote(item, ballot, signedIn) {
+  function voteButton(ballot, label, review) {
     if (ballot?.own) return node("small", "You voted · " + IndexPolicy.reasons[ballot.own]);
-    if (!signedIn) return button("Select xID to vote", chooseXid, "", "moderation");
-    return button("Vote", () => reviewListing(item, true), "", "moderation");
+    if (!Files.selectedXid(manager.moderation.site)) return button("Select xID to vote", chooseXid, "", "moderation");
+    return button(label, review, "", "moderation");
   }
 
-  function listingRow(item) {
+  function listingRow(scope, item) {
     const ballot = manager.ballot(item);
     const signedIn = Files.selectedXid(manager.moderation.site);
-    const vote = listingVote(item, ballot, signedIn);
+    const vote = voteButton(ballot, "Vote", () => reviewListing(scope, item, "vote"));
     const details = group("grow listing-details", node("strong", item.name), node("code", item.address));
     if (item.xid) details.append(node("small", "Listed by " + item.xid));
     details.append(voteSummary(ballot));
-    const actions = group("actions", vote, button("Open Lockr", () => reviewListing(item, false)));
+    const actions = group("actions", vote);
+    if (manager.moderation.itemVotes === true) {
+      actions.append(button("Browse public files", () => reviewListing(scope, item, "browse"), "", "folder"));
+    }
+    actions.append(button("Open Lockr", () => reviewListing(scope, item, "open")));
     if (signedIn && signedIn === item.xid) actions.append(button("Withdraw", () => withdrawListing(item)));
     return group("row listing", group("tile", icon("lockr")), details, actions);
+  }
+
+  async function browsePublicFiles(item, catalog, folder = null) {
+    const body = managerPage("explore", "Public files", button("Back to Explore", explore));
+    const scope = indexView;
+    scope.source = item;
+    scope.loading = true;
+    body.append(node("p", "Verifying public listings…"));
+    let files;
+    const verified = await verifyIndex(scope, async () => {
+      catalog ??= await manager.browseFiles(item);
+      if (scope !== indexView) return;
+      files = await catalog.files(folder);
+    });
+    if (!verified) return;
+    scope.loading = false;
+    if (manager.moderation?.itemVotes !== true) return explore();
+    const navigate = id => {
+      if (scope === indexView) return browsePublicFiles(item, catalog, id);
+    };
+    const folders = catalog.folders.filter(child => child.parent === folder);
+    const source = group("listing-details public-source", node("strong", item.name), node("code", item.address));
+    body.replaceChildren(source, publicPath(catalog.folders, folder, navigate));
+    publicResults(body, scope, folders, files, navigate);
+  }
+
+  function publicPath(folders, folder, navigate) {
+    const path = [{ id: null, name: "All folders" }];
+    if (folder !== null) {
+      const byId = new Map(folders.map(item => [item.id, item]));
+      const chain = [];
+      for (let current = byId.get(folder); current; current = byId.get(current.parent)) {
+        chain.unshift(current);
+      }
+      path.push(...chain);
+    }
+    const crumbs = group("actions crumbs");
+    for (const { id, name } of path) {
+      if (id !== null) crumbs.append(icon("chevron"));
+      crumbs.append(id === folder ? node("strong", name) : button(name, () => navigate(id), "plain"));
+    }
+    return crumbs;
+  }
+
+  // Scope search and pagination to the single verified folder. No download
+  // URLs, thumbnail requests or original file handles exist in these rows.
+  function publicResults(body, scope, folders, files, navigate) {
+    const search = input(255);
+    search.type = "search";
+    search.placeholder = "Folder or file name";
+    const list = group("rows");
+    const controls = group("public-pages");
+    const items = [...folders, ...files];
+    const removed = new Set();
+    for (const [key, ballot] of manager.moderation.counts) {
+      if (ballot.removed) removed.add(key);
+    }
+    let page = 0;
+    function draw(nextPage) {
+      if (scope !== indexView || manager.moderation?.itemVotes !== true) return;
+      const text = search.value.trim().toLowerCase();
+      const matches = text ? items.filter(item => item.name.toLowerCase().includes(text)) : items;
+      page = Math.max(0, Math.min(nextPage, Math.ceil(matches.length / pageSize) - 1));
+      const start = page * pageSize;
+      list.replaceChildren();
+      for (const item of matches.slice(start, start + pageSize)) {
+        list.append(item.address ? publicFileRow(scope, item) : publicFolderRow(item, navigate));
+      }
+      if (!matches.length) list.append(node("p", text ? "No matches in this folder." : "No public listings here.", "row"));
+      controls.replaceChildren();
+      if (matches.length > pageSize) {
+        controls.append(pager(page, pageSize, matches.length, draw, countText(matches.length) + " items", true));
+      }
+    }
+    search.oninput = () => draw(0);
+    scope.refresh = () => {
+      // Checking one file can reveal a new removal elsewhere. Drop the
+      // view on any new removal to avoid rehashing thousands of file IDs.
+      for (const [key, ballot] of manager.moderation.counts) {
+        if (ballot.removed && !removed.has(key)) return false;
+      }
+      draw(page);
+      return true;
+    };
+    body.append(field("Search this folder", search), list, controls);
+    draw(0);
+  }
+
+  function publicFolderRow(folder, navigate) {
+    const open = button(folder.name, () => navigate(folder.id), "row-title");
+    return group("row", group("tile", icon("folder")), group("grow", open, node("small", "Public folder")));
+  }
+
+  function publicFileRow(scope, file) {
+    const ballot = manager.fileBallot(file);
+    const { kind } = fileItem(file);
+    const details = group("grow listing-details", node("strong", file.name), node("small", size(file.size)), voteSummary(ballot));
+    const actions = group("actions", voteButton(ballot, "Vote on file", () => reviewFile(scope, file, true)),
+      button("Open file", () => reviewFile(scope, file, false)));
+    return group("row listing", group("tile " + kind, icon(kind)), details, actions);
+  }
+
+  async function reviewFile(scope, file, vote) {
+    if (!await verifyIndex(scope, () => manager.checkFile(file))) return;
+    const ballot = manager.fileBallot(file);
+    if (manager.moderation?.itemVotes !== true || ballot?.removed || !scope.refresh()) return explore();
+    const details = group("listing-details", node("strong", file.name), node("small", size(file.size) + " · " + scope.source.name),
+      node("code", file.address), node("code", file.id), voteSummary(ballot));
+    if (!vote) {
+      const url = new URL("/" + file.address + "/", $("home").href);
+      url.searchParams.set("file", file.id);
+      const warning = ballot?.remove >= 2 ? "Several people have reported this file. " : "";
+      scope.link = Object.assign(node("a", "Open in Lockr", "button primary"),
+        { href: url.href, target: "_blank", rel: "noopener noreferrer" });
+      return show("Open public file", details, node("p", warning +
+        "This opens the file in the source Lockr in a new tab. Continue only if you trust this source.", "note"), scope.link);
+    }
+    const xid = Files.selectedXid(manager.moderation.site);
+    if (!xid || ballot?.own) return;
+    show("Vote on this file", details,
+      node("p", "Your xID, vote and a hash of the source address and file ID will be public. You can vote once per file. Your vote is final.", "note"),
+      node("p", "Explore hides this file when at least " + IndexPolicy.minimum + " xIDs vote to remove it and they account for at least " +
+        IndexPolicy.percent + "% of votes on this file. It stays in the source Lockr."),
+      voteForm(scope, xid, reason => manager.voteFile(file, reason)));
   }
 
   function withdrawListing(item) {
@@ -2312,16 +2492,19 @@
 
   async function explore(add = false) {
     const body = managerPage("explore", "Explore Lockrs", button("Refresh", explore));
-    const intro = node("p", "The optional index lists public Lockr names and addresses. Only opening a listing visits its Xite.");
+    const scope = indexView;
+    const intro = node("p", "The optional index lists public Lockr names and addresses. You choose which sources to visit.");
     body.append(intro);
     if (add) status("Finding peers for the Lockr index…", false, true);
     let entries;
     try {
       entries = await manager.explore(add);
     } catch (error) {
+      if (scope !== indexView) return;
       body.append(node("p", "Listings are hidden until EpixNet can verify the index and its votes. Try Refresh when sync finishes.", "note"));
       throw error;
     }
+    if (scope !== indexView) return;
     if (!entries) {
       return empty(body, "Add the Lockr index?",
         "This downloads a separate directory. It won’t add your Lockrs to the list or download anyone’s files.",
@@ -2337,15 +2520,17 @@
     search.placeholder = "Search by name or address";
     const list = group("rows");
     function filter() {
+      if (scope !== indexView || !manager.moderation) return;
       indexSearch = search.value;
       const text = indexSearch.toLowerCase().trim();
       list.replaceChildren();
-      for (const item of entries) {
+      for (const item of manager.moderation.entries) {
         if (!(item.name + " " + item.address).toLowerCase().includes(text)) continue;
-        list.append(listingRow(item));
+        list.append(listingRow(scope, item));
       }
       if (!list.childElementCount) list.append(node("p", "No matching Lockrs.", "row"));
     }
+    scope.refresh = filter;
     search.oninput = filter;
     body.append(field("Search index", search), list);
     filter();
@@ -2433,6 +2618,7 @@
   function identityChanged() {
     if (query.has("share")) return;
     picker?.invalidate();
+    if (exploring) invalidateIndex();
     clearTimeout(identityTimer);
     activity?.cancel();
     library?.lock();

@@ -98,6 +98,8 @@ small { display: block; font-size: 14px }
 .listing-details small { color: var(--muted) }
 .listing-details .flagged { color: #8a3b09; font-weight: 650 }
 .listing .actions { margin-left: auto }
+.public-source { padding: 14px 16px; background: #e7f3ed; border-radius: 12px; margin-bottom: 14px }
+.public-source + .crumbs strong { overflow-wrap: anywhere }
 @media (max-width: 550px) {
   .listing .tile { display: none }
   .listing .actions { width: 100%; justify-content: space-between }
@@ -125,7 +127,7 @@ dialog::backdrop { background: #092b2566 }
 dialog .heading { flex-wrap: nowrap; margin-bottom: 18px }
 #close { font-size: 26px; line-height: 1; border: none; color: var(--muted); padding: 4px 8px }
 #panel-body, form { display: grid; gap: 16px; grid-template-columns: minmax(0,1fr) }
-dialog input:not([type=checkbox]), select { width: 100%; padding: 11px; border-radius: 8px; background: white; border: 1px solid #bdcdc5 }
+dialog input:not([type=checkbox]), #body input[type=search], select { width: 100%; padding: 11px; border-radius: 8px; background: white; border: 1px solid #bdcdc5 }
 label { display: grid; gap: 6px; font-weight: 550; font-size: 14px }
 input, select { font-weight: 400; min-width: 0 }
 input[type=checkbox] { width: 18px; height: 18px; flex: none; accent-color: var(--green) }
@@ -245,7 +247,7 @@ progress[value]::-moz-progress-bar { background: var(--green); border-radius: 99
 .pager button:disabled { cursor: default }
 .pager, .page-number { font-variant-numeric: tabular-nums }
 #file-pager { scroll-margin-top: 70px }
-#file-pager .actions { gap: 8px }
+#file-pager .actions, .public-pages .actions { gap: 8px }
 .page-number { display: flex; align-items: center; gap: 6px; color: var(--muted); font-weight: 500 }
 .page-number input {
   width: 7ch; text-align: center; padding: 6px 2px; border: 1px solid #bdcdc5; background: white;
@@ -253,8 +255,8 @@ progress[value]::-moz-progress-bar { background: var(--green); border-radius: 99
 }
 .page-number input::-webkit-inner-spin-button, .page-number input::-webkit-outer-spin-button { appearance: none; margin: 0 }
 @media (max-width: 430px) {
-  #file-pager .actions { width: 100%; justify-content: space-between; gap: 4px }
-  #file-pager button { padding-inline: 7px }
+  #file-pager .actions, .public-pages .actions { width: 100%; justify-content: space-between; gap: 4px }
+  #file-pager button, .public-pages button { padding-inline: 7px }
   .page-number { font-size: 13px; gap: 4px }
 }
 .scan { margin: 12px 0 }
@@ -354,4 +356,4 @@ dialog .file-thumbnail {
 }
 
 /* Keep hidden controls out of the layout even when they normally use flex or grid. */
-[hidden], #welcome[hidden] { display: none }
+[hidden], #welcome[hidden], #attachments[hidden] { display: none }

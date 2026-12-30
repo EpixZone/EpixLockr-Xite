@@ -9,6 +9,7 @@ const Spaces = (() => {
   const storage = typeof FolderStore !== "undefined" ? FolderStore : require("./folder-store.js");
   const objects = typeof ObjectStore !== "undefined" ? ObjectStore : require("./object-store.js");
   const policy = typeof IndexPolicy !== "undefined" ? IndexPolicy : require("./index-policy.js");
+  const catalogs = typeof PublicCatalog !== "undefined" ? PublicCatalog : require("./public-catalog.js");
   const PERSONAL = "EpixLockr";
   const DIRECTORY = "EpixLockrIndex";
   const SETTING = "fileKey";
@@ -83,6 +84,8 @@ const Spaces = (() => {
 
   class Manager {
     moderation = null;
+    #fileSources = new WeakMap();
+    #indexRead;
 
     constructor(call, site) {
       this.call = call;
@@ -222,6 +225,8 @@ const Spaces = (() => {
     // Only the explicit "Add index" action may request this second permission
     // and enqueue a download. Never add the Lockrs mentioned by the directory.
     async explore(add = false) {
+      const read = Symbol();
+      this.#indexRead = read;
       this.moderation = null;
       const address = this.directory;
       check(cipher.isLockrAddress(address) && address !== this.address, "This manager has no index configured.");
@@ -237,8 +242,10 @@ const Spaces = (() => {
           await new Promise(resolve => setTimeout(resolve, 500));
         }
       }
-      this.moderation = await policy.read(this.call, address);
-      return this.moderation.entries;
+      const result = await policy.read(this.call, address);
+      check(this.#indexRead === read, "The index changed. Refresh to try again.");
+      this.moderation = result;
+      return result.entries;
     }
 
     async publishListing(address, name) {
@@ -258,6 +265,78 @@ const Spaces = (() => {
       const entries = await this.explore();
       check(entries?.some(current => current.address === item.address && current.name === item.name && current.xid === item.xid),
         "This listing is no longer available.");
+    }
+
+    fileBallot(file) {
+      return this.moderation?.counts.get(policy.fileKey(file.address, file.id));
+    }
+
+    async #verifySource(source) {
+      await this.checkListing(source.listing);
+      policy.sameIdentity(source.site, this.moderation.site);
+      check(this.moderation.itemVotes, "Update EpixNet to browse moderated files.");
+    }
+
+    // The index never receives a copy of the publisher's file list. Read
+    // only a selected folder and apply both decisions before counting,
+    // filtering by name, paging or handing a row to the UI.
+    async browseFiles(item) {
+      check(this.moderation?.itemVotes, "Update EpixNet to browse moderated files.");
+      const source = { listing: { ...item }, site: this.moderation.site };
+      await this.#verifySource(source);
+      const catalog = await catalogs.open(this.call, source.listing.address);
+      source.revision = catalog.revision;
+      await this.#verifySource(source);
+      return {
+        folders: catalog.folders,
+        hasUnfiled: catalog.hasUnfiled,
+        files: async (folder = null) => {
+          await this.#verifySource(source);
+          const rows = await catalog.files(folder);
+          await this.#verifySource(source);
+          return this.#visibleFiles(source, rows);
+        }
+      };
+    }
+
+    async #visibleFiles(source, rows) {
+      const { address, xid } = source.listing;
+      const snapshot = this.moderation;
+      const filter = [...snapshot.counts.values()].some(count => count.removed);
+      const visible = [];
+      for (const [index, row] of rows.entries()) {
+        // Yield between batches of registry hashes in large folders.
+        if (filter && index && index % 256 === 0) {
+          await new Promise(resolve => setTimeout(resolve, 0));
+          check(snapshot === this.moderation, "The index changed. Refresh to try again.");
+        }
+        if (filter && snapshot.counts.get(policy.fileKey(address, row.id))?.removed) continue;
+        const file = Object.freeze({ address, xid, id: row.id, name: row.name,
+          size: row.size, type: row.type, folder: row.folder });
+        this.#fileSources.set(file, source);
+        visible.push(file);
+      }
+      return visible;
+    }
+
+    async checkFile(file) {
+      const source = this.#fileSources.get(file);
+      const unavailable = "This file is no longer available. Refresh the listing.";
+      check(source, unavailable);
+      await this.#verifySource(source);
+      check(!this.fileBallot(file)?.removed, unavailable);
+      // Re-open from the already granted source without another consent
+      // prompt. A changed signed root invalidates the original selection.
+      const current = await catalogs.open(this.call, file.address, false);
+      check(current.revision === source.revision, unavailable);
+      await this.#verifySource(source);
+      check(!this.fileBallot(file)?.removed, unavailable);
+    }
+
+    async voteFile(file, reason) {
+      check(Object.hasOwn(policy.reasons, reason), "Choose a vote.");
+      await this.checkFile(file);
+      return this.moderation.voteFile(file.address, file.id, reason);
     }
 
     async vote(item, reason) {

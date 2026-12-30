@@ -62,31 +62,49 @@ The xID beside a listing identifies the submitter. It does not prove
 ownership. Anyone with the address can still open the Lockr and read its
 public files. Encrypt files you want to restrict.
 
-### Vote on a listing
+### Browse and vote on public files
 
-Choose **Vote** next to a Lockr. You can vote to keep it or report malware,
-abuse or a scam without opening the Lockr. Your xID and vote are public.
-Each verified xID gets one vote per address across all linked identities.
-EpixNet checks the signature and active xID link when accepting a vote.
+In **Explore Lockrs**, choose **Browse public files** on one listing.
+Check its address and choose **View public folders**. EpixNet may ask
+you to grant the manager read access to that Lockr. The first visit can
+fetch the required Xite files. Explore verifies the signed catalog and
+loads folder listings as you open them. It skips encrypted entries and
+doesn't request thumbnails or file contents. Search and paging cover
+the current folder. **Open file** lets you review the source before
+opening the file in a separate tab.
 
-Explore hides a listing automatically as soon as a peer verifies both rules.
+Choose **Vote on file** beside a result, or **Vote** beside a Lockr to
+vote on its entire listing. Choose **Keep listed** or report malware,
+abuse or a scam. You can vote without opening the file. Your xID and
+choice are public. Each verified xID has one final vote per file and
+a separate vote on the Lockr, across all linked identities. EpixNet
+checks the signature and active xID link when accepting a vote.
 
-- At least 10 distinct xIDs voted to remove it.
-- At least 75% of all votes on that Lockr favor removal, including keep
+Explore hides a file or listing as soon as a peer verifies both rules.
+
+- At least 10 distinct xIDs voted to remove that file or listing.
+- At least 75% of votes on that target favor removal, counting keep
   votes in the total. For example, 12 remove and 4 keep qualifies.
-  With 10 remove and 4 keep the listing stays visible.
+  With 10 remove and 4 keep the target stays visible.
 
-EpixNet runs this check during normal peer sync. The index owner can
+EpixNet checks votes during normal peer sync. The index owner can
 be offline. Peers can see different vote sets during a network split.
-After a peer accepts a removal, it drops the listing and associated
-metadata from its stored index and its replies to other peers. It keeps
-signed votes keyed by the address hash so stale listings and renames
-cannot restore that address. A clone with a new address is a separate
-listing.
 
-Someone who already knows an address can check its hash. Older releases,
-offline peers, backups and third-party copies can still contain addresses.
-Removal affects Explore only.
+A file removal leaves the Lockr and its other files discoverable.
+The index stores the signed vote against a hash of the Lockr address
+and stable file ID. File names, links and folder contents stay in the
+source catalog. Moving or renaming a file preserves the decision.
+A new file ID or a different Lockr gets its own vote count.
+
+Removing an entire Lockr drops its listing and associated metadata
+from the peer's stored index and replies to other peers. Signed votes
+keyed by the address hash prevent stale listings or renames from
+restoring that address.
+
+Removal affects Explore only. Anyone with a direct link can still open
+the original public file. Someone who knows the source address and file ID
+can check the hash. Older releases, offline peers, backups and third-party
+copies can retain earlier results.
 
 ## Use your Lockr
 
@@ -512,7 +530,7 @@ again. Changing a backup label alone will not migrate it.
 2. Copy the new `index.html`, `favicon.svg`, `style.css`, `app.js`,
    `access.js`, `identity.js`, `attachment-picker.js`, `recipient-picker.js`, `folder-shares.js`,
    `folder-store.js`, `public-folders.js`, `object-store.js`, `collection.js`, `library.js`,
-   `spaces.js`, `index-policy.js`, `frame.js`, `preview.js`,
+   `spaces.js`, `index-policy.js`, `public-catalog.js`, `frame.js`, `preview.js`,
    `preview-worker.js`, `pdf-viewer.js` and `vendor/` to the personal Xite.
 3. Edit its **own** root `content.json` to set `"merged_type": "EpixLockr"`.
    Keep its address, signing policy, include rules, `data/`, defaults
@@ -629,7 +647,12 @@ can also edit the app assets in their own xite and sign the changes.
 ### Package or upgrade an index
 
 Use an EpixNet release with `communityIndexList`, `communityIndexPut` and
-`communityIndexVote`. The signed directory in `scripts/index-starter/`
+`communityIndexVote`. Browsing and moderating files requires the updated
+manager and a node that returns `itemVotes: true` from `communityIndexList`.
+Older nodes still support whole-Lockr voting. The existing directory needs
+no policy change or migration.
+
+The signed directory in `scripts/index-starter/`
 contains only a policy in `content.json` and a landing page. Package the
 starter from the project root, import the ZIP and keep the index serving.
 
@@ -696,7 +719,7 @@ rename without network peers. Substitute your own manager ZIP if you
 built a new address.
 
 ```sh
-node --test tests/spaces.test.cjs tests/index*.test.cjs tests/identity.test.cjs
+node --test tests/spaces.test.cjs tests/index*.test.cjs tests/public-catalog.test.cjs tests/identity.test.cjs
 EPIX_SERVER=/path/to/epix-server python3 -m unittest discover -s tests -p 'test_*index.py'
 python3 tests/clone.native.py dist/epix18ketw9pqv0lyu9qfclfqf3qmsvge8d9655a8lkhzqxckc0hjvd2qfnkx2a.zip --epixnet ../EpixNet
 ```
