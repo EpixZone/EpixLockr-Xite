@@ -140,11 +140,6 @@ const FolderStore = (() => {
         await write(path, raw);
         changes.push(path);
       }
-      for (const path of previous.keys()) {
-        if (next.has(path)) continue;
-        check(await cmd("fileDelete", [path]) === "ok", "Could not remove an obsolete index.");
-        changes.push(path);
-      }
       await commit();
     } catch (error) {
       await restoreDrafts(cmd, previous, changes, write);
@@ -268,9 +263,19 @@ const FolderStore = (() => {
 
     async commit(next, write, commit) {
       await replace(this.cmd, this.docs, next.docs, write, commit);
+      this.obsolete = [...this.docs.keys()].filter(path => !next.docs.has(path));
       Object.assign(this, next);
       this.pages = new Set(next.directory.pages);
       this.loaded = new Set(this.pages);
+    }
+
+    // Deleting an optional index edits the root manifest. Every child page
+    // needs that root's valid signature until it has finished signing.
+    async removeObsolete() {
+      for (const path of this.obsolete || []) {
+        check(await this.cmd("fileDelete", [path]) === "ok", "Could not remove an obsolete index.");
+      }
+      this.obsolete = [];
     }
   }
 

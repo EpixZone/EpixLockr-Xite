@@ -322,6 +322,10 @@ test("a move keeps links valid and deleting the final file removes its route and
   calls.length = 0;
   await library.save({ ...library.catalog, files: [moved] });
   assert.ok(!paths("fileWrite").some(path => path.startsWith("data/objects/")));
+  const obsolete = calls.findIndex(call => call.cmd === "fileDelete" && call.path === publicPage(photos));
+  const lastPage = calls.findLastIndex(call => call.cmd === "siteSign" && disk.validPath(call.path, true));
+  const rootSign = calls.findLastIndex(call => call.cmd === "siteSign" && call.path === "content.json");
+  assert.ok(lastPage >= 0 && lastPage < obsolete && obsolete < rootSign);
   assert.ok(!files.has(publicPage(photos)));
   assert.equal(root.files_optional[publicPage(photos)], undefined);
   await visitor.library.refresh();

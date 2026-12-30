@@ -131,6 +131,31 @@ async function manage(page, frame, button, call) {
   ].join("\n"));
 }
 
+// Moving every file out of a folder retires its index. Check child signatures
+// and the linked tracks again after a reload from the new signed directory.
+async function moveFolderContents(page, frame, button) {
+  await page.setViewportSize({ width:1280, height:850 });
+  await frame.getByRole("dialog").waitFor({ state:"hidden" });
+  await button("New public folder").click();
+  await frame.getByLabel("Folder name").fill("Archive");
+  await button("Create public folder").click();
+  const target = frame.locator(".folder-row").filter({ hasText:"Archive" });
+  await target.waitFor();
+  await frame.getByLabel("Select files on this page").check();
+  await frame.locator(".folder-file").filter({ hasText:"Original.webm" }).dragTo(target);
+  await button("Move selected files").waitFor();
+  const chosen = frame.getByLabel("Public destination").locator("option:checked");
+  assert.match(await chosen.innerText(), /Archive/);
+  await button("Move selected files").click();
+  await frame.getByRole("dialog").waitFor({ state:"hidden" });
+  assert.equal(await frame.locator(".bulk-box").count(), 3);
+  await button("Refresh").click();
+  await button("Original.webm").click();
+  await button("Subtitles and quality").click();
+  assert.equal(await frame.getByLabel("Quality label").inputValue(), "360p");
+  assert.equal(await frame.getByLabel("Language code").inputValue(), "en");
+}
+
 async function main() {
   const child = spawn(path.resolve(process.platform==="win32"?"upload_native.exe":"upload_native"),[],
     {stdio:["pipe","pipe","inherit"]});
@@ -146,8 +171,9 @@ async function main() {
     await upload(frame,button);
     await selectTracks(frame,button);
     await manage(page,frame,button,call);
+    await moveFolderContents(page,frame,button);
     assert.deepEqual(errors,[]);
-    console.log("Chromium and EpixNet passed batch drop, signed quality and captions, pin, unpin and mobile ZIP selection.");
+    console.log("Chromium and EpixNet passed batch drop, signed quality and captions, pin, unpin, mobile ZIP selection and drag to subfolder.");
   } catch (error) {
     console.error(errors,await page.frameLocator("iframe").locator("body").innerText({timeout:1000}).catch(()=>""));
     throw error;

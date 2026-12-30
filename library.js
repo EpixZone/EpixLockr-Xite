@@ -1040,6 +1040,7 @@ const Files = (() => {
 
     async sign(catalog, publish = true, edits = []) {
       await objects.seal(this.cmd, this.address, edits);
+      await this.store?.removeObsolete();
       await objects.sign(this.cmd, "content.json");
       this.catalog = this.store ? { ...catalog, pages: this.store.directory.pages,
         protected: this.store.directory.protected, revision: this.store.directory.revision } : catalog;
