@@ -467,7 +467,7 @@ test("the cloneable starter uses Epix Lockr in the dashboard and browser tab", (
 test("the browser loads the xID adapter before the library without CommonJS globals", () => {
   const page = readFileSync(require.resolve("../index.html"), "utf8");
   const browser = createContext({ FileCrypto: cipher, Access, TextEncoder, TextDecoder });
-  for (const [, name] of page.matchAll(/<script defer src="(identity|public-folders|folder-store|folder-shares|library)\.js">/g)) {
+  for (const [, name] of page.matchAll(/<script defer src="(identity|public-folders|object-store|folder-store|folder-shares|library)\.js">/g)) {
     const filename = require.resolve("../" + name + ".js");
     runInContext(readFileSync(filename, "utf8"), browser, { filename });
   }

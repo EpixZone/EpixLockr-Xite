@@ -26,6 +26,16 @@ const FolderStore = (() => {
     return cipher.digest(JSON.stringify(["lockr-folder", type, folder])).slice(0, 32);
   }
 
+  // A page can contain thousands of rows for the same folder. Hash each
+  // distinct ID once per pass, keeping public and encrypted tokens separate.
+  function folderTokens(type) {
+    const cache = new Map();
+    return folder => {
+      if (!cache.has(folder)) cache.set(folder, tokenFor(folder, type));
+      return cache.get(folder);
+    };
+  }
+
   function validate(directory) {
     check(directory.indexed === true && directory.version === 1 && directory.files?.length === 0 &&
       !directory.access && !directory.memberships && Array.isArray(directory.pages) &&
@@ -54,10 +64,12 @@ const FolderStore = (() => {
 
   function partition(files, ruleFolders, previous) {
     const pages = new Map(), routes = new Map(), tokens = new Map();
+    const publicToken = folderTokens("public");
+    const encryptedToken = folderTokens("encrypted");
     for (const entry of files) {
-      let token = tokenFor(entry.folder, "public");
+      let token = publicToken(entry.folder);
       if (entry.envelope) {
-        token = ruleFolders?.has(entry.id) ? tokenFor(ruleFolders.get(entry.id), "encrypted") : previous.get(entry.id);
+        token = ruleFolders?.has(entry.id) ? encryptedToken(ruleFolders.get(entry.id)) : previous.get(entry.id);
         check(token, "Unlock the owner's key before reorganizing encrypted files.");
       }
       tokens.set(entry.id, token);
@@ -138,9 +150,10 @@ const FolderStore = (() => {
       if (!this.pages.has(token) || this.loaded.has(token)) return [];
       const files = rows(await this.read(page(token), local));
       check(!this.loaded.has(token));
+      const publicToken = folderTokens("public");
       for (const entry of files) {
         check(id(entry?.id) && !this.tokens.has(entry.id));
-        if (!entry.envelope) check(token === tokenFor(entry.folder, "public"));
+        if (!entry.envelope) check(token === publicToken(entry.folder));
         this.tokens.set(entry.id, token);
       }
       this.loaded.add(token);

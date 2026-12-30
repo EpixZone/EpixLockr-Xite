@@ -164,6 +164,36 @@ test("switching Lockrs keeps each file operation and signature bound to its orig
   ]);
 });
 
+test("managed uploads can grant one signed public page without rewriting unrelated root settings", async () => {
+  const objects = require("../object-store.js");
+  const { manager, files, paramsFor } = fixture();
+  const run = manager.forOwner(legacy);
+  await run("siteInfo");
+  const prefix = "merged-EpixLockr/" + legacy + "/";
+  const root = prefix + "content.json";
+  const target = "data/public/Summer/Trip.mp4";
+  const page = objects.pageFor(target);
+  const source = { address: legacy, merged_type: "EpixLockr", includes: { "data/users/content.json": {} } };
+  files[root] = JSON.stringify(source);
+  await objects.prepare(run, legacy, [target]);
+  const [[path, update], [draft]] = paramsFor("fileWrite");
+  assert.equal(path, root);
+  assert.equal(draft, prefix + page);
+  const revised = JSON.parse(Buffer.from(update, "base64"));
+  assert.equal(revised.includes[page].optional_page, true);
+  assert.equal(revised.includes[page].includes_allowed, false);
+  revised.includes["data/users/content.json"] = { signers_required: 0 };
+  await assert.rejects(run("fileWrite", ["content.json", Buffer.from(JSON.stringify(revised)).toString("base64")]));
+  assert.equal(paramsFor("fileWrite").length, 2);
+  const part = "data/staging/" + "a".repeat(32) + "/0.bin";
+  await run("fileJoin", { inner_path: target, size: 5, parts: [part] });
+  assert.deepEqual(paramsFor("fileJoin"), [{ inner_path: prefix + target, size: 5, parts: [part] }]);
+  await run("fileTransferStats", { inner_path: target });
+  assert.deepEqual(paramsFor("fileTransferStats"), [{ inner_path: prefix + target }]);
+  await assert.rejects(run("fileTransferStats", { inner_path: "data/users/file.txt" }));
+  await assert.rejects(run("fileJoin", { inner_path: target, size: 5, parts: [prefix + part] }));
+});
+
 test("only the selected signer’s backup is requested from the personal Lockr", async () => {
   const { manager, paramsFor } = fixture();
   const run = manager.forOwner(await manager.create());

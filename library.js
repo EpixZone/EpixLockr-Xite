@@ -13,6 +13,7 @@ const Files = (() => {
   const storage = typeof FolderStore !== "undefined" ? FolderStore : require("./folder-store.js");
   const shares = typeof FolderShares !== "undefined" ? FolderShares : require("./folder-shares.js");
   const publicTree = typeof PublicFolders !== "undefined" ? PublicFolders : require("./public-folders.js");
+  const objects = typeof ObjectStore !== "undefined" ? ObjectStore : require("./object-store.js");
   const identities = typeof LockrIdentity !== "undefined" ? LockrIdentity : require("./identity.js");
   const { validLabel } = acl;
   const sealedLength = bytes => 4 * Math.ceil((bytes + cipher.OVERHEAD) / 3);
@@ -150,12 +151,16 @@ const Files = (() => {
 
   // A file keeps its ID when rotated, but its chunks move to a new object.
   // Never let cleanup target an object that is still in use.
+  const validPublicPath = objects.validPath;
   function validateCatalogFiles(catalog, lockrAddress) {
     const ids = new Set();
     const objects = new Set();
     for (const entry of catalog.files) {
       registerId(ids, entry?.id);
       registerId(objects, entry.object ?? entry.id);
+      if (entry.layout !== undefined) {
+        check(entry.layout === 3 && !entry.envelope && !entry.object && matches(messageId, entry.sha512));
+      }
       check(Number.isSafeInteger(entry.size) && entry.size > 0 && entry.size <= MAX_BYTES);
       check(Number.isSafeInteger(entry.created) && entry.created > 0 && entry.created < 8_640_000_000_000_000);
       if (Object.hasOwn(entry, "envelope")) {
@@ -170,6 +175,7 @@ const Files = (() => {
     check(Array.isArray(catalog.retired) && catalog.retired.length <= MAX_FILES);
     for (const item of catalog.retired) {
       registerId(objects, item?.id);
+      if (item.publicFile) check(item.count === 1 && validPublicPath(item.publicFile));
       check(Number.isSafeInteger(item.count) && item.count > 0 && item.count <= chunks(MAX_BYTES));
     }
   }
@@ -201,7 +207,8 @@ const Files = (() => {
       for (const notice of list) cipher.validateMembership(notice);
     }
     validateCatalogFiles(catalog, lockrAddress);
-    publicTree.index(catalog);
+    const tree = publicTree.index(catalog);
+    if (catalog.files.some(file => file.layout === 3)) objects.paths(catalog, tree);
     return catalog;
   }
 
@@ -342,6 +349,7 @@ const Files = (() => {
 
   class Library {
     #readers = new Set();
+    #openedPages = new Map();
     #folderCache = new WeakMap();
 
     publicFolders() {
@@ -354,6 +362,7 @@ const Files = (() => {
     #lookups = new Set();
 
     #closeReaders() {
+      this.#openedPages.clear();
       // An abort handler can open a new reader. Only close the original set.
       const openReaders = [...this.#readers];
       for (const close of openReaders) close();
@@ -867,7 +876,7 @@ const Files = (() => {
     }
 
     checkManifest(snapshot, added) {
-      // The root includes a hash declaration for every optional chunk.
+      // Legacy objects and the folder and link indexes still use the root.
       // Leave space for signatures and the old chunks during a rotation.
       if (!added) return;
       check(snapshot.manifestBytes + 320 * added + 16384 <= 8 * CHUNK,
@@ -920,20 +929,48 @@ const Files = (() => {
         policy.files = policy.files.filter(rule => rule.id !== remove.id);
         catalog.access = this.sealPolicy(acl.pin(policy, []));
       }
-      await this.writeCatalog(catalog);
-      if (remove) {
+      const edits = await this.movePublic(catalog, remove);
+      if (remove && remove.layout !== 3) {
         const paths = chunkPaths([{ id: remove.object ?? remove.id, count: chunks(remove.size) }]);
         await forEachInOrder(paths, async path => {
           check(await this.cmd("fileDelete", [path]) === "ok", "Check unfinished chunk removal.");
         });
       }
-      return this.sign(catalog);
+      return this.sign(catalog, true, edits);
     }
 
-    async sign(catalog, publish = true) {
-      check(await this.cmd("siteSign", {
-        inner_path: "content.json", privatekey: "stored", keep_missing: true
-      }) === "ok", "Signing failed. Check the drafts in your Lockr.");
+    async movePublic(catalog, remove) {
+      if (!this.catalog.files.some(file => file.layout === 3)) {
+        await this.writeCatalog(catalog);
+        return [];
+      }
+      const previous = objects.paths(this.catalog, this.publicFolders());
+      const next = objects.paths(catalog, publicTree.index(catalog));
+      const moves = this.catalog.files.filter(file => previous.has(file.id) && next.get(file.id) !== previous.get(file.id));
+      const sources = moves.map(file => previous.get(file.id));
+      const copies = moves.filter(file => next.has(file.id));
+      check(moves.every(file => next.has(file.id) || file === remove), "Remove one file at a time.");
+      const written = [];
+      try {
+        await this.writeCatalog(catalog, async () => {
+          await objects.prepare(this.cmd, this.address, copies.map(file => next.get(file.id)));
+          for (const file of copies) {
+            const target = next.get(file.id);
+            await objects.join(this.cmd, target, [previous.get(file.id)], file.size, file.sha512);
+            written.push(target);
+          }
+        });
+      } catch (error) {
+        for (const path of written) await this.cmd("fileDelete", [path]).catch(() => {});
+        throw error;
+      }
+      for (const path of sources) check(await this.cmd("fileDelete", [path]) === "ok", "Check unfinished file removal.");
+      return [...written, ...sources];
+    }
+
+    async sign(catalog, publish = true, edits = []) {
+      await objects.seal(this.cmd, this.address, edits);
+      await objects.sign(this.cmd, "content.json");
       this.catalog = this.store ? { ...catalog, pages: this.store.directory.pages,
         protected: this.store.directory.protected, revision: this.store.directory.revision } : catalog;
       this.raw = this.pending || JSON.stringify(catalog);
@@ -1212,7 +1249,11 @@ const Files = (() => {
             await report({ phase: "working", mode, name, current: position + 1, files: changes.length,
               done, total: units, bytes, processed });
           });
-          if (mode === "rotate") retired.push({ id: entry.object ?? id, count: chunks(entry.size) });
+          if (mode === "rotate") {
+            retired.push(entry.layout === 3
+              ? { id, count: 1, publicFile: objects.path(this.publicFolders(), entry) }
+              : { id: entry.object ?? id, count: chunks(entry.size) });
+          }
         });
         if (retired.length) catalog.retired = retired;
         await report({ phase: "verifying" });
@@ -1242,7 +1283,18 @@ const Files = (() => {
       const draft = JSON.parse(await this.cmd("fileGet", ["content.json", false]));
       check(draft.files_optional, "Missing draft chunk declarations.");
       const total = retired.reduce((n, item) => n + item.count, 0);
-      await forEachInOrder(chunkPaths(retired), async (path, done) => {
+      const edits = [];
+      for (const item of retired.filter(file => file.publicFile)) {
+        const path = item.publicFile;
+        const name = objects.pageFor(path);
+        const raw = await this.cmd("fileGet", { inner_path: name, required: false, max_bytes: CATALOG_LIMIT });
+        const files = JSON.parse(raw).files_optional;
+        if (files?.[path.slice(path.lastIndexOf("/") + 1)]) {
+          check(await this.cmd("fileDelete", [path]) === "ok", "Check unfinished public file removal.");
+        }
+        edits.push(path);
+      }
+      await forEachInOrder(chunkPaths(retired.filter(file => !file.publicFile)), async (path, done) => {
         await report({ phase: "cleanup", done, total });
         if (Object.hasOwn(draft.files_optional, path)) {
           check(await this.cmd("fileDelete", [path]) === "ok",
@@ -1251,7 +1303,7 @@ const Files = (() => {
       });
       await report({ phase: "signing" });
       await this.writeCatalog(clean);
-      await this.sign(clean, false);
+      await this.sign(clean, false, edits);
       return this.publish(report);
     }
 
@@ -1282,6 +1334,32 @@ const Files = (() => {
       return { policy, rule: policy.files.at(-1) };
     }
 
+    async uploadPublic(catalog, entry, file, progress) {
+      validateCatalog(catalog, this.address);
+      entry.layout = 3;
+      const target = objects.paths(catalog, this.publicFolders()).get(entry.id);
+      await objects.prepare(this.cmd, this.address, [target]);
+      const parts = [];
+      try {
+        await forEachInOrder(fileChunks(file), async (buffer, index) => {
+          const path = "data/staging/" + entry.id + "/" + index + ".bin";
+          check(await this.cmd("fileWrite", [path, encode(new Uint8Array(buffer))]) === "ok", "File write failed.");
+          parts.push(path);
+          progress(parts.length, chunks(file.size));
+        });
+        entry.sha512 = await objects.join(this.cmd, target, parts, file.size);
+      } finally {
+        for (const path of parts) await this.cmd("fileDelete", [path]).catch(() => {});
+      }
+      try {
+        await this.writeCatalog(catalog);
+      } catch (error) {
+        await this.cmd("fileDelete", [target]).catch(() => {});
+        throw error;
+      }
+      return this.sign(catalog, true, [target]);
+    }
+
     async upload(file, recipients, progress, options = {}) {
       this.requireClean();
       await this.owner();
@@ -1289,7 +1367,11 @@ const Files = (() => {
       check(file?.size > 0 && file.size <= MAX_BYTES, "Choose a nonempty file up to 256 MiB.");
       const snapshot = {};
       check(await this.readCatalog(snapshot) === this.raw, "This Lockr changed. Refresh before uploading.");
-      this.checkManifest(snapshot, chunks(file.size));
+      // Never expose a script or a page as an executable resource of this
+      // Xite. Unknown formats keep the existing binary chunk representation.
+      const named = this.indexed && recipients === null && objects.supportsName(file.name);
+      if (this.indexed && recipients === null) check(objects.validName(file.name), "Choose a portable file name.");
+      if (!named) this.checkManifest(snapshot, chunks(file.size));
       const id = acl.id();
       const entry = { id, created: Date.now(), size: file.size };
       const details = metadata(file);
@@ -1310,6 +1392,7 @@ const Files = (() => {
           entry.envelope = sealed.envelope;
           entry.sealed = encode(cipher.encrypt(entry.envelope, key, -1, encoder.encode(JSON.stringify(details))));
         }
+        if (named) return await this.uploadPublic(catalog, entry, file, progress);
         if (this.store) validateCatalog(catalog, this.address);
         else parseCatalog(JSON.stringify(catalog), this.address);
         await forEachInOrder(fileChunks(file), async (buffer, index) => {
@@ -1389,7 +1472,43 @@ const Files = (() => {
       }
     }
 
+    async openPublic(entry) {
+      const path = objects.path(this.publicFolders(), entry);
+      if (!this.#openedPages.has(entry)) {
+        const pending = objects.open(this.cmd, path, entry);
+        this.#openedPages.set(entry, pending);
+        pending.catch(() => this.#openedPages.delete(entry));
+      }
+      await this.#openedPages.get(entry);
+      return path;
+    }
+
+    async peerReports(entry) {
+      check(entry.layout === 3 && !entry.envelope);
+      // Looking at diagnostics must not fetch a page or start playback.
+      const inner_path = objects.path(this.publicFolders(), entry);
+      const stats = await this.cmd("fileTransferStats", { inner_path });
+      if (!Array.isArray(stats?.peers)) return [];
+      return stats.peers.map(({ peer, availability }) => {
+        const { size, have, map, age } = availability || {};
+        const known = size === entry.size && Number.isSafeInteger(have) && have >= 0 && have <= size &&
+          Number.isSafeInteger(age) && age >= 0 && typeof map === "string" && /^[hp.]{1,100}$/.test(map);
+        return { peer, coverage: known ? { have, map, age, percent: Math.floor(100 * have / size) } : null };
+      });
+    }
+
+    async publicRange(entry, offset, length, active) {
+      const inner_path = await this.openPublic(entry);
+      active();
+      const raw = await this.cmd("fileReadRange", { inner_path, offset, length, sha512: entry.sha512, mirror: true });
+      active();
+      const bytes = decode(raw);
+      check(bytes.length === length, "Incomplete public file range.");
+      return bytes;
+    }
+
     async readChunk(entry, index, declarations, active = () => {}) {
+      if (entry.layout === 3) return this.publicRange(entry, index * CHUNK, Math.min(CHUNK, entry.size - index * CHUNK), active);
       const inner_path = chunkPath(entry.object ?? entry.id, index);
       const length = Math.min(CHUNK, entry.size - index * CHUNK);
       const limit = length + (entry.envelope ? cipher.OVERHEAD : 0);
@@ -1480,6 +1599,7 @@ const Files = (() => {
           active();
           check(Number.isSafeInteger(start) && Number.isSafeInteger(end) && start >= 0 &&
             start < end && end <= size && end - start <= CHUNK, "Invalid file range.");
+          if (entry.layout === 3) return this.publicRange(entry, start, end - start, active);
           const index = Math.floor(start / CHUNK);
           const first = await part(index);
           const split = (index + 1) * CHUNK;
@@ -1521,6 +1641,10 @@ const Files = (() => {
 
     async download(entry, progress) {
       if (this.#guestEntry) return this.#guestDownload(entry, progress);
+      if (entry.layout === 3) {
+        const inner_path = await this.openPublic(entry);
+        check(await this.cmd("fileNeed", { inner_path }) === "ok", "File unavailable.");
+      }
       const details = this.details(entry);
       const key = this.fileKey(entry);
       const parts = [];

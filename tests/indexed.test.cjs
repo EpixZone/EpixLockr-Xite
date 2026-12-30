@@ -20,6 +20,10 @@ const note = new File(["test message"], "notes.txt", { type: "text/plain" });
 const noop = () => {};
 const lookup = id => "data/lookup/" + id.slice(0, 2) + ".json";
 const publicPage = folder => page(tokenFor(folder, "public"));
+const disk = require("../object-store.js");
+function declaration(bytes) {
+  return { size: bytes.length, sha512: createHash("sha512").update(bytes).digest("hex").slice(0, 64) };
+}
 const folder = name => ({ id: Access.id(), name, parent: null });
 
 function identities() {
@@ -47,11 +51,25 @@ async function fixture() {
   const photos = folder("Photos"), archives = folder("Archives");
   const directory = { ...template, indexed: true, pages: [], folders: [photos, archives] };
   const files = new Map([[catalogPath, Buffer.from(JSON.stringify(directory))]]);
-  const root = { address, files: {}, files_optional: {} };
+  const root = { address, files: {}, files_optional: {}, includes: {} };
+  const published = new Map();
   const identity = identities();
-  function sign() {
+  function sign(name = "content.json") {
+    if (name !== "content.json") {
+      assert.ok(root.includes[name]);
+      const child = JSON.parse(files.get(name));
+      child.files_optional = {};
+      for (const [path, bytes] of files) {
+        if (!disk.validPath(path) || disk.pageFor(path) !== name) continue;
+        child.files_optional[path.split("/").at(-1)] = declaration(bytes);
+      }
+      files.set(name, Buffer.from(JSON.stringify(child)));
+      published.set(name, child);
+      return "ok";
+    }
     root.files_optional = {};
     for (const [path, bytes] of files) {
+      if (path.startsWith("data/public/") || path.startsWith("data/staging/")) continue;
       const declarations = path === catalogPath ? root.files : root.files_optional;
       declarations[path] = { size: bytes.length,
         sha512: createHash("sha512").update(bytes).digest("hex").slice(0, 64) };
@@ -78,10 +96,30 @@ async function fixture() {
         case "fileGet":
           if (path === "content.json") return JSON.stringify(root);
           return files.get(path)?.toString(args.format === "base64" ? "base64" : "utf8") ?? null;
-        case "optionalFileInfo": return root.files_optional[path] ?? null;
-        case "fileWrite": files.set(path, Buffer.from(args[1], "base64")); return "ok";
+        case "optionalFileInfo":
+          if (disk.validPath(path)) return published.get(disk.pageFor(path))?.files_optional[path.split("/").at(-1)];
+          return root.files_optional[path] ?? null;
+        case "fileWrite":
+          if (path === "content.json") {
+            disk.checkEdit(address, JSON.stringify(root), args[1]);
+            Object.assign(root, JSON.parse(Buffer.from(args[1], "base64")));
+          } else files.set(path, Buffer.from(args[1], "base64"));
+          return "ok";
+        case "fileJoin": {
+          assert.ok(!files.has(path) && disk.validPath(path));
+          assert.ok(published.has(disk.pageFor(path)));
+          const body = Buffer.concat(args.parts.map(part => files.get(part)));
+          files.set(path, body);
+          return declaration(body);
+        }
+        case "fileReadRange": {
+          const body = files.get(path);
+          assert.equal(args.sha512, declaration(body).sha512);
+          assert.equal(args.mirror, true);
+          return body.subarray(args.offset, args.offset + args.length).toString("base64");
+        }
         case "fileDelete": return files.delete(path) ? "ok" : null;
-        case "siteSign": return sign();
+        case "siteSign": return sign(path);
         case "sitePublish": return "ok";
         default: throw new Error("Unexpected command " + cmd);
       }
@@ -141,6 +179,89 @@ test("new public and encrypted files require a folder before any write", async (
   assert.deepEqual(library.catalog.files, []);
 });
 
+test("named public files seek without fetching the entire file and authenticate the folder page", async () => {
+  const { library, client, files, photos, root } = await fixture();
+  const block = 1024 * 1024;
+  const clip = new File([Buffer.alloc(block, 31), Buffer.alloc(17, 47)], "Sample movie.webm");
+  await library.upload(clip, null, noop, { folder: photos });
+  const path = "data/public/Photos/Sample movie.webm";
+  const page = disk.pageFor(path);
+  const [item] = library.catalog.files;
+  assert.equal(item.layout, 3);
+  assert.deepEqual(files.get(path), Buffer.from(await clip.arrayBuffer()));
+  assert.equal(item.sha512, declaration(files.get(path)).sha512);
+  assert.equal(root.includes[page].page_sha512, declaration(files.get(page)).sha512);
+  assert.ok(!root.files_optional[path] && !root.files[path]);
+  assert.ok(![...files.keys()].some(key => key.startsWith("data/staging/")));
+  const guest = await client();
+  const entry = await guest.library.findFile(item.id);
+  guest.calls.length = 0;
+  const stream = guest.library.openReader(entry);
+  assert.deepEqual(await stream.read(block - 1, block + 2), Uint8Array.of(31, 47, 47));
+  assert.deepEqual(await stream.read(0, 2), Uint8Array.of(31, 31));
+  assert.deepEqual(guest.paths("fileNeed"), [page]);
+  assert.deepEqual(guest.paths("fileReadRange"), [path, path]);
+  stream.close();
+  assert.equal((await guest.library.download(entry, noop)).size, clip.size);
+  assert.deepEqual(guest.paths("fileNeed"), [page, path]);
+});
+
+test("inspecting peer coverage never starts a download or treats a missing report as zero", async () => {
+  const { library, photos } = await fixture();
+  await library.upload(note, null, noop, { folder: photos });
+  const [entry] = library.catalog.files;
+  library.cmd = async (command, params) => {
+    assert.equal(command, "fileTransferStats");
+    assert.deepEqual(params, { inner_path: "data/public/Photos/notes.txt" });
+    const availability = { size: entry.size, have: 3, age: 5, map: "h..." };
+    return { peers: [{ peer: "a", availability }, { peer: "b" },
+      { peer: "c", availability: { ...availability, have: entry.size + 1 } }] };
+  };
+  const rows = await library.peerReports(entry);
+  assert.deepEqual(rows[0].coverage, { have: 3, percent: 25, age: 5, map: "h..." });
+  assert.equal(rows[1].coverage, null);
+  assert.equal(rows[2].coverage, null);
+});
+
+test("folder edits preserve signed file IDs and reject collisions or reserved filenames before staging", async () => {
+  const { library, files, photos, calls } = await fixture();
+  await library.upload(note, null, noop, { folder: photos });
+  calls.length = 0;
+  for (const name of ["NOTES.txt", ".hidden.txt", "../file.txt", "content.json", "LPT1.txt", "conout$.txt"]) {
+    await assert.rejects(library.upload(new File(["other"], name), null, noop, { folder: photos }));
+  }
+  assert.ok(!calls.some(c => c.cmd === "fileWrite"));
+  const [original] = library.catalog.files;
+  const folders = library.catalog.folders.map(f => f.id === photos ? { ...f, name: "New photos" } : f);
+  await library.save({ ...library.catalog, folders });
+  assert.equal(library.catalog.files[0].id, original.id);
+  assert.equal(files.get("data/public/New photos/notes.txt").toString(), "test message");
+  assert.ok(!files.has("data/public/Photos/notes.txt"));
+});
+
+test("active content stays downloadable without creating an executable resource", async () => {
+  const { library, files, photos } = await fixture();
+  const page = new File(["<h1>example</h1>"], "sample.html");
+  await library.upload(page, null, noop, { folder: photos });
+  const [entry] = library.catalog.files;
+  assert.ok(!entry.layout && !files.has("data/public/Photos/sample.html"));
+  assert.equal(await (await library.download(entry, noop)).text(), await page.text());
+});
+
+test("encrypting a named file removes the public copy and retains authenticated range access", async () => {
+  const { library, photos, files } = await fixture();
+  await announceKeys(library);
+  await library.upload(note, null, noop, { folder: photos });
+  const [original] = library.catalog.files;
+  const policy = library.policy();
+  policy.files.push({ id: original.id, folder: null, groups: [], people: [] });
+  await library.applyAccess(library.previewAccess(policy));
+  assert.ok(!files.has("data/public/Photos/notes.txt"));
+  const [secret] = library.catalog.files;
+  assert.ok(secret.envelope && !secret.layout);
+  assert.equal(await (await library.download(secret, noop)).text(), await note.text());
+});
+
 test("a move keeps links valid and deleting the final file removes its route and page", async () => {
   const { library, client, files, root, photos, archives, paths, calls } = await fixture();
   await library.upload(note, null, noop, { folder: photos });
@@ -157,7 +278,7 @@ test("a move keeps links valid and deleting the final file removes its route and
   assert.deepEqual(visitor.library.catalog.files, []);
   assert.deepEqual(await visitor.library.findFile(photo.id), moved);
   await library.save({ ...library.catalog, files: [] }, moved);
-  assert.deepEqual([...files.keys()], [catalogPath]);
+  assert.deepEqual([...files.keys()].filter(path => !disk.validPath(path, true)), [catalogPath]);
   assert.deepEqual(root.files_optional, {});
   await visitor.library.refresh();
   assert.equal(await visitor.library.findFile(photo.id), undefined);
@@ -170,7 +291,7 @@ test("a new revision drops old rows even when its folder or lookup fails verific
   const [photo] = library.catalog.files;
   const visitor = await client();
   await visitor.library.findFile(photo.id);
-  await library.upload(note, null, noop, { folder: photos });
+  await library.upload(new File(["another note"], "other.txt"), null, noop, { folder: photos });
   await visitor.library.refresh();
   for (const path of [lookup(photo.id), publicPage(photos)]) {
     const original = files.get(path);

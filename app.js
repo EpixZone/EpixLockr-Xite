@@ -1545,7 +1545,7 @@
     const picker = isPublic ? null : grantPicker(policy, { folder, groups: [], people: [] }, "upload");
     const folders = isPublic ? lockr.catalog.folders : policy.folders;
     const name = folders.find(item => item.id === folder).name;
-    const note = isPublic ? "Anyone can download this file and see its original name." :
+    const note = isPublic ? "Anyone can see the name and download this file. Use a unique name in this folder. Public media, documents and archives appear under data/public on disk." :
       "File size, sender and recipient count are public.";
     const fields = [file.content, node("small", note)];
     if (picker) fields.push(picker.content);
@@ -1614,6 +1614,47 @@
     return actions;
   }
 
+  function coverageRow({ peer, coverage }, label) {
+    const row = group("peer-row");
+    const title = node("strong", label);
+    if (coverage) {
+      const { have, percent, age, map } = coverage;
+      const strip = group("peer-map");
+      strip.setAttribute("aria-hidden", "true");
+      for (const cell of map) strip.append(node("i", null, cell === "." ? "" : cell));
+      row.append(group("peer-summary", title, node("small", percent + "% · " + size(have) + " · " + age + "s ago")), strip);
+    } else row.append(group("peer-summary", title, node("small", "Coverage unknown")));
+    return row;
+  }
+
+  function peerPanel(lockr, entry) {
+    const panel = node("details", null, "peer-panel");
+    const rows = group("peer-list");
+    panel.append(node("summary", "Peer availability"), rows);
+    const names = new Map();
+    let generation = 0;
+    const active = id => id === generation && panel.isConnected && panel.open;
+    async function poll(id) {
+      if (!active(id)) return;
+      try {
+        const reports = await lockr.peerReports(entry);
+        if (!active(id)) return;
+        const items = reports.map(report => {
+          if (!names.has(report.peer)) names.set(report.peer, "Peer " + (names.size + 1));
+          return coverageRow(report, names.get(report.peer));
+        });
+        const help = items.length ? "Reported parts from start to end. Dark green is complete, light green is partial and gray is missing." :
+          "No recent reports. Start a preview or download to check peers for this file.";
+        rows.replaceChildren(...items, node("small", help));
+      } catch {
+        if (active(id)) rows.replaceChildren(node("small", "Peer reports unavailable."));
+      }
+      if (active(id)) setTimeout(() => poll(id), 2500);
+    }
+    panel.addEventListener("toggle", () => poll(++generation));
+    return panel;
+  }
+
   function viewFile(lockr, entry, details) {
     const title = details.name;
     const content = group("preview");
@@ -1636,7 +1677,7 @@
         if (entry.envelope) rememberName(entry, details);
         close();
         return select("folder", details.path.at(-1).id, entry.envelope ? "encrypted" : "public");
-      }, "plain", "folder")] : []), content, actions);
+      }, "plain", "folder")] : []), content, actions, ...(entry.layout === 3 ? [peerPanel(lockr, entry)] : []));
     if (!entry.envelope && lockr.catalog.comments) showComments(lockr, entry);
   }
 

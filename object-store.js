@@ -1,0 +1,189 @@
+"use strict";
+
+// The signed catalog supplies IDs and labels only. Derive portable paths from
+// the validated folder tree, never from a path supplied by a post or peer.
+const ObjectStore = (() => {
+  const cipher = typeof FileCrypto !== "undefined" ? FileCrypto : require("./vendor/crypto.js");
+  const encoder = new TextEncoder();
+  const limit = 8 * 1024 * 1024;
+  const root = "content.json";
+  const base = "data/public/";
+  const staging = /^data\/staging\/[0-9a-f]{32}\/[0-9]{1,3}\.bin$/;
+  const passive = /\.(png|jpe?g|webp|avif|gif|bmp|tiff?|ico|heic|heif|mp3|m4a|aac|ogg|oga|opus|wav|flac|webm|mp4|m4v|mov|ogv|mkv|avi|pdf|zip|7z|tar|gz|bz2|xz|rar|txt|md|csv|tsv|bin)$/i;
+  const optional = "^[^/]+$";
+  const ignore = "^data/staging/.*$";
+  const hash = /^[a-f0-9]{64}$/;
+  const key = name => name.normalize("NFC").toLowerCase();
+
+  function check(ok, message = "Check the signed folder listings before editing this Lockr.") {
+    if (!ok) throw new Error(message);
+  }
+
+  function validName(name) {
+    return typeof name === "string" && name && name === name.trim() && !name.startsWith(".") &&
+      !/[. ]$|[\\/:*?"<>|\u0000-\u001f\u007f-\u009f\u061c\u200c-\u200f\u2028-\u202e\u2066-\u206f\ufeff\ud800-\udfff]/u.test(name) &&
+      !/^(con|prn|aux|nul|conin\$|conout\$|git~1|com[1-9]|lpt[1-9])(\.|$)/i.test(name) && key(name) !== root &&
+      encoder.encode(name).length <= 255;
+  }
+
+  function validPath(path, page = false) {
+    if (typeof path !== "string" || !path.startsWith(base) || encoder.encode(path).length > 2048) return false;
+    const parts = path.slice(base.length).split("/");
+    const name = parts.pop();
+    return parts.length <= 8 && parts.every(validName) &&
+      (page ? name === root : validName(name) && passive.test(name));
+  }
+
+  function path(tree, entry) {
+    const names = tree.path(entry.folder).map(folder => folder.name);
+    const result = base + [...names, entry.name].join("/");
+    check(!entry.envelope && validPath(result), "Choose a supported file with a portable file and folder name.");
+    return result;
+  }
+
+  function paths(catalog, tree) {
+    const locations = new Map(), used = new Set();
+    for (const folder of catalog.folders || []) {
+      used.add(key(base + tree.path(folder.id).map(part => part.name).join("/")));
+    }
+    for (const file of catalog.files) {
+      if (file.layout !== 3) continue;
+      const destination = path(tree, file);
+      const token = key(destination);
+      check(!used.has(token), "A file or folder already uses that name. Rename it or choose a different folder.");
+      used.add(token);
+      locations.set(file.id, destination);
+    }
+    return locations;
+  }
+
+  function pageFor(file) {
+    check(validPath(file));
+    return file.slice(0, file.lastIndexOf("/") + 1) + root;
+  }
+
+  function encoded(value) {
+    const bytes = encoder.encode(JSON.stringify(value));
+    check(bytes.length <= limit, "The signed folder directory is full.");
+    let text = "";
+    for (let i = 0; i < bytes.length; i += 8192) text += String.fromCodePoint(...bytes.subarray(i, i + 8192));
+    return btoa(text);
+  }
+
+  function draft(address, inner_path) {
+    check(validPath(inner_path, true));
+    return encoded({ address, inner_path, optional, files: {}, files_optional: {} });
+  }
+
+  function grant(site) {
+    const rules = { signers_required: 1, includes_allowed: false, files_allowed: "^$",
+      files_allowed_optional: optional, optional_page: true };
+    if (site.epix_publisher) rules.hybrid_owner = true;
+    return rules;
+  }
+
+  // Whitelist the exact changes allowed to a managed clone's root.
+  function edit(site, additions, pins) {
+    const includes = { ...site.includes };
+    for (const name of additions) {
+      check(validPath(name, true) && !Object.hasOwn(includes, name));
+      includes[name] = grant(site);
+    }
+    for (const [name, digest] of pins) {
+      check(validPath(name, true) && includes[name]?.optional_page && hash.test(digest));
+      includes[name] = { ...includes[name], page_sha512: digest };
+    }
+    const after = { ...site, includes };
+    if (!site.ignore?.includes(ignore)) after.ignore = site.ignore ? ignore + "|(?:" + site.ignore + ")" : ignore;
+    return encoded(after);
+  }
+
+  function checkEdit(address, original, payload) {
+    const site = JSON.parse(original);
+    const next = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(
+      Uint8Array.from(atob(payload), c => c.charCodeAt(0))));
+    const additions = [], pins = [];
+    for (const [name, rules] of Object.entries(next.includes)) {
+      const prior = site.includes?.[name];
+      if (!prior) additions.push(name);
+      if (rules.page_sha512 !== prior?.page_sha512) pins.push([name, rules.page_sha512]);
+    }
+    check(site.address === address && edit(site, additions, pins) === payload);
+  }
+
+  async function sign(cmd, inner_path) {
+    const signed = await cmd("siteSign", { inner_path, privatekey: "stored", keep_missing: true });
+    check(signed === "ok", "Signing failed. Check the drafts in your Lockr.");
+  }
+
+  async function readRoot(cmd, address) {
+    const site = JSON.parse(await cmd("fileGet", [root, false]));
+    check(site.address === address && !site.lockr_manager);
+    return site;
+  }
+
+  // Register only occupied folders. Every page is a direct owner include,
+  // even for nested folders. Its authority never extends to a subfolder.
+  async function prepare(cmd, address, destinations) {
+    const pages = new Set(destinations.map(pageFor));
+    if (!pages.size) return;
+    const site = await readRoot(cmd, address);
+    const fresh = [];
+    for (const name of pages) {
+      const rules = site.includes?.[name];
+      const raw = await cmd("fileGet", { inner_path: name, required: false, max_bytes: limit });
+      if (rules) {
+        check(Object.entries(grant(site)).every(([k, v]) => rules[k] === v));
+        check(raw && JSON.parse(raw).optional === optional);
+        if (rules.page_sha512) check(cipher.sha512(encoder.encode(raw)) === rules.page_sha512);
+      } else {
+        check(!raw, "A local folder draft already exists. Check it before continuing.");
+        fresh.push(name);
+      }
+    }
+    if (!fresh.length) return;
+    const payload = edit(site, fresh, []);
+    check(await cmd("fileWrite", [root, payload]) === "ok");
+    await sign(cmd, root);
+    for (const name of fresh) {
+      check(await cmd("fileWrite", [name, draft(address, name)]) === "ok");
+      await sign(cmd, name);
+    }
+  }
+
+  async function seal(cmd, address, files) {
+    const pages = new Set(files.map(pageFor));
+    if (!pages.size) return;
+    const pins = [];
+    for (const name of pages) {
+      await sign(cmd, name);
+      const raw = await cmd("fileGet", { inner_path: name, required: false, max_bytes: limit });
+      check(raw && encoder.encode(raw).length <= limit);
+      pins.push([name, cipher.sha512(encoder.encode(raw))]);
+    }
+    const site = await readRoot(cmd, address);
+    check(await cmd("fileWrite", [root, edit(site, [], pins)]) === "ok");
+    // Publishing the pinned root advertises all changed pages. Readers
+    // request just the page governing the file they actually open.
+  }
+
+  async function join(cmd, destination, parts, size, sha512) {
+    const params = { inner_path: destination, parts, size };
+    if (sha512) params.sha512 = sha512;
+    const result = await cmd("fileJoin", params);
+    check(result?.size === size && hash.test(result.sha512) && (!sha512 || result.sha512 === sha512),
+      "Could not assemble the public file.");
+    return result.sha512;
+  }
+
+  async function open(cmd, file, entry) {
+    check(await cmd("fileNeed", { inner_path: pageFor(file) }) === "ok", "Waiting for the signed folder listing.");
+    const info = await cmd("optionalFileInfo", { inner_path: file });
+    check(info?.sha512 === entry.sha512 && info.size === entry.size, "The file changed. Refresh before continuing.");
+  }
+
+  const supportsName = name => passive.test(name);
+  return { validName, supportsName, validPath, paths, path, pageFor, prepare, seal, sign, join, open, staging, draft, checkEdit };
+})();
+
+if (typeof module !== "undefined") module.exports = ObjectStore;

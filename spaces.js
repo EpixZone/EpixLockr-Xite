@@ -7,6 +7,7 @@ const Spaces = (() => {
   const cipher = typeof FileCrypto !== "undefined" ? FileCrypto : require("./vendor/crypto.js");
   const acl = typeof Access !== "undefined" ? Access : require("./access.js");
   const storage = typeof FolderStore !== "undefined" ? FolderStore : require("./folder-store.js");
+  const objects = typeof ObjectStore !== "undefined" ? ObjectStore : require("./object-store.js");
   const PERSONAL = "EpixLockr";
   const DIRECTORY = "EpixLockrIndex";
   const INDEX_LIMIT = 256 * 1024;
@@ -55,6 +56,9 @@ const Spaces = (() => {
     const chunk = typeof path === "string" && (CHUNK.test(path) || storage.indexFile.test(path));
     const catalog = path === "data/catalog.json";
     const root = path === "content.json";
+    const page = objects.validPath(path, true);
+    const named = objects.validPath(path);
+    const staged = objects.staging.test(path);
     const user = typeof path === "string" && USER_FILE.exec(path);
     const data = user?.[2] === "data";
     const manifest = user?.[2] === "content";
@@ -62,13 +66,16 @@ const Spaces = (() => {
     const allowed = {
       dirList: path === "data/users" && params.stats === true,
       fileRules: manifest,
-      fileGet: root || catalog || chunk || ((data || manifest) && params.required === false),
-      fileNeed: chunk,
-      optionalFileInfo: chunk,
-      fileWrite: catalog || chunk || (data && self),
+      fileGet: root || catalog || chunk || ((page || data || manifest) && params.required === false),
+      fileNeed: chunk || page || named,
+      fileReadRange: named,
+      fileTransferStats: named,
+      fileJoin: named && Array.isArray(params.parts) && params.parts.every(p => objects.staging.test(p) || objects.validPath(p)),
+      optionalFileInfo: chunk || named,
+      fileWrite: catalog || chunk || staged || (page && params[1] === objects.draft(address, path)) || (data && self),
       fileWriteSign: data && self && params.privatekey == null && typeof params.expected_base64 === "string",
-      fileDelete: chunk,
-      siteSign: (root && params.privatekey === "stored" && params.keep_missing === true) ||
+      fileDelete: chunk || staged || named,
+      siteSign: ((root || page) && params.privatekey === "stored" && params.keep_missing === true) ||
         (manifest && self && params.privatekey == null),
       sitePublish: (root || (manifest && self)) && params.sign === false,
     };
@@ -187,6 +194,11 @@ const Spaces = (() => {
           return { ...current, managedLockr: true };
         }
         check(current, "Open your Lockr first.");
+        if (command === "fileWrite" && params[0] === "content.json") {
+          const root = mergedPath(PERSONAL, address, "content.json");
+          objects.checkEdit(address, await this.call("fileGet", [root, false]), params[1]);
+          return this.call(command, [root, params[1]]);
+        }
         const key = SETTING + "-" + current.auth_address;
         switch (command) {
           case "optionalHelpAll":

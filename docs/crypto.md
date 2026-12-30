@@ -9,7 +9,7 @@ xID wrapping locally. The Xite never needs the signing private key.
 
 | Identity | Role |
 | --- | --- |
-| Personal Lockr address | Identifies the Xite whose owner signs the root manifest covering the catalog and optional file chunks. |
+| Personal Lockr address | Identifies the Xite whose owner signs the catalog, optional chunks and digests of signed public folder pages. |
 | Linked xID identity | Signs comments and public file keys. Its 43-character address identifies each reader in the access policy and key wrapping. |
 
 EpixNet signs the user manifest in `data/users/<name>.epix/`. Each
