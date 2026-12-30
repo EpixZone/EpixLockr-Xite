@@ -287,6 +287,13 @@ const Files = (() => {
     return { required: full || catalog.requireCommentApproval !== false, full };
   }
 
+  function publicComment(text, address, publicFiles) {
+    let comment;
+    try { comment = JSON.parse(text); } catch { return null; }
+    if (comment?.hub !== address || !publicFiles.has(comment.file) || !validLabel(comment.text, 500)) return null;
+    return comment;
+  }
+
   function commentsFor(lockr, messages) {
     const { comments, blocked, dismissed, approved, files } = lockr.catalog;
     const { required } = commentReview(lockr.catalog);
@@ -300,9 +307,8 @@ const Files = (() => {
       const digest = cipher.digest(JSON.stringify([lockr.address, post.author, post.id, post.room,
         post.display_name, post.sent_at, post.text]));
       if (dismissed.includes(digest)) continue;
-      let comment;
-      try { comment = JSON.parse(post.text); } catch { continue; }
-      if (comment?.hub !== lockr.address || !publicFiles.has(comment.file) || !validLabel(comment.text, 500)) continue;
+      const comment = publicComment(post.text, lockr.address, publicFiles);
+      if (!comment) continue;
       const item = { ...post, display_name: accountLabel(post.display_name, lockr.identities?.get(post.author)), digest,
         text: comment.text, file: comment.file };
       if (required && !approved.includes(digest)) {
