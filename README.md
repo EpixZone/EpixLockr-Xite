@@ -485,6 +485,17 @@ space for the replacements. File links stay the same. Changes take effect
 for peers when they sync the updated catalog. Anyone with earlier versions,
 keys or downloaded copies may retain access to those versions.
 
+When EpixNet reports a signed update, Lockr holds encrypted range reads
+while it verifies the current file entry. If a reader loses access, the
+preview closes and shows **Access revoked**. If the reader still has
+access but the file was re-encrypted, **File changed** prompts them to
+reopen it. Unrelated changes leave playback running.
+
+Re-encryption and delivery take time. A reader can still receive data
+until the update reaches their node. A peer with a previous copy can
+continue to share that ciphertext. This check protects playback in an
+updated Lockr and cannot recall a key or an older copy.
+
 For a file created with the original v1 encryption format, choose everyone
 who should still have access on the first edit. The original format did
 not record a reader list. The xite re-encrypts that file once to migrate it.

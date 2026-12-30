@@ -109,6 +109,7 @@ async function fixture(resumable = false) {
       published.set(name, child);
       return "ok";
     }
+    root.modified = (root.modified ?? 0) + 1;
     root.files_optional = {};
     for (const [path, bytes] of files) {
       if (path.startsWith("data/public/") || path.startsWith("data/staging/")) continue;
@@ -137,7 +138,10 @@ async function fixture(resumable = false) {
           assert.ok(resumable && own && published.has(disk.pageFor(path)));
           return uploads.request(args);
         }
-        case "siteInfo": return structuredClone(site);
+        case "siteInfo": return structuredClone({ ...site, content: { address, modified: root.modified } });
+        case "manifestGetVerified":
+          assert.deepEqual(args, { inner_path: "content.json", max_bytes: 8 * 1024 * 1024 });
+          return JSON.stringify(root);
         case "userGetSettings": return {};
         case "fileNeed": return files.has(path) ? "ok" : null;
         case "fileGet":
@@ -547,7 +551,7 @@ function guestNode(read) {
   async function cmd(command, params) {
     requests.push([command, params]);
     if (command === "siteInfo") return { address, content: { address }, settings: { own: false } };
-    assert.ok(["fileNeed", "fileGet", "optionalFileInfo", "fileReadRange"].includes(command), command);
+    assert.ok(["fileNeed", "fileGet", "manifestGetVerified", "optionalFileInfo", "fileReadRange"].includes(command), command);
     return read(command, params);
   }
   const paths = command => requests.filter(([name]) => name === command)
@@ -556,7 +560,7 @@ function guestNode(read) {
 }
 
 async function passwordFixture(target) {
-  const { library, client, calls, files } = await fixture();
+  const { library, client, calls, files, root } = await fixture();
   const alice = (await client()).library;
   await announceKeys(alice, library);
   const shared = folder("Projects");
@@ -575,7 +579,7 @@ async function passwordFixture(target) {
   assert.ok(!link.includes(password));
   assert.deepEqual(files, before);
   assert.ok(!calls.some(({ cmd }) => ["fileWrite", "fileDelete", "siteSign", "sitePublish"].includes(cmd)));
-  return { library, alice, shared, original, neighbor, file, share, password, node: guestNode(library.cmd) };
+  return { library, alice, shared, original, neighbor, file, share, password, root, node: guestNode(library.cmd) };
 }
 
 test("a password guest reads one indexed file without an xID or a full-file preview download", async () => {
@@ -777,6 +781,208 @@ test("an encrypted object keeps its public link on grants and rotates the full o
   assert.ok(preview.signal.aborted);
   assert.throws(() => alice.openReader(rotated), /not shared|changed/);
   assert.throws(() => alice.details(rotated), /not shared/);
+});
+
+function notifyReader(library, root) {
+  library.siteChanged({ address, event: ["updated", true], content: { address, modified: root.modified } });
+}
+
+// Let an actual response reach the reader only when the test releases it.
+function holdReply(library, command, failure) {
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const call = library.cmd;
+  library.cmd = async (name, params) => {
+    const value = await call(name, params);
+    if (command === name) {
+      started.resolve();
+      await release.promise;
+      if (failure) throw failure;
+    }
+    return value;
+  };
+  return { started: started.promise, release: release.resolve };
+}
+
+async function activeVideo() {
+  const env = await fixture(true);
+  const { library, client } = env;
+  const alice = await client();
+  const bob = await client(secondReader);
+  await announceKeys(alice.library, bob.library, library);
+  const folder = await privateFolder(library, [reader]);
+  await library.upload(virtualVideo(1), [], noop, { folder });
+  await alice.library.refresh();
+  const item = await alice.library.findFile(library.catalog.files[0].id);
+  const { MediaTransfer } = require("../vendor/epix-playback.js");
+  const stream = alice.library.openReader(item, MediaTransfer);
+  assert.deepEqual(await stream.read(0, 1), Uint8Array.of(3));
+  alice.calls.length = 0;
+  async function setReaders(people) {
+    const policy = library.policy();
+    policy.folders[0].people = people;
+    await library.applyAccess(library.previewAccess(policy));
+  }
+  return { ...env, alice, bob, stream, item, setReaders };
+}
+
+function checkClosed(stream, name, message) {
+  assert.equal(stream.signal.aborted, true);
+  assert.equal(stream.signal.reason.name, name);
+  assert.equal(stream.signal.reason.message, message);
+}
+
+test("a signed revocation gates cached and queued reads even when the original object is still available", async () => {
+  const { alice, files, item, root, setReaders, stream } = await activeVideo();
+  const path = disk.path(alice.library.publicFolders(), item);
+  const original = files.get(path);
+  await setReaders([]);
+  // Keep a previously downloaded copy at the reader. Losing access must
+  // depend on the current signed grant, not on the old path disappearing.
+  files.set(path, original);
+  const check = holdReply(alice.library, "manifestGetVerified");
+  notifyReader(alice.library, root);
+  const reads = [stream.read(0, 1), stream.read(mib, mib + 1)];
+  let settled = 0;
+  for (const read of reads) read.then(() => settled++, () => settled++);
+  await check.started;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(settled, 0);
+  assert.deepEqual(alice.paths("fileReadRange"), []);
+  check.release();
+  for (const read of reads) await assert.rejects(read);
+  checkClosed(stream, "NotAllowedError", "Access revoked");
+  assert.equal(stream.transfer.delivered, 1);
+  assert.ok(alice.paths("fileGet").includes(lookup(item.id)));
+  await assert.rejects(async () => alice.library.openReader(item).read(0, 1));
+  assert.deepEqual(alice.paths("fileReadRange"), []);
+});
+
+test("an encrypted read already in flight cannot return its bytes after the signed grant is removed", async () => {
+  const { alice, root, setReaders, stream } = await activeVideo();
+  const response = holdReply(alice.library, "fileReadRange");
+  const read = stream.read(mib, mib + 1);
+  const blocked = assert.rejects(read);
+  await response.started;
+  await setReaders([]);
+  notifyReader(alice.library, root);
+  response.release();
+  await blocked;
+  checkClosed(stream, "NotAllowedError", "Access revoked");
+});
+
+test("a missing range cannot mask a pending revocation on a Lockr opened by alias", async () => {
+  const { alice, root, setReaders, stream } = await activeVideo();
+  const response = holdReply(alice.library, "fileReadRange", new Error("Range unavailable"));
+  const blocked = assert.rejects(stream.read(mib, mib + 1), /Access revoked/);
+  await response.started;
+  await setReaders([]);
+  const check = holdReply(alice.library, "manifestGetVerified");
+  alice.library.siteChanged({ address: "alias.epix", event: ["updated", true],
+    content: { address, modified: root.modified } });
+  await check.started;
+  response.release();
+  await new Promise(resolve => setImmediate(resolve));
+  check.release();
+  await blocked;
+  checkClosed(stream, "NotAllowedError", "Access revoked");
+});
+
+test("idle sync checks and repeated progress for the same revision do not fetch folder indexes", async () => {
+  const { alice, root, library, stream, photos } = await activeVideo();
+  const idle = { address, event: ["updated", true], update_applied: false };
+  alice.library.siteChanged({ ...idle, content: { modified: root.modified } });
+  assert.deepEqual(await stream.read(0, 1), Uint8Array.of(3));
+  assert.deepEqual(alice.paths("manifestGetVerified"), []);
+  await library.upload(note, null, noop, { folder: photos });
+  const content = { modified: root.modified };
+  alice.library.siteChanged({ address, content });
+  assert.deepEqual(await stream.read(0, 1), Uint8Array.of(3));
+  assert.equal(alice.paths("manifestGetVerified").length, 1);
+  alice.calls.length = 0;
+  alice.library.siteChanged({ address, content });
+  alice.library.siteChanged({ ...idle, content });
+  assert.deepEqual(await stream.read(0, 1), Uint8Array.of(3));
+  assert.deepEqual(alice.paths("fileNeed"), []);
+  stream.close();
+});
+
+test("a newer signed change supersedes a pending access check before releasing cached bytes", async () => {
+  const { alice, library, photos, root, setReaders, stream } = await activeVideo();
+  await library.upload(note, null, noop, { folder: photos });
+  const first = holdReply(alice.library, "manifestGetVerified");
+  notifyReader(alice.library, root);
+  await first.started;
+  const blocked = assert.rejects(stream.read(0, 1));
+  await setReaders([]);
+  notifyReader(alice.library, root);
+  first.release();
+  await blocked;
+  checkClosed(stream, "NotAllowedError", "Access revoked");
+  assert.ok(alice.paths("manifestGetVerified").length >= 2);
+  assert.deepEqual(alice.paths("fileReadRange"), []);
+});
+
+test("a stale file dialog checks access on reopen even if there was no reader at update time", async () => {
+  const { alice, item, root, setReaders, stream } = await activeVideo();
+  stream.close();
+  await setReaders([]);
+  notifyReader(alice.library, root);
+  await assert.rejects(async () => alice.library.openReader(item).read(0, 1), /Access revoked/);
+  assert.deepEqual(alice.paths("fileReadRange"), []);
+});
+
+test("unrelated updates and grants keep playback running, rotation distinguishes retained and revoked readers", async () => {
+  const { alice, bob, item, library, photos, root, setReaders, stream } = await activeVideo();
+  const catalog = alice.library.catalog;
+  const otherAddress = require("./lockrs.cjs").hybrid;
+  alice.library.siteChanged({ address: otherAddress, event: ["updated", true] });
+  assert.deepEqual(await stream.read(0, 1), Uint8Array.of(3));
+  assert.deepEqual(alice.paths("manifestGetVerified"), []);
+
+  await library.upload(note, null, noop, { folder: photos });
+  notifyReader(alice.library, root);
+  assert.deepEqual(await stream.read(0, 1), Uint8Array.of(3));
+  assert.equal(stream.signal.aborted, false);
+  assert.equal(alice.library.catalog, catalog);
+  assert.ok(!alice.paths("fileGet").includes(publicPage(photos)));
+
+  await setReaders([reader, secondReader]);
+  notifyReader(alice.library, root);
+  assert.deepEqual(await stream.read(mib, mib + 1), Uint8Array.of(4));
+  assert.equal(stream.signal.aborted, false);
+  await bob.library.refresh();
+  const other = bob.library.openReader(await bob.library.findFile(item.id));
+  assert.deepEqual(await other.read(0, 1), Uint8Array.of(3));
+  await setReaders([reader]);
+  notifyReader(alice.library, root);
+  notifyReader(bob.library, root);
+  await assert.rejects(stream.read(0, 1));
+  await assert.rejects(other.read(0, 1));
+  checkClosed(stream, "InvalidStateError", "File changed");
+  checkClosed(other, "NotAllowedError", "Access revoked");
+  await alice.library.refresh();
+  const fresh = alice.library.openReader(await alice.library.findFile(item.id));
+  assert.deepEqual(await fresh.read(0, 1), Uint8Array.of(3));
+  fresh.close();
+});
+
+test("an unlocked password reader survives unrelated edits and stops on a signed link reset", async () => {
+  const { node, library, original, file, share, password, root } = await passwordFixture(note);
+  const { visitor, entry } = await Library.passwordGuest(node.cmd, file);
+  await visitor.unlockPasswordFile(share, password);
+  const stream = visitor.openReader(entry);
+  const first = await stream.read(0, 1);
+  await library.save({ ...library.catalog, comments: !library.catalog.comments });
+  notifyReader(visitor, root);
+  assert.deepEqual(await stream.read(0, 1), first);
+  await library.applyAccess(library.previewLinkReset(original));
+  notifyReader(visitor, root);
+  await assert.rejects(stream.read(0, 1));
+  checkClosed(stream, "NotAllowedError", "Access revoked");
+  await assert.rejects(async () => visitor.openReader(entry).read(0, 1));
+  assert.ok(!JSON.stringify(node.requests).includes(password));
+  assert.ok(!JSON.stringify(node.requests).includes(share));
 });
 
 test("a lost installation reply resumes the completed upload without retransmitting bytes", async () => {

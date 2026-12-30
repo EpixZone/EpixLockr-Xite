@@ -430,8 +430,42 @@ const Files = (() => {
     return index;
   }
 
+  // Hold cached reads and new node requests while checking signed updates.
+  // Coalesce bursts, but never allow a late reply to override a newer change.
+  function accessWatch(signal, verify, close) {
+    let pending, changed;
+    const stopped = new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+    async function review() {
+      do {
+        changed = false;
+        let reason;
+        try {
+          reason = await verify();
+        } catch {
+          reason = new DOMException("Could not verify access. Refresh this Lockr.", "NetworkError");
+        }
+        if (signal.aborted) return;
+        if (reason && !changed) close(reason);
+      } while (changed && !signal.aborted);
+      pending = null;
+    }
+    function update() {
+      changed = true;
+      pending ??= review();
+    }
+    async function ready() {
+      while (pending && !signal.aborted) await Promise.race([pending, stopped]);
+      signal.throwIfAborted();
+    }
+    return { update, ready };
+  }
+
   class Library {
     #readers = new Set();
+    #watches = new Set();
+    #updated = false;
+    #lastNotice = 0;
+    #retired = new WeakMap();
     #openedPages = new Map();
     #folderCache = new WeakMap();
 
@@ -560,6 +594,7 @@ const Files = (() => {
         this.catalog = validateCatalog(catalog, canonical);
         this.store = store;
         this.loadedAsOwner = this.own;
+        this.#updated = false;
         this.raw = raw;
         this.#folders = [];
         this.#closeReaders();
@@ -666,13 +701,15 @@ const Files = (() => {
       reader.folders = folders;
     }
 
-    async readCatalog(snapshot) {
+    async readCatalog(snapshot, verified = false) {
       // fileNeed verifies local bytes or fetches the signed version. Never
       // replace an owner's draft by fetching over it.
       if (!this.own && !this.site?.settings?.own) {
         check(await this.cmd("fileNeed", [CATALOG]) === "ok", "Waiting for this Lockr.");
       }
-      const manifest = await this.cmd("fileGet", ["content.json", false]);
+      const manifest = verified
+        ? await this.cmd("manifestGetVerified", { inner_path: "content.json", max_bytes: CATALOG_LIMIT })
+        : await this.cmd("fileGet", ["content.json", false]);
       const root = JSON.parse(manifest);
       if (snapshot) snapshot.manifestBytes = encoder.encode(manifest).length;
       const declared = root?.files?.[CATALOG];
@@ -684,6 +721,60 @@ const Files = (() => {
         "Catalog differs from the manifest. Check unsigned changes or refresh after syncing.");
       if (snapshot) snapshot.chunks = root.files_optional || {};
       return raw;
+    }
+
+    // Notifications are hints, including when they describe a child manifest.
+    // A visitor can also have a stale file dialog with no reader open yet.
+    siteChanged(info) {
+      if (this.own || (info?.content?.address || info?.address) !== this.address) return;
+      const [event, path] = Array.isArray(info.event) ? info.event : [];
+      const modified = info.content?.modified;
+      const newer = Number.isFinite(modified) && modified > this.#lastNotice &&
+        modified > (this.site?.content?.modified ?? 0);
+      const update = event === "updated" && info.update_applied !== false;
+      if (!newer && !update && event !== "site_changed" &&
+          !(event === "file_done" && path === "content.json")) return;
+      if (newer) this.#lastNotice = modified;
+      this.#updated = true;
+      for (const watch of this.#watches) watch.update();
+    }
+
+    // Inspect just the signed lookup and folder page. A full refresh here
+    // would also close unrelated streams and discard the current folder.
+    async #currentFile(id) {
+      const snapshot = {};
+      const raw = await this.readCatalog(snapshot, true);
+      const directory = parseCatalog(raw, this.address);
+      if (!directory.indexed) return directory.files.find(file => file.id === id);
+      const store = new storage.Store(this.cmd, directory, snapshot.chunks);
+      const token = await store.locate(id);
+      if (!token) return;
+      const files = await store.load(token);
+      validateCatalog({ ...directory, files }, this.address);
+      return files.find(file => file.id === id);
+    }
+
+    async #checkAccess(entry, signal) {
+      const current = await this.#currentFile(entry.id);
+      signal.throwIfAborted();
+      if (!current) return new DOMException("File removed", "NotFoundError");
+      const replaced = (current.object ?? current.id) !== (entry.object ?? entry.id) ||
+        current.sha512 !== entry.sha512 || current.layout !== entry.layout || current.size !== entry.size;
+      const changed = new DOMException("File changed", "InvalidStateError");
+      if (!current.envelope) return changed;
+      if (!replaced && JSON.stringify(current.envelope) === JSON.stringify(entry.envelope)) return;
+      // Removing someone else rotates the file for all remaining readers.
+      // Only report revocation if this reader lost access to the new version.
+      const revoked = new DOMException("Access revoked", "NotAllowedError");
+      if (this.#guestEntry) return replaced ? revoked : undefined;
+      await this.prepareKeys([current]);
+      signal.throwIfAborted();
+      let key;
+      try { key = this.fileKey(current); }
+      catch { return revoked; }
+      try { this.metadata(current, key); }
+      finally { key.fill(0); }
+      if (replaced) return changed;
     }
 
     async clone() {
@@ -1885,10 +1976,10 @@ const Files = (() => {
 
     async publicRange(entry, offset, length, active, transfer) {
       const inner_path = await this.openPublic(entry, transfer);
-      active();
+      await active();
       transfer?.begin(0, offset);
       const raw = await this.cmd("fileReadRange", { inner_path, offset, length, sha512: entry.sha512, mirror: true });
-      active();
+      await active();
       check(typeof raw === "string", "File range unavailable.");
       const bytes = decode(raw);
       check(bytes.length === length, "Incomplete public file range.");
@@ -1913,13 +2004,13 @@ const Files = (() => {
       const inner_path = chunkPath(entry.object ?? entry.id, index);
       const limit = length + (entry.envelope ? cipher.OVERHEAD : 0);
       const info = declarations ? declarations[inner_path] : await this.cmd("optionalFileInfo", { inner_path });
-      active();
+      await active();
       check(info?.size === limit && matches(messageId, info.sha512), "Incorrect or missing chunk declaration.");
       const available = await this.cmd("fileNeed", { inner_path });
-      active();
+      await active();
       check(available === "ok", "File unavailable.");
       const raw = await this.cmd("fileGet", { inner_path, format: "base64", required: false });
-      active();
+      await active();
       const data = decode(raw);
       check(data.length === limit && cipher.sha512(data) === info.sha512, "Incomplete or changed chunk.");
       return data;
@@ -1941,6 +2032,7 @@ const Files = (() => {
     openReader(entry, Transfer) {
       const { catalog, activeAuthor, directoryKey } = this;
       check(catalog?.files.includes(entry), "This listing changed. Reopen the file.");
+      if (this.#retired.has(entry)) throw this.#retired.get(entry);
       if (this.#guestEntry) {
         const key = this.#guestKey;
         check(key && entry === this.#guestEntry, "Unlock this file with its password.");
@@ -1960,11 +2052,17 @@ const Files = (() => {
       const controller = new AbortController();
       const { signal } = controller;
       const cache = new Map();
-      const close = () => {
+      const watch = entry.envelope && !this.own
+        ? accessWatch(signal, () => this.#checkAccess(entry, signal), reason => {
+          if (reason.name !== "NetworkError") this.#retired.set(entry, reason);
+          close(reason);
+        }) : null;
+      const close = reason => {
+        this.#watches.delete(watch);
         this.#readers.delete(close);
         for (const bytes of cache.values()) bytes.fill(0);
         cache.clear();
-        controller.abort();
+        controller.abort(reason);
       };
       const active = () => {
         if (this.catalog !== catalog || !catalog.files.includes(entry) || !authorized()) close();
@@ -1973,9 +2071,17 @@ const Files = (() => {
       active();
       const transfer = Transfer && this.#mediaTransfer(entry, signal, Transfer);
       this.#readers.add(close);
+      if (watch) {
+        this.#watches.add(watch);
+        if (this.#updated) watch.update();
+      }
+      const ready = async () => {
+        if (watch) await watch.ready();
+        active();
+      };
 
       const part = async index => {
-        active();
+        await ready();
         let bytes = cache.get(index);
         if (bytes) {
           cache.delete(index);
@@ -1984,12 +2090,17 @@ const Files = (() => {
           // and check active() after each reply to prevent any follow-up work.
           if (!isObject(entry)) transfer?.begin(index);
           const data = await new Promise((resolve, reject) => {
-            const stop = () => reject(new DOMException("Preview closed", "AbortError"));
+            const stop = () => reject(signal.reason);
             signal.addEventListener("abort", stop, { once: true });
-            this.readChunk(entry, index, undefined, active, transfer).then(resolve, reject)
+            this.readChunk(entry, index, undefined, ready, transfer).then(resolve, reject)
               .finally(() => signal.removeEventListener("abort", stop));
+          }).catch(async error => {
+            // A retired object can disappear while its replacement grant
+            // is being checked. Let that result explain why playback ended.
+            await ready();
+            throw error;
           });
-          active();
+          await ready();
           if (cache.size === 2) {
             const oldest = cache.keys().next().value;
             cache.get(oldest).fill(0);
@@ -2012,16 +2123,16 @@ const Files = (() => {
       let pending = Promise.resolve();
       const read = (start, end) => {
         const result = pending.then(async () => {
-          active();
+          await ready();
           check(Number.isSafeInteger(start) && Number.isSafeInteger(end) && start >= 0 &&
             start < end && end <= size && end - start <= CHUNK, "Invalid file range.");
           transfer?.queue(start, end);
-          if (isObject(entry) && !entry.envelope) return this.publicRange(entry, start, end - start, active, transfer);
+          if (isObject(entry) && !entry.envelope) return this.publicRange(entry, start, end - start, ready, transfer);
           const index = Math.floor(start / CHUNK);
           const first = await part(index);
           const split = (index + 1) * CHUNK;
           const second = end > split ? await part(index + 1) : null;
-          active();
+          await ready();
           const bytes = new Uint8Array(end - start);
           bytes.set(first.subarray(start % CHUNK, end - index * CHUNK));
           if (second) bytes.set(second.subarray(0, end - split), split - start);
@@ -2029,8 +2140,8 @@ const Files = (() => {
         });
         pending = result.then(() => {}, () => {});
         if (!transfer) return result;
-        return result.then(bytes => {
-          active();
+        return result.then(async bytes => {
+          await ready();
           transfer.served(start, end);
           return bytes;
         });

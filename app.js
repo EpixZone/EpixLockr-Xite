@@ -381,9 +381,10 @@
       : "Download and help share all current and future files in this Lockr" + total;
   }
 
-  // Merger pages also receive updates for other Lockrs. Only copy sync data
-  // for the open one, leaving its catalog, identity and key access untouched.
+  // The manager also receives updates for other Lockrs. Each open
+  // library checks its own address before acting on an update.
   function syncChanged(info) {
+    (guest || library)?.siteChanged(info);
     if (exploring && indexChanged(info)) {
       invalidateIndex();
       clearTimeout(indexTimer);
@@ -2025,6 +2026,17 @@
     return view;
   }
 
+  function previewStopped(lockr, reason) {
+    if (!reason || reason.name === "AbortError") return;
+    const title = reason.name === "NetworkError" ? "Access check failed" : reason.message;
+    const message = reason.name === "NotAllowedError"
+      ? "This file is no longer shared with you."
+      : "Reopen the file to check the latest version.";
+    show(title, node("p", message, "note"), button("Close", close, "primary"));
+    if (lockr === guest) lockr.lock();
+    else if (lockr === library && !busy) void run(refresh);
+  }
+
   function fileActions(lockr, entry, details, content, thumbnail, peers) {
     const actions = group("actions");
     const action = { audio: "Play audio", video: "Play video", image: "View image", pdf: "Read PDF" }[fileCategory(details)];
@@ -2043,6 +2055,7 @@
         opened.addEventListener("abort", () => {
           toggle.textContent = action;
           if (peers) peers.hidden = false;
+          previewStopped(lockr, opened.reason);
         }, { once: true });
         return thumbnail.watch(opened);
       }, "primary");

@@ -100,6 +100,9 @@ function fixture(address = lockr, source = parent) {
       switch (cmd) {
         case "siteInfo": return structuredClone(site);
         case "siteClone": return { address: address === hybrid ? lockr : hybrid };
+        case "manifestGetVerified":
+          assert.deepEqual(args, { inner_path: "content.json", max_bytes: 8 * 1024 * 1024 });
+          return JSON.stringify(root);
         case "fileNeed": return files.has(path) ? "ok" : null;
         case "fileGet":
           if (path === "content.json") return JSON.stringify(root);
@@ -1398,7 +1401,7 @@ test("Manage Lockr separates comment visibility from approval and owners can hid
 
 function syncView(enabled, cmd) {
   return libraryView({
-    address: lockr, own: false, indexed: true, catalog: { files: [] }, refresh: noop, cmd,
+    address: lockr, own: false, indexed: true, catalog: { files: [] }, refresh: noop, siteChanged: noop, cmd,
     site: { address: lockr, settings: { serving: true, autodownloadoptional: enabled } }
   });
 }
@@ -1435,6 +1438,39 @@ test("declining EpixNet's sync prompt leaves on-demand downloads in place", asyn
   assert.equal(elements.sync["aria-pressed"], "false");
   assert.match(elements.notice.textContent, /Optional downloads were not changed/);
   await elements.refresh.onclick();
+});
+
+test("an active preview shows Access revoked only after its own signed update", async () => {
+  const { library, alice } = await sharingFixture();
+  const selected = library.contacts.find(item => item.author === reader);
+  await library.upload(video, [selected], noop);
+  let current;
+  const FilePreview = {
+    open(lockr, entry, details, container) {
+      container.replaceChildren({ tag: "video", children: [], removeAttribute: noop });
+      current = lockr.openReader(entry);
+      return current.signal;
+    },
+    close() { current?.close(); }
+  };
+  const location = { search: "?file=" + library.catalog.files[0].id };
+  const { buttons, elements, onSite } = await libraryView(alice, null, false, { FilePreview, location });
+  await buttons.get("Play video").onclick();
+  const policy = library.policy();
+  policy.files[0].people = [];
+  await library.applyAccess(library.previewAccess(policy));
+  onSite({ address: hybrid, event: ["updated", true] });
+  onSite({ address: lockr, event: ["file_done", "data/catalog.json"] });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(current.signal.aborted, false);
+  onSite({ address: lockr, event: ["updated", true] });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(current.signal.aborted, true);
+  assert.equal(elements["panel-title"].textContent, "Access revoked");
+  assert.ok(controls(elements["panel-body"]).some(item => item.textContent === "This file is no longer shared with you."));
+  assert.ok(!controls(elements["panel-body"]).includes(buttons.get("Download")));
+  await elements.close.onclick();
+  assert.equal(rowNames(elements.body).includes(video.name), false);
 });
 
 test("sync follows saved settings and progress only for the open Lockr", async () => {
