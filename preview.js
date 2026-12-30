@@ -61,12 +61,15 @@ const FilePreview = (() => {
         event.source !== navigator.serviceWorker.controller || event.source?.scriptURL !== script.href) return;
     const port = event.ports[0];
     if (!port) return;
-    const active = current;
+    const session = current;
+    const token = event.data.token;
+    const active = session?.token === token ? session : session?.alternates.get(token);
     let cancelled = false;
-    const closed = () => cancelled || current !== active;
+    const closed = () => cancelled || !active || current !== session || active.reader.signal.aborted ||
+      active.player.src !== active.src;
     port.onmessage = () => { cancelled = true; };
     try {
-      if (!active || event.data.token !== active.token) return port.postMessage(null);
+      if (closed()) return port.postMessage(null);
       const { reader, player, type } = active;
       const { range } = event.data;
       if (!range) return port.postMessage({ size: reader.size, type });
@@ -94,6 +97,55 @@ const FilePreview = (() => {
     current?.reader.close();
   }
 
+  // A variant gets its own capability, range reader and lifetime. Keep the
+  // original reader available for fallback, but only serve the selected URL.
+  function mediaSource(reader, type, player, fail) {
+    const token = Access.id();
+    const src = new URL(".epix-preview/" + token, location.href).href;
+    return { reader, type, player, token, src, fail };
+  }
+
+  async function alternate(lockr, session, file, signal, fail) {
+    signal.throwIfAborted();
+    await lockr.openPublic(file);
+    signal.throwIfAborted();
+    session.reader.signal.throwIfAborted();
+    const { type } = lockr.details(file);
+    const reader = lockr.openReader(file);
+    const source = mediaSource(reader, type, session.player, fail);
+    session.alternates.set(source.token, source);
+    signal.addEventListener("abort", reader.close, { once: true });
+    reader.signal.addEventListener("abort", () => {
+      session.alternates.delete(source.token);
+      signal.removeEventListener("abort", reader.close);
+    }, { once: true });
+    return { src: source.src, close: reader.close, entry: file };
+  }
+
+  function attachControls(lockr, entry, session, container) {
+    const { player, reader, fail } = session;
+    // A clone with an older viewer bundle can still use native playback.
+    if (typeof EpixPlayback === "undefined") return;
+    const controls = document.createElement("div");
+    controls.className = "playback-controls";
+    const notice = document.createElement("small");
+    notice.setAttribute("role", "status");
+    notice.hidden = true;
+    container.append(controls, notice);
+    const options = LockrPlayback.choices(lockr, entry, (file, signal, error) =>
+      alternate(lockr, session, file, signal, error));
+    const onSource = file => container.dispatchEvent(new CustomEvent("playbacksource", { detail: file.entry || entry }));
+    if (options.sources?.length) reader.signal.addEventListener("abort", () => onSource({}), { once: true });
+    const attached = EpixPlayback.attach({
+      ...options, player, signal: reader.signal, container: controls, onError: fail, onSource,
+      onStatus(message) {
+        notice.textContent = message;
+        notice.hidden = !message;
+      }
+    });
+    session.fail = attached.fail;
+  }
+
   function open(lockr, entry, details, container) {
     close();
     const reader = lockr.openReader(entry);
@@ -106,7 +158,7 @@ const FilePreview = (() => {
     info.setAttribute("role", "status");
     info.textContent = pdf ? "Opening the first page…" : "Opening preview…";
     container.replaceChildren(player, info);
-    const active = current = { reader, type, player, token: Access.id(), fail };
+    const active = current = { ...mediaSource(reader, type, player, fail), alternates: new Map() };
     function fail(error) {
       if (current !== active) return;
       close();
@@ -115,6 +167,7 @@ const FilePreview = (() => {
     }
     reader.signal.addEventListener("abort", () => {
       if (current === active) current = null;
+      for (const source of active.alternates.values()) source.reader.close();
       if (player instanceof HTMLMediaElement) {
         player.pause();
         player.removeAttribute("src");
@@ -130,12 +183,11 @@ const FilePreview = (() => {
     }
     controlPage().then(async () => {
       if (current !== active) return;
-      const url = new URL(".epix-preview/" + active.token, location.href);
       player.onerror = () => fail(new Error("Cannot preview this file. Check its format and that the chunks are available."));
       if (image) {
         player.alt = name;
         player.onload = () => info.remove();
-        player.src = url.href;
+        player.src = active.src;
         return;
       }
       player.controls = true;
@@ -145,12 +197,13 @@ const FilePreview = (() => {
       player.onwaiting = () => { info.textContent = "Buffering…"; };
       player.onplaying = () => { info.textContent = entry.envelope ? "Streaming encrypted media" : "Streaming"; };
       player.onpause = () => { info.textContent = player.ended ? "Playback finished" : "Paused"; };
-      player.src = url.href;
+      player.src = active.src;
+      attachControls(lockr, entry, active, container);
       try {
         await player.play();
       } catch (error) {
         if (error.name === "NotAllowedError") info.textContent = "Press play to start.";
-        else if (error.name !== "AbortError") throw error;
+        else if (error.name !== "AbortError") active.fail(error);
       }
     }).catch(fail);
     return reader.signal;

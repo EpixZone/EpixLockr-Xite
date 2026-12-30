@@ -97,7 +97,7 @@ test("only the pinned wrapper can enable the file picker", () => {
   assert.equal(session.cmd.bindFilePicker, undefined); // No MessageChannel.
 });
 
-function picker() {
+function picker(multiple = false) {
   const session = wrapper();
   const { frame, sent } = session;
   const events = [];
@@ -111,8 +111,8 @@ function picker() {
       fail: () => this.port1.onmessageerror()
     };
   };
-  session.receive(local, pickerOpen);
-  session.cmd.bindFilePicker(input, file => events.push(file), () => events.push("unavailable"));
+  session.receive(local, { ...pickerOpen, multipleFiles: true });
+  session.cmd.bindFilePicker(input, file => events.push(file), () => events.push("unavailable"), multiple);
   function click(isTrusted = true) {
     let prevented = false;
     input.onclick({ isTrusted, preventDefault() { prevented = true; } });
@@ -264,4 +264,19 @@ test("the attachment session accepts one transferred port from the pinned parent
   assert.equal(bindings[0][1], port1);
   port1.close();
   port2.close();
+});
+
+test("a batch picker accepts only File objects on its live reply port", () => {
+  const { click, sent, events } = picker(true);
+  const files = [new File(["one"], "first.txt"), new File(["two"], "second.txt")];
+  click().postMessage({ files: [] });
+  assert.equal(sent.at(-1).message.multiple, true);
+  assert.deepEqual(events, []);
+  const old = click();
+  const current = click();
+  old.postMessage({ files });
+  current.postMessage({ files });
+  assert.deepEqual(events, [files]);
+  click().postMessage({ files: [files[0], { name: "forged" }] });
+  assert.deepEqual(events, [files, "unavailable"]);
 });

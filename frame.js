@@ -27,7 +27,7 @@ function wrapperOrigins(location) {
 
 // The top-level picker works in embedded browsers that cannot present a
 // chooser inside an isolated Xite. Only the selected File crosses the port.
-function bindFilePicker(frame, origin, nonce, input, select, unavailable) {
+function bindFilePicker(frame, origin, nonce, input, select, unavailable, multiple) {
   let pending;
   function fallback() {
     pending?.close();
@@ -45,11 +45,18 @@ function bindFilePicker(frame, origin, nonce, input, select, unavailable) {
     port1.onmessage = ({ data }) => {
       port1.close();
       if (!input.isConnected || port1 !== pending || data?.file === null) return;
+      if (multiple && Array.isArray(data?.files)) {
+        if (!data.files.every(file => file instanceof frame.File)) return fallback();
+        if (data.files.length) select(data.files);
+        return;
+      }
       if (!(data?.file instanceof frame.File)) return fallback();
       select(data.file);
     };
     try {
-      frame.parent.postMessage({ cmd: "wrapperPickFile", wrapper_nonce: nonce }, origin, [port2]);
+      const request = { cmd: "wrapperPickFile", wrapper_nonce: nonce };
+      if (multiple) request.multiple = true;
+      frame.parent.postMessage(request, origin, [port2]);
       event.preventDefault();
     } catch {
       fallback();
@@ -127,8 +134,10 @@ function connectLockr(onOpen, onClose, frame = window, onIdentity = () => {}, on
       case "wrapperReady": send({ cmd: "innerReady" }); break;
       case "wrapperPicker": acceptPicker(data.address, ports); break;
       case "wrapperOpenedWebsocket":
+        cmd.multipleFiles = data.multipleFiles === true;
         cmd.bindFilePicker = data.filePicker === true && frame.MessageChannel
-          ? (input, select, unavailable) => bindFilePicker(frame, origin, nonce, input, select, unavailable)
+          ? (input, select, unavailable, multiple = false) => bindFilePicker(frame, origin, nonce, input, select, unavailable,
+            multiple && data.multipleFiles === true)
           : undefined;
         requestPicker(origin, data.xitePicker === true);
         onOpen(cmd, origin);

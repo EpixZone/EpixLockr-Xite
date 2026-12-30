@@ -114,8 +114,8 @@ copies can retain earlier results.
   Only the Lockr owner can upload or remove files. Anyone can browse
   public files without an xID.
 - In an encrypted folder, **Upload** starts with the folder’s groups and
-  readers checked. Uncheck a grant to exclude it for this file. Check
-  **Can read** before selecting **Upload encrypted file**, since another
+  readers checked. Uncheck a grant to exclude it for the whole queue. Check
+  **Can read** before selecting **Upload encrypted files**, since another
   group or a direct grant may still give the same person access.
 - Choose **Share Lockr**, then **Copy link** to copy the Lockr address.
   **Share** in the file dialog gives you a direct link in the form
@@ -155,6 +155,26 @@ copies can retain earlier results.
   comment is public immediately, even while waiting for approval. Moderation
   controls how the Lockr displays it. An approval binds the comment text,
   author, display name, timestamp, Lockr address, room and message ID.
+
+## Work with several files
+
+- Drop local files into an open folder or choose multiple files in **Upload**.
+  Review the names and remove any mistakes. The same sharing choices apply
+  to every queued file. Start a separate batch for a different audience.
+  Lockr signs one file at a time. If you pause or retry in the same dialog,
+  completed files stay signed and only the remaining files are queued.
+- Check individual rows or **Select page**. Selections persist across pages.
+  **Select all** includes every match in the current list. Changing the
+  search or switching folders clears the selection.
+- Owners can select public files and choose **Move**, or drag them onto a
+  public subfolder. Review the destination before confirming.
+- **Pin** keeps selected files out of automatic cleanup on this device.
+  Missing parts still download on demand. **Unpin** makes the files
+  eligible for cleanup. Neither action changes sharing or turns on sync.
+- **Download ZIP** may fetch missing parts. Keep the tab open until it
+  finishes. The ZIP is unencrypted. Encrypted files are skipped unless
+  you explicitly include them and can unlock them. Check the results for
+  skipped files. A transfer failure partway through a file stops the ZIP.
 
 ## Upload, pause and resume
 
@@ -256,6 +276,22 @@ the results. **Encrypted** stays separate. Unlock your key to include
 private names in searches and type filters. Browsing reads encrypted names
 on the current page. Searching or filtering by type checks names across
 the Lockr in batches. ZIP archives are available for download.
+
+## Add subtitles and video quality choices
+
+Upload the video, any other resolutions with the same timeline and UTF-8
+WebVTT files to one public folder. Open the original video and choose
+**Subtitles and quality**. Add up to eight alternate videos and eight
+subtitle files (up to 1 MiB each). Label each option, supply a language
+code such as `en` for subtitles and choose **Save playback options**.
+Lockr signs links to the existing files. It does not transcode the video.
+
+Viewers load alternatives on demand. The player keeps the current time
+when switching quality. Open the transfer details to check availability
+and playback errors. Updated EpixFrame viewers also support these choices
+on public file links. Each linked file stays public if you unlink it or
+encrypt the original. Manage access for each copy separately. Moving
+linked files apart, deleting them or encrypting them removes their links.
 
 ## Play or preview a file
 
@@ -530,6 +566,7 @@ again. Changing a backup label alone will not migrate it.
 2. Copy the new `index.html`, `favicon.svg`, `style.css`, `app.js`,
    `access.js`, `identity.js`, `attachment-picker.js`, `recipient-picker.js`, `folder-shares.js`,
    `folder-store.js`, `public-folders.js`, `object-store.js`, `collection.js`, `library.js`,
+   `bulk.js`, `bulk-zip.js`, `upload-queue.js`, `playback.js`,
    `spaces.js`, `index-policy.js`, `public-catalog.js`, `frame.js`, `preview.js`,
    `preview-worker.js`, `pdf-viewer.js` and `vendor/` to the personal Xite.
 3. Edit its **own** root `content.json` to set `"merged_type": "EpixLockr"`.
@@ -605,11 +642,15 @@ Run the native checks against a local EpixNet checkout with cached Cargo
 dependencies. The first command creates 100,000 files. The second tests
 both upload modes across a node restart, verifies the signed page and
 seeks near the end of each file. Omit `LOCKR_LARGE_TEST=1` for smaller
-samples. Both use a temporary profile and require a scratch directory.
+samples. The third checks batch uploads, playback options, pinning and
+ZIP downloads using Playwright and Chromium. Set `EPIX_BROWSER_TEST_TOOLS`
+to the directory containing the Playwright package if installed elsewhere.
+All three use a temporary profile and require a scratch directory.
 
 ```sh
 python3 tests/scale.native.py --epixnet /path/to/EpixNet --workspace /path/to/scratch
 LOCKR_LARGE_TEST=1 python3 tests/scale.native.py --uploads --epixnet /path/to/EpixNet --workspace /path/to/scratch
+python3 tests/scale.native.py --bulk --epixnet /path/to/EpixNet --workspace /path/to/scratch
 ```
 
 Use one editing tab at a time. Lockr reads and appends bounded parts to

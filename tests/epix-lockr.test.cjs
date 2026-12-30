@@ -467,7 +467,7 @@ test("the cloneable starter uses Epix Lockr in the dashboard and browser tab", (
 test("the browser loads the xID adapter before the library without CommonJS globals", () => {
   const page = readFileSync(require.resolve("../index.html"), "utf8");
   const browser = createContext({ FileCrypto: cipher, Access, TextEncoder, TextDecoder });
-  for (const [, name] of page.matchAll(/<script defer src="(identity|public-folders|object-store|thumbnails|thumbnail-store|folder-store|folder-shares|library)\.js">/g)) {
+  for (const [, name] of page.matchAll(/<script defer src="(identity|public-folders|object-store|thumbnails|thumbnail-store|folder-store|folder-shares|playback|library)\.js">/g)) {
     const filename = require.resolve("../" + name + ".js");
     runInContext(readFileSync(filename, "utf8"), browser, { filename });
   }
@@ -1266,6 +1266,7 @@ async function libraryView(library, bindFilePicker, resumable = false, extras = 
   const browser = createContext({
     Access, AbortController, document, performance, setTimeout, clearTimeout, URL, URLSearchParams, location: {}, window: {}, addEventListener: noop,
     FilePreview: { close: noop }, LockrIdentity: require("../identity.js"),
+    BulkFiles: require("../bulk.js"), UploadQueue: require("../upload-queue.js"),
     Files: { ...require("../library.js"), Library: function () { return library; } },
     requireXid: require("../frame.js").requireXid,
     connectLockr(ready, close, frame, identity, update) {
@@ -1539,6 +1540,76 @@ test("a wrapper-picked file inherits its encrypted folder group unless unchecked
   }
 });
 
+test("the selection follows pagination and clears when a search changes", async () => {
+  const folder = { id: Access.id(), name: "Photos", parent: null };
+  const files = Array.from({ length: 41 }, (_, i) => ({
+    id: Access.id(), folder: folder.id, name: i + ".png", type: "image/png", size: 10, created: i
+  }));
+  const library = { catalog: { folders: [folder], files }, indexed: true, own: true, refresh: noop };
+  const { buttons, elements } = await libraryView(library);
+  await buttons.get("All files").onclick();
+  const box = name => controls(elements.body).find(item => item["aria-label"] === "Select " + name);
+  const first = box("40.png");
+  first.checked = true;
+  first.onchange();
+  await buttons.get("Next").onclick();
+  assert.equal(box("0.png").checked, false);
+  await buttons.get("Previous").onclick();
+  assert.equal(box("40.png").checked, true);
+  await buttons.get("Select all 41").onclick();
+  await buttons.get("Next").onclick();
+  assert.equal(box("0.png").checked, true);
+  elements.query.value = "0.png";
+  elements.query.oninput();
+  assert.equal(box("0.png").checked, false);
+});
+
+test("an encrypted batch keeps group exclusions on retry and shows remaining files after a page disappears", async () => {
+  const policy = Access.empty();
+  const group = Access.id(), folder = Access.id();
+  policy.groups.push({ id: group, name: "Editors", members: [reader] });
+  policy.folders.push({ id: folder, name: "Drafts", parent: null, people: [], groups: [group] });
+  const files = Array.from({length:21}, (_, i) => new File(["note"], i + ".txt"));
+  const uploads = [];
+  const library = {
+    own: true, seed: cipher.newSeed(), catalog: { files: [] }, contacts: [],
+    policy: () => policy, refresh: noop, loadFolder: noop,
+    upload(file, recipients, progress, options) {
+      uploads.push({ file, options });
+      if (uploads.length === 2) throw new Error("Network interrupted");
+    }
+  };
+  const { buttons, elements } = await libraryView(library, (button, select) => {
+    button.onclick = () => select(files);
+  }, true);
+  await buttons.get("Drafts").onclick();
+  await elements.upload.onclick();
+  const [form] = elements["panel-body"].children;
+  const fields = controls(form);
+  fields.find(item => item.textContent === "Choose file").onclick();
+  const box = fields.find(item => item.type === "checkbox" && item.value === group);
+  assert.equal(box.checked, true);
+  box.checked = false;
+  box.onchange();
+  await buttons.get("Next").onclick();
+  const remaining = () => controls(form).filter(item => item["aria-label"]?.endsWith(" from upload"));
+  assert.equal(remaining().length, 1);
+  async function submit() {
+    form.onsubmit({ preventDefault: noop });
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  await submit();
+  assert.equal(uploads.length, 2, elements.notice.textContent);
+  assert.equal(remaining().length, 20);
+  assert.equal(remaining()[0]["aria-label"], "Remove 1.txt from upload");
+  await submit();
+  assert.deepEqual(uploads.map(item => item.file), [files[0], files[1], ...files.slice(1)]);
+  for (const { options } of uploads) {
+    assert.equal(options.folder, folder);
+    assert.deepEqual(structuredClone(options.exclude), { groups: [group], people: [] });
+  }
+});
+
 test("pause keeps the selected file and sharing choices available for resume", async () => {
   const folder = { name: "Clips", id: Access.id(), parent: null };
   const uploads = [];
@@ -1620,7 +1691,11 @@ test("thumbnail generation starts only after explicit consent for the selected m
     assert.equal(!!p.box(),resumable);
     if (p.box()) p.box().checked = true;
     p.choose(note);
+    assert.ok(!p.box()?.checked);
+    const remove = name => controls(p.form).find(item => item["aria-label"] === "Remove " + name + " from upload").onclick();
+    remove(video.name);
     assert.equal(p.box(),undefined);
+    remove(note.name);
     p.choose(video);
     assert.ok(!p.box()?.checked);
     await p.submit();
@@ -2034,4 +2109,53 @@ test("resetting password links requires an unlocked owner, current file and vali
   assert.throws(() => library.previewLinkReset(file), /Unlock/);
   await assert.rejects(library.applyAccess(plan), /Unlock/);
   assert.ok(!calls.some(([cmd]) => ["fileWrite", "fileDelete", "siteSign", "sitePublish"].includes(cmd)));
+});
+
+test("a video owner can link and unlink existing public subtitles and quality options from the file dialog", async () => {
+  const {entry, lib} = thumbnailLibrary();
+  const folder = Access.id();
+  Object.assign(entry, {folder, layout: 3, sha512: "a".repeat(64)});
+  const variant = {...entry, id:Access.id(), name:"small.mp4", sha512:"b".repeat(64)};
+  const caption = {...entry, id:Access.id(), name:"public.vtt", type:"application/octet-stream", layout:4, sha512:"c".repeat(64)};
+  const outside = {...variant, id:Access.id(), name:"other.mp4", folder:Access.id()};
+  lib.catalog.files.push(variant, caption, outside);
+  lib.catalog.folders = [folder, outside.folder].map(id => ({ id, name:id, parent:null }));
+  lib.details = file => file;
+  lib.publicFolders = () => ({path: () => []});
+  const saved = [];
+  lib.setPlayback = async (original, tracks) => {
+    assert.equal(original, entry);
+    entry.playback = tracks;
+    saved.push(tracks);
+  };
+  const {buttons, elements} = await libraryView(lib, null, true, {LockrPlayback: require("../playback.js")});
+  await buttons.get("All files").onclick();
+  async function open() {
+    await buttons.get("Movie.mp4").onclick();
+    await buttons.get("Subtitles and quality").onclick();
+    return controls(elements["panel-body"]).find(node => node.tag === "form");
+  }
+  const form = await open();
+  const [subs, versions] = form.elements.filter(el => el.tag === "select");
+  assert.deepEqual(versions.children.map(el => el.textContent), ["small.mp4"]);
+  assert.deepEqual(subs.children.map(el => el.textContent), ["public.vtt"]);
+  versions.value = variant.id;
+  await buttons.get("Add quality").onclick();
+  subs.value = caption.id;
+  await buttons.get("Add subtitle").onclick();
+  const [label, lang, quality] = form.elements.filter(el => el.tag === "input");
+  label.value = " English ";
+  lang.value = "en";
+  quality.value = "360p";
+  form.onsubmit({ preventDefault:noop });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(saved[0], {
+    captions:[{id:caption.id, sha512:caption.sha512, label:"English", lang:"en"}],
+    sources:[{id:variant.id, sha512:variant.sha512, label:"360p"}]
+  });
+  const reopened = await open();
+  for (const button of reopened.elements.filter(el => el.children[0]?.textContent === "Unlink")) await button.onclick();
+  reopened.onsubmit({ preventDefault:noop });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(saved[1], { captions:[], sources:[] });
 });

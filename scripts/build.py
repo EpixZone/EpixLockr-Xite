@@ -44,6 +44,8 @@ def validate_sources(sources):
             raise ValueError(f"Missing vendor/{asset}. Run npm ci and npm run build first.")
     if "vendor/epix-save.js" not in sources:
         raise ValueError("Missing vendor/epix-save.js. Restore the matching EpixFrame download helper.")
+    if "vendor/epix-playback.js" not in sources:
+        raise ValueError("Restore vendor/epix-playback.js from the matching EpixFrame build.")
     if CHILD not in sources:
         raise ValueError("Missing data-default/users/content.json-default")
     for src in sources.values():
@@ -64,7 +66,7 @@ def public_sources():
     root_files = (
         "index.html", "favicon.svg", "app.js", "access.js", "identity.js", "library.js", "frame.js", "style.css",
         "attachment-picker.js", "spaces.js", "index-policy.js", "public-catalog.js", "recipient-picker.js", "public-folders.js", "object-store.js", "collection.js",
-        "thumbnails.js", "thumbnail-store.js",
+        "thumbnails.js", "thumbnail-store.js", "playback.js", "bulk-zip.js", "bulk.js", "upload-queue.js",
         "folder-shares.js", "folder-store.js", "preview.js", "preview-worker.js", "pdf-viewer.js", MANIFEST, CLONE_TEMPLATE,
     )
     sources = {name: ROOT / name for name in root_files}

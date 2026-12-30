@@ -10,6 +10,7 @@
   let host, manager, accountXid, identityTimer, guest;
   let exploring = false, indexView, indexTimer, indexSearch = "";
   let library, cmd, busy = false, view = "folder", timer, linked = query.get("file");
+  let bulk, dragged, dropQueue;
   let folderId = null, folderType = null, folderPage = 0;
   let unlocked, scanTimer, activity, dialogThumbnail;
   const rowThumbnails = new Map();
@@ -89,6 +90,7 @@
     panel.scrollTop = 0;
   }
   function discardPreview() {
+    dropQueue = null;
     FilePreview.close();
     dialogThumbnail?.clear();
     dialogThumbnail = null;
@@ -145,22 +147,29 @@
     status("Preparing…", false, true);
     notice.replaceChildren(group("actions", text, control), bar);
     notice.scrollIntoView?.({ block: "nearest" });
-    return (done, total, phase) => {
+    return (done, total, phase, caption = "") => {
+      const prefix = caption ? caption + " · " : "";
+      control.hidden = !stop || phase === "finishing";
+      if (phase === "files") {
+        bar.max = total;
+        bar.value = done;
+        text.textContent = prefix + countText(done) + " of " + fileCount(total);
+        return;
+      }
       if (phase === "finishing") {
-        control.hidden = true;
         bar.removeAttribute("value");
-        text.textContent = "Verifying and signing…";
+        text.textContent = prefix + "Verifying and signing…";
         return;
       }
       if (phase === "thumbnail") {
-        text.textContent = "Creating thumbnail locally…";
+        text.textContent = prefix + "Creating thumbnail locally…";
         bar.removeAttribute("value");
         return;
       }
       const verb = { checking: "Checking saved data", uploading: "Uploading", download: "Downloading" }[phase];
       bar.max = total;
       bar.value = done;
-      text.textContent = (verb || "Transferring") + " " + Math.floor(100 * done / total) +
+      text.textContent = prefix + (verb || "Transferring") + " " + Math.floor(100 * done / total) +
         "% · " + size(done) + " of " + size(total);
     };
   }
@@ -430,6 +439,11 @@
     clearRowThumbnails();
     const lockr = library;
     syncNames(lockr.seed);
+    dragged = null;
+    if (!picker) {
+      bulk ??= fileSelection();
+      bulk.bind(lockr, view, folderId, folderType);
+    }
     if (fileIndex && fileIndex.files !== lockr.catalog.files) fileIndex = null;
     renderNavigation(lockr);
     renderToolbar(lockr);
@@ -511,7 +525,8 @@
     const candidates = scanAll ? fileIndex.encrypted : visible.filter(entry => entry.envelope);
     const scanning = !fileIndex.namesComplete && scanNames(body, candidates);
     if (scanAll && lockr.seed && !scanning) fileIndex.namesComplete = true;
-    if (matches.length) return fileRows(body, visible.map(fileItem), matches.length);
+    if (matches.length) return fileRows(body, visible.map(fileItem), matches);
+    bulk?.selection.clear();
     if (scanning) return;
     if (!lockr.seed && byType && fileIndex.encrypted.length) {
       return empty(body, "No matching public files", "Unlock your key to include encrypted files shared with you.",
@@ -575,11 +590,84 @@
     return tile;
   }
 
-  function fileRows(body, visible, count) {
+  async function bulkTransfer(action, start) {
+    const controller = new AbortController();
+    const task = activity = { cancel: () => controller.abort() };
+    const controls = Array.from($("panel-body").querySelectorAll("button, input"));
+    for (const control of controls) control.disabled = true;
+    try {
+      const report = transferMeter("Cancel", task.cancel);
+      return await start(controller.signal, (done, total, phase) => report(done, total, phase || "download", action));
+    } finally {
+      if (activity === task) activity = null;
+      for (const control of controls) control.disabled = false;
+    }
+  }
+
+  function moveSelection(entries, target) {
+    const lockr = library;
+    const catalog = lockr.catalog;
+    const destination = publicPicker(target ?? folderId);
+    const apply = () => {
+      if (lockr !== library || catalog !== lockr.catalog) throw new Error("Select the files again.");
+      return savePublicFiles(lockr, new Set(entries.map(entry => entry.id)), destination);
+    };
+    show("Move public files", form("Move selected files", apply,
+      node("strong", fileCount(entries.length) + " selected"), field("Public destination", destination),
+      node("small", "The files stay public. Links keep working. Moving tracks out of a video’s folder detaches them.")));
+  }
+
+  function fileSelection() {
+    return BulkFiles.create({
+      node, group, button, show, size, fileCount, pager, label: fileLabel, state: () => library,
+      transfer: bulkTransfer, move: moveSelection, finish() { bulk.reset(); close(); render(); }
+    });
+  }
+
+  // Keep drags local. The browser carries only a marker, never a filename,
+  // link or private grant. Dropping opens a review before the owner signs.
+  function draggable(row, entry) {
+    if (picker || !library.own || entry.envelope || view !== "folder") return;
+    row.draggable = true;
+    row.ondragstart = event => {
+      if (busy || panel.open) return event.preventDefault();
+      const { entries, privateCount } = bulk.selection;
+      if (entries.has(entry) && privateCount) return event.preventDefault();
+      dragged = entries.has(entry) ? [...entries] : [entry];
+      event.dataTransfer.setData("application/x-lockr-selection", "move");
+      event.dataTransfer.effectAllowed = "move";
+    };
+    row.ondragend = () => { dragged = null; };
+  }
+
+  function dropTarget(row, target) {
+    if (picker || !library.own || !target) return;
+    row.ondragover = event => {
+      if (!dragged) return;
+      event.preventDefault();
+      event.dataTransfer.dropEffect = "move";
+      row.classList.add("drop-target");
+    };
+    row.ondragleave = () => row.classList.remove("drop-target");
+    row.ondrop = event => {
+      if (!dragged) return;
+      event.preventDefault();
+      row.classList.remove("drop-target");
+      const entries = dragged;
+      dragged = null;
+      void run(() => moveSelection(entries, target));
+    };
+  }
+
+  function fileRows(body, visible, matches) {
+    const count = matches.length;
     const list = group("rows");
     for (const { entry, label, kind } of visible) {
       const open = () => openEntry(entry);
-      const row = group(view === "folder" ? "row folder-file" : "row", fileTile(entry, kind, label),
+      const row = group(view === "folder" ? "row folder-file" : "row");
+      if (!picker) row.append(bulk.checkbox(entry, label));
+      draggable(row, entry);
+      row.append(fileTile(entry, kind, label),
         group("grow", button(label, open, "row-title"), node("small", size(entry.size))),
         visibility(entry.envelope ? "encrypted" : "public"),
         node("small", new Date(entry.created).toLocaleDateString(), "date"),
@@ -600,6 +688,7 @@
       controls.setAttribute("role", "group");
       body.append(controls);
     } else if (view !== "folder" || !library.own || $("query").value.trim()) body.append(node("small", fileCount(count)));
+    if (!picker) bulk.draw(body, matches);
     body.append(list);
     if (count > pageSize) body.append(pager(filePage, pageSize, count, flip));
   }
@@ -1080,8 +1169,10 @@
       const open = () => select("folder", folder.id, type);
       const info = group("grow", button(folder.name, open, "row-title"));
       if (type === "encrypted" && resolved) info.append(node("small", grantSummary(resolved.people(folder))));
-      list.append(group("row folder-row", group(type === "public" ? "tile" : "tile encrypted", icon("folder")),
-        info, visibility(type), button("Open", open)));
+      const row = group("row folder-row", group(type === "public" ? "tile" : "tile encrypted", icon("folder")),
+        info, visibility(type), button("Open", open));
+      if (type === "public") dropTarget(row, folder.id);
+      list.append(row);
     }
     body.append(list);
     return true;
@@ -1126,6 +1217,9 @@
     if (folderId && !tree.has(folderId)) return showView("folder");
     const resolved = policy && Access.resolve(policy);
     folderHeader(body, tree, policy, resolved);
+    if (!picker && canUpload(library)) {
+      body.append(node("small", "Drop files here or choose Upload. Review the queue before sharing.", "drop-hint"));
+    }
     const unfiled = indexedVisitor(library) && library.hasUnfiled && !folderType;
     if (unfiled) $("actions").append(button("Unfiled", () => select("folder", null, "unfiled"), "", "file"));
     if (library.own) ownerFolderSummary(body, files, candidates, folders, policy);
@@ -1134,8 +1228,9 @@
     const items = files.filter(item => item.label.toLowerCase().includes(text));
     if (items.length) {
       items.sort((a, b) => b.entry.created - a.entry.created);
-      return fileRows(body, filePageItems(items), items.length);
+      return fileRows(body, filePageItems(items), items.map(item => item.entry));
     }
+    bulk?.selection.clear();
     if (hasFolders || scanning || (unfiled && !text)) return;
     body.append(node("p", emptyFolderMessage(text), "note"));
   }
@@ -1510,7 +1605,9 @@
   function savePublicFiles(lockr, chosen, destination, name) {
     if (!chosen.size) throw new Error("Select at least one public file.");
     const folder = destination.value || null;
-    if (name === undefined && folder === folderId) throw new Error("Choose a different public destination.");
+    if (name === undefined && !lockr.catalog.files.some(entry => chosen.has(entry.id) && (entry.folder ?? null) !== folder)) {
+      throw new Error("Choose a different public destination.");
+    }
     const files = lockr.catalog.files.map(entry => {
       if (entry.envelope || !chosen.has(entry.id)) return entry;
       return { ...entry, folder, name: name ?? entry.name };
@@ -1603,7 +1700,7 @@
     }, node("strong", name), picker.content);
     if (!existing) editor.prepend(node("p", entry.envelope ?
       "This older file has no saved reader list. Select everyone who should keep access. The file will be encrypted again." :
-      "Encrypting this file cannot recall public copies or comments already shared.", "note"));
+      "Encrypting this file cannot recall public copies or comments. Related subtitles and other resolutions stay public as separate files.", "note"));
     show("Manage file access", editor);
   }
 
@@ -1645,110 +1742,137 @@
     catch { return false; }
   }
 
-  function uploadField(changed) {
-    const native = Object.assign(node("input"), { type: "file", required: true });
-    const caption = "File";
-    native.onchange = () => changed(native.files[0]);
-    if (!host.bindFilePicker) return { content: field(caption, native), value: () => native.files[0] };
-
-    let selected;
-    const choose = Object.assign(node("button", "Choose file"), { type: "button" });
-    const info = node("small", "No file chosen", "grow");
-    info.setAttribute("aria-live", "polite");
-    const content = group("actions", choose, info);
-    host.bindFilePicker(choose, file => {
-      selected = file;
-      changed(file);
-      choose.textContent = "Change file";
-      info.textContent = file.name + " · " + size(file.size);
-      status("");
-    }, () => {
-      selected = null;
-      changed(null);
-      content.replaceChildren(field(caption, native));
-      status("Choose the file again using your browser.", true);
-    });
-    return { content: group("", node("small", caption), content), value: () => selected || native.files[0] };
-  }
-
-  async function uploadSelected(lockr, selected, recipients, options, requested, report) {
+  async function uploadSelected(lockr, file, recipients, options, requested, report) {
     if (requested) {
-      report(0, selected.size, "thumbnail");
-      await generateThumbnail(selected, options);
+      report(0, file.size, "thumbnail");
+      await generateThumbnail(file, options);
     }
-    const result = await lockr.upload(selected, recipients, (count, total, phase) => {
-      report(Math.min(count * 1048576, selected.size), selected.size, phase || "uploading");
+    const message = await lockr.upload(file, recipients, (count, total, phase) => {
+      report(Math.min(count * 1048576, file.size), file.size, phase || "uploading");
     }, options);
-    if (requested && !savedThumbnail(lockr, lockr.catalog.files[0])) {
-      return "Original uploaded without a thumbnail. You can add one later from the preview. " + (result || "");
-    }
-    return result;
+    const missing = requested && !savedThumbnail(lockr, lockr.catalog.files[0]);
+    const warning = missing ? "Original uploaded without a thumbnail. You can add one later from the preview." : "";
+    return { message, warning };
   }
 
-  async function upload() {
+  function queueReport(report, queue, file) {
+    if (queue.files.length === 1) return report;
+    const caption = file.name + " · " + (queue.completed + 1) + " of " + queue.files.length;
+    return (done, _, phase) => report(queue.bytes + done, queue.total, phase, caption);
+  }
+
+  function uploadResult(queue) {
+    const result = queue.last || "";
+    if (queue.files.length === 1) return queue.warnings.length ? queue.warnings[0] + " " + result : result;
+    const summary = fileCount(queue.completed) + " uploaded · " + size(queue.bytes);
+    if (queue.warnings.length) {
+      const list = group("bulk-list");
+      for (const warning of queue.warnings) list.append(node("small", warning));
+      show("Upload summary", node("strong", summary), list);
+    }
+    return summary + ". " + result;
+  }
+
+  async function submitQueue(context) {
+    const { lockr, queue, grants, editor, list, thumbnail, restart, resumable, type } = context;
+    const ready = () => library === lockr && canUpload(lockr) && folderId === queue.folder && folderType === type;
+    if (!ready()) throw new Error("Reopen the destination folder.");
+    const choices = grants ? grants.value() : { folder: queue.folder };
+    const discard = restart.checked === true;
+    const thumbnails = !thumbnail.label.hidden && thumbnail.input.checked;
+    const controls = Array.from(editor.elements).filter(control => !control.disabled);
+    const paused = new AbortController();
+    const task = activity = { cancel: () => paused.abort() };
+    const report = transferMeter("Pause", resumable || queue.files.length > 1 ? task.cancel : null);
+    for (const control of controls) control.disabled = true;
+    restart.checked = false;
+    try {
+      await queue.run(paused.signal, async file => {
+        if (!ready()) throw new Error("The destination changed. Reopen this folder.");
+        const options = { ...choices };
+        if (resumable) Object.assign(options, { signal: paused.signal, restart: discard });
+        const recipients = grants ? choices.people.map(author => lockr.contacts.find(user => user.author === author)) : null;
+        const progress = queueReport(report, queue, file);
+        progress(0, file.size, "uploading");
+        return uploadSelected(lockr, file, recipients, options, thumbnails && supportedThumbnail(file), progress);
+      });
+    } catch (error) {
+      if (!ready()) return;
+      list.draw();
+      if (queue.completed) render();
+      editor.lastElementChild.textContent = paused.signal.aborted ? "Resume upload" : "Retry upload";
+      if (!paused.signal.aborted) throw error;
+      return "Paused. Resume here or reselect the remaining files with the same settings later.";
+    } finally {
+      if (activity === task) activity = null;
+      for (const control of controls) control.disabled = false;
+    }
+    if (!ready()) return;
+    close();
+    await select("folder", queue.folder, type);
+    return uploadResult(queue);
+  }
+
+  async function upload(initial = []) {
     const lockr = library;
-    if (!canUpload(lockr)) return;
+    if (!canUpload(lockr) || picker) return;
     const folder = folderId;
     const type = folderType;
     const isPublic = type === "public";
     const resumable = (await host("serverInfo"))?.file_upload === true;
-    const thumbnail = thumbnailChoice(!isPublic);
+    if (lockr !== library || !canUpload(lockr) || folder !== folderId || type !== folderType) return;
+    const queue = new UploadQueue.Queue(lockr, folder, !isPublic);
+    const thumbnail = thumbnailChoice(!isPublic, true);
     thumbnail.label.hidden = true;
-    const file = uploadField(selected => {
-      thumbnail.input.checked = false;
-      thumbnail.label.hidden = !resumable || !supportedThumbnail(selected);
-    });
+    const list = UploadQueue.create({ node, group, field, host, size, fileCount, pager, supportedThumbnail },
+      queue, initial, thumbnail, resumable);
     const policy = isPublic ? null : lockr.policy();
-    const picker = isPublic ? null : grantPicker(policy, { folder, groups: [], people: [] }, "upload");
+    const grants = isPublic ? null : grantPicker(policy, { folder, groups: [], people: [] }, "upload");
     const folders = isPublic ? lockr.catalog.folders : policy.folders;
     const name = folders.find(item => item.id === folder).name;
-    const note = isPublic ? "Anyone can see the name and download this file. Use a unique name in this folder. Public media, documents and archives appear under data/public on disk." :
-      "File size, sender and recipient count are public.";
-    const fields = [file.content, node("small", note), thumbnail.label];
-    if (picker) fields.push(picker.content);
+    const note = isPublic ? "Anyone can see these names and download the files. Use unique names in this folder." :
+      "Each queued file uses the readers below. File size, sender and recipient count are public.";
+    const fields = [list.section, node("small", note), thumbnail.label];
+    if (grants) fields.push(grants.content);
     const restart = Object.assign(node("input"), { type: "checkbox" });
     if (resumable) {
       const label = node("label", null, "choice");
-      label.append(restart, node("span", "Start over and discard saved progress"));
-      fields.push(node("small", "To resume, choose the same file, folder and sharing settings within 7 days. " +
-        "Keep the Lockr unchanged until the upload finishes."), label);
-    } else {
-      fields.push(node("small", "Update EpixNet for resumable uploads and files over 256 MiB."));
-    }
-    const editor = form(isPublic ? "Upload public file" : "Upload encrypted file", async () => {
-      const selected = file.value();
-      if (!selected) throw new Error("Choose a file first.");
-      const options = picker ? picker.value() : { folder };
-      const recipients = isPublic ? null :
-        options.people.map(author => lockr.contacts.find(user => user.author === author));
-      const paused = new AbortController();
-      const task = { cancel: () => paused.abort() };
-      activity = task;
-      const report = transferMeter("Pause", resumable ? task.cancel : null);
-      const controls = Array.from(editor.elements).filter(control => !control.disabled);
-      for (const control of controls) control.disabled = true;
-      if (resumable) {
-        options.signal = paused.signal;
-        options.restart = restart.checked === true;
-      }
-      restart.checked = false;
-      try {
-        const requested = !thumbnail.label.hidden && thumbnail.input.checked;
-        const result = await uploadSelected(lockr, selected, recipients, options, requested, report);
-        close();
-        await select("folder", folder, type);
-        return result;
-      } catch (error) {
-        if (!paused.signal.aborted) throw error;
-        if (lockr !== library) return;
-        editor.lastElementChild.textContent = "Resume upload";
-        return "Paused. Resume here or reselect this file with the same settings later.";
-      } finally {
-        if (activity === task) activity = null;
-        for (const control of controls) control.disabled = false;
-      }
-    }, ...fields);
+      label.append(restart, node("span", "Start over and discard saved progress for queued files"));
+      fields.push(node("small", "Resume with the same files, folder and sharing settings within 7 days. " +
+        "Each completed file stays signed if you pause or close the queue."), label);
+    } else fields.push(node("small", "Update EpixNet for resumable uploads and files over 256 MiB."));
+    const editor = form(isPublic ? "Upload public files" : "Upload encrypted files", () =>
+      submitQueue({ lockr, queue, grants, editor, list, thumbnail, restart, resumable, type }), ...fields);
     show("Upload to " + name, editor);
+    dropQueue = files => {
+      if (queue.completed) throw new Error("Finish this queue before adding more files.");
+      list.append(files);
+    };
+  }
+
+  function bindDrops() {
+    const local = event => Array.from(event.dataTransfer?.types || []).includes("Files");
+    const allowed = () => !picker && !busy && canUpload(library) && (!panel.open || dropQueue);
+    const surface = () => panel.open ? panel : $("library");
+    addEventListener("dragover", event => {
+      if (!local(event)) return;
+      event.preventDefault();
+      event.dataTransfer.dropEffect = allowed() ? "copy" : "none";
+      if (allowed()) surface().classList.add("drop-ready");
+    });
+    addEventListener("dragleave", event => {
+      if (!event.relatedTarget) surface().classList.remove("drop-ready");
+    });
+    addEventListener("drop", event => {
+      if (!local(event)) return;
+      event.preventDefault();
+      surface().classList.remove("drop-ready");
+      if (!allowed()) return;
+      void run(() => {
+        const files = UploadQueue.dropped(event.dataTransfer);
+        return dropQueue ? dropQueue(files) : upload(files);
+      });
+    });
   }
 
   async function openEntry(entry) {
@@ -1912,7 +2036,8 @@
     return row;
   }
 
-  function peerPanel(lockr, entry) {
+  function peerPanel(lockr, entry, content) {
+    let currentEntry = entry;
     const panel = node("details", null, "peer-panel");
     const rows = group("peer-list");
     panel.append(node("summary", "Peer availability"), rows);
@@ -1922,7 +2047,7 @@
     async function poll(id) {
       if (!active(id)) return;
       try {
-        const reports = await lockr.peerReports(entry);
+        const reports = await lockr.peerReports(currentEntry);
         if (!active(id)) return;
         const items = reports.map(report => {
           if (!names.has(report.peer)) names.set(report.peer, "Peer " + (names.size + 1));
@@ -1936,8 +2061,24 @@
       }
       if (active(id)) setTimeout(() => poll(id), 2500);
     }
+    content.addEventListener?.("playbacksource", event => {
+      currentEntry = event.detail;
+      rows.replaceChildren();
+      if (panel.open) void poll(++generation);
+    });
     panel.addEventListener("toggle", () => poll(++generation));
     return panel;
+  }
+
+  function editPlayback(lockr, entry) {
+    const controls = { show, node, group, button, form, field, input };
+    return LockrPlayback.edit(lockr, entry, controls, async tracks => {
+      if (library !== lockr) throw new Error("Reopen this video in your Lockr.");
+      const result = await lockr.setPlayback(entry, tracks);
+      close();
+      render();
+      return result;
+    });
   }
 
   function viewFile(lockr, entry, details) {
@@ -1956,6 +2097,9 @@
     else actions.append(button("Share", () => share(lockr, entry)));
     if (!picker && lockr.own) {
       const edit = () => editFile(entry);
+      if (!entry.envelope && [3, 4].includes(entry.layout) && entry.folder && fileCategory(details) === "video") {
+        actions.append(button("Subtitles and quality", () => editPlayback(lockr, entry)));
+      }
       if (!entry.envelope) actions.append(button("Move or rename", () => editPublicFile(lockr, entry)));
       actions.append(button(entry.envelope ? "Manage access" : "Encrypt file", () => lockr.seed ? edit() : unlockKey(edit)),
         button("Remove", () => removeFile(lockr, entry), "danger"));
@@ -1965,7 +2109,7 @@
         if (entry.envelope) rememberName(entry, details);
         close();
         return select("folder", details.path.at(-1).id, entry.envelope ? "encrypted" : "public");
-      }, "plain", "folder")] : []), thumbnail.photo, content, actions, ...([3, 4].includes(entry.layout) ? [peerPanel(lockr, entry)] : []));
+      }, "plain", "folder")] : []), thumbnail.photo, content, actions, ...([3, 4].includes(entry.layout) ? [peerPanel(lockr, entry, content)] : []));
     thumbnail.mount(actions);
     if (!picker && !entry.envelope && lockr.catalog.comments) showComments(lockr, entry);
   }
@@ -2044,6 +2188,8 @@
   }
 
   function clearSpace() {
+    bulk?.reset();
+    dragged = null;
     clearTimeout(scanTimer);
     clearTimeout(indexTimer);
     exploring = false;
@@ -2618,6 +2764,7 @@
   function identityChanged() {
     if (query.has("share")) return;
     picker?.invalidate();
+    bulk?.reset();
     if (exploring) invalidateIndex();
     clearTimeout(identityTimer);
     activity?.cancel();
@@ -2656,7 +2803,11 @@
     $("connect").disabled = true;
     $("hint").textContent = message;
   }
-  $("query").oninput = () => { filePage = folderPage = 0; if (library) render(); };
+  $("query").oninput = () => {
+    bulk?.reset();
+    filePage = folderPage = 0;
+    if (library) render();
+  };
   $("connect").onclick = () => run(start);
   $("refresh").onclick = () => run(refresh);
   $("sync").onclick = () => run(toggleSync);
@@ -2670,7 +2821,9 @@
     supportedThumbnail, canGenerateThumbnail, thumbnailChoice, generateThumbnail, savedThumbnail,
     state: () => ({ lockr: library, folder: folderId, type: folderType, destination: canUpload(library) })
   }) : null;
+  if (!picker) bindDrops();
   addEventListener("pagehide", () => {
+    bulk?.reset();
     picker?.cancel();
     activity?.cancel();
     library?.lock();

@@ -193,6 +193,15 @@ const Spaces = (() => {
         }
         const key = SETTING + "-" + current.auth_address;
         switch (command) {
+          case "optionalFilePin":
+          case "optionalFileUnpin": {
+            // The pin API takes a target address and bare paths, unlike fileGet.
+            const paths = params.inner_path;
+            check(params.address === address && Array.isArray(paths) && paths.length > 0 && paths.length <= 256 &&
+              paths.every(path => typeof path === "string" && (objects.validPath(path) || CHUNK.test(path))),
+              "Select files in this Lockr to change their pins.");
+            return this.call(command, { address, inner_path: paths });
+          }
           case "optionalHelpAll":
             check(params.address === address && typeof params.value === "boolean", "Choose this Lockr to sync.");
             return this.call(command, { address, value: params.value });

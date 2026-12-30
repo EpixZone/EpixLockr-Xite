@@ -263,12 +263,14 @@ test("inspecting peer coverage never starts a download or treats a missing repor
     assert.deepEqual(params, { inner_path: "data/public/Photos/notes.txt" });
     const availability = { size: entry.size, have: 3, age: 5, map: "h..." };
     return { peers: [{ peer: "a", availability }, { peer: "b" },
-      { peer: "c", availability: { ...availability, have: entry.size + 1 } }] };
+      { peer: "c", availability: { ...availability, have: entry.size + 1 } },
+      { peer: "d", availability: { ...availability, age: 90 } }] };
   };
   const rows = await library.peerReports(entry);
   assert.deepEqual(rows[0].coverage, { have: 3, percent: 25, age: 5, map: "h..." });
   assert.equal(rows[1].coverage, null);
   assert.equal(rows[2].coverage, null);
+  assert.equal(rows[3].coverage, null);
 });
 
 test("folder edits preserve signed file IDs and reject collisions or reserved filenames before staging", async () => {
@@ -1040,4 +1042,104 @@ test("locking a private file while fetching a thumbnail discards the result", as
     return result;
   };
   await assert.rejects(library.readThumbnail(entry), /xID changed/);
+});
+
+const playback = require("../playback.js");
+const sampleCaptions = "WEBVTT\n\n00:00.000 --> 00:01.000\nHello!\n";
+
+async function videoFolder(subtitles = sampleCaptions) {
+  const env = await fixture(true);
+  const { library, photos } = env;
+  const folder = { folder: photos };
+  await library.upload(virtualVideo(0), null, noop, folder);
+  await library.upload({ ...virtualVideo(0, 9), name: "low.mp4" }, null, noop, folder);
+  await library.upload(new File([subtitles], "dialogue.vtt", { type: "text/vtt" }), null, noop, folder);
+  const [caption, variant, video] = library.catalog.files;
+  const tracks = {
+    captions: [{ id: caption.id, sha512: caption.sha512, lang: "en", label: "English" }],
+    sources: [{ id: variant.id, sha512: variant.sha512, label: "360p" }]
+  };
+  return { ...env, caption, variant, video, tracks };
+}
+
+test("a signed video uses one index page and fetches subtitles or another resolution only on selection", async () => {
+  const { library, photos, client, paths, calls, files, video, caption, variant, tracks } = await videoFolder();
+  calls.length = 0;
+  await library.setPlayback(video, tracks);
+  const captionPath = disk.path(library.publicFolders(), caption);
+  assert.deepEqual(paths("fileReadRange"), [captionPath]);
+  assert.deepEqual(paths("fileWrite"), [publicPage(photos), catalogPath]);
+  assert.deepEqual(paths("siteSign"), ["content.json"]);
+  const page = JSON.parse(files.get(publicPage(photos)));
+  assert.deepEqual(page.files.find(file => file.id === video.id).playback, tracks);
+  assert.equal(caption.layout, 4);
+  const visitor = await client();
+  visitor.calls.length = 0;
+  const linked = await visitor.library.findFile(video.id);
+  const { captions, sources } = playback.choices(visitor.library, linked, file => visitor.library.openReader(file));
+  assert.deepEqual(visitor.paths("fileNeed"), [lookup(video.id), publicPage(photos)]);
+  assert.deepEqual(visitor.paths("fileReadRange"), []);
+  assert.equal(captions[0].lang, "en");
+  assert.equal(sources[0].label, "360p");
+  const pending = new AbortController();
+  pending.abort();
+  await assert.rejects(captions[0].read(pending.signal), { name: "AbortError" });
+  assert.deepEqual(visitor.paths("fileReadRange"), []);
+  assert.equal(new TextDecoder().decode(await captions[0].read()), sampleCaptions);
+  const stream = sources[0].open();
+  assert.deepEqual(await stream.read(0, 3), Uint8Array.of(9, 9, 9));
+  stream.close();
+  assert.deepEqual(visitor.paths("fileReadRange"), [captionPath, disk.path(library.publicFolders(), variant)]);
+  await assert.rejects(visitor.library.setPlayback(linked, tracks), /owner/);
+  await assert.rejects(library.setPlayback(video, tracks), /listing changed/);
+  const current = await library.findFile(video.id);
+  await library.setPlayback(current, { captions: [], sources: [] });
+  assert.ok(!Object.hasOwn(await library.findFile(video.id), "playback"));
+  assert.ok(files.has(captionPath));
+});
+
+test("saving playback options rejects invalid subtitles and stale public references before writing", async () => {
+  const { library, calls, paths, video, tracks } = await videoFolder("WEBVTT\n\nNot a cue");
+  calls.length = 0;
+  await assert.rejects(library.setPlayback(video, tracks), /WebVTT/);
+  const changed = structuredClone(tracks);
+  changed.sources[0].sha512 = "f".repeat(64);
+  await assert.rejects(library.setPlayback(video, changed), /changed/);
+  assert.deepEqual(paths("fileWrite"), []);
+  assert.deepEqual(paths("siteSign"), []);
+  assert.ok(library.catalog.files.includes(video));
+});
+
+test("public file moves retain playback links only if the associated files move together", async () => {
+  const { library, video, caption, variant, archives, tracks } = await videoFolder();
+  await library.setPlayback(video, tracks);
+  const files = library.catalog.files.map(file => file.id === caption.id ? file : { ...file, folder: archives });
+  await library.save({ ...library.catalog, files });
+  const updated = await library.findFile(video.id);
+  assert.deepEqual(updated.playback, { captions: [], sources: tracks.sources });
+  const removed = await library.findFile(variant.id);
+  await library.save({ ...library.catalog, files: library.catalog.files.filter(file => file !== removed) }, removed);
+  assert.ok(!Object.hasOwn(await library.findFile(video.id), "playback"));
+  assert.equal((await library.findFile(caption.id)).name, caption.name);
+});
+
+test("encrypting a source or the main video removes all newly private playback references", async () => {
+  const { library, photos, video, caption, variant, files, tracks } = await videoFolder();
+  await library.setPlayback(video, tracks);
+  await announceKeys(library);
+  const folder = await privateFolder(library);
+  for (const file of [variant, video]) {
+    const policy = library.policy();
+    policy.files.push({ id: file.id, folder, groups: [], people: [] });
+    await library.applyAccess(library.previewAccess(policy));
+    const encrypted = await library.findFile(file.id);
+    assert.ok(encrypted.envelope);
+    assert.ok(!Object.hasOwn(encrypted, "playback"));
+    const visible = files.get(publicPage(photos)).toString();
+    assert.ok(!visible.includes(file.id));
+    assert.ok(!visible.includes(file.sha512));
+    if (file === variant) assert.deepEqual((await library.findFile(video.id)).playback, { captions: tracks.captions, sources: [] });
+    await assert.rejects(library.setPlayback(encrypted, tracks), /public video/);
+  }
+  assert.equal((await library.findFile(caption.id)).name, caption.name);
 });

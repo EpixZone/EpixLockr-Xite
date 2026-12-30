@@ -310,3 +310,20 @@ test("resumable transfers stay bound to the selected merged Lockr and a passive 
   }
   await assert.rejects(run("fileUpload", { ...params, action: "replace" }), /Unsupported/);
 });
+
+test("bulk pins target only payload paths in the managed personal Lockr", async () => {
+  const { manager, paramsFor } = fixture();
+  const run = manager.forOwner(legacy);
+  await run("siteInfo");
+  const paths = ["data/public/Reading/Index.pdf", "data/objects/" + "f".repeat(32) + "/1.bin"];
+  const request = { address: legacy, inner_path: paths };
+  for (const action of ["optionalFilePin", "optionalFileUnpin"]) {
+    await run(action, request);
+    await assert.rejects(run(action, { ...request, address: hybrid }), /this Lockr/);
+    for (const inner_path of [[], [null], ["content.json"], [...paths, "../a"], ["data/public/a/content.json"],
+      ["merged-EpixLockr/" + hybrid + "/" + paths[0]], Array(257).fill(paths[0])]) {
+      await assert.rejects(run(action, {address: legacy, inner_path}), /this Lockr/);
+    }
+    assert.deepEqual(paramsFor(action), [request]);
+  }
+});

@@ -18,6 +18,7 @@ const Files = (() => {
   const shares = typeof FolderShares !== "undefined" ? FolderShares : require("./folder-shares.js");
   const publicTree = typeof PublicFolders !== "undefined" ? PublicFolders : require("./public-folders.js");
   const objects = typeof ObjectStore !== "undefined" ? ObjectStore : require("./object-store.js");
+  const playback = typeof LockrPlayback !== "undefined" ? LockrPlayback : require("./playback.js");
   const pictures = typeof ThumbnailStore !== "undefined" ? ThumbnailStore : require("./thumbnail-store.js");
   const identities = typeof LockrIdentity !== "undefined" ? LockrIdentity : require("./identity.js");
   const { validLabel } = acl;
@@ -172,7 +173,7 @@ const Files = (() => {
     if (box.kind === "file-v2") check(access);
     check(box.hub === lockrAddress && box.id === entry.id && box.size === entry.size && matches(address, box.author));
     check(typeof entry.sealed === "string" && entry.sealed.length <= METADATA_LIMIT);
-    check(!Object.hasOwn(entry, "name") && !Object.hasOwn(entry, "type"));
+    check(!Object.hasOwn(entry, "name") && !Object.hasOwn(entry, "type") && !Object.hasOwn(entry, "playback"));
   }
 
   function registerId(ids, id) {
@@ -967,6 +968,7 @@ const Files = (() => {
     async writeCatalog(catalog, beforeWrite = skipReport) {
       await this.owner();
       validateCatalog(catalog, this.address);
+      playback.prune(catalog);
       const next = this.store?.prepare(catalog, await this.distribution(catalog));
       const raw = JSON.stringify(next?.directory || storage.pack(catalog));
       parseCatalog(raw, this.address);
@@ -1596,7 +1598,7 @@ const Files = (() => {
       }
     }
 
-    #thumbnailSession(entry) {
+    #entrySession(entry) {
       const { catalog, seed } = this;
       const attempt = this.#unlockAttempt;
       check(catalog?.files.includes(entry), "This listing changed. Reopen the file.");
@@ -1606,8 +1608,21 @@ const Files = (() => {
       };
     }
 
+    async setPlayback(entry, tracks) {
+      this.requireClean();
+      const active = this.#entrySession(entry);
+      await this.owner();
+      active();
+      const updated = await playback.prepare(this, entry, tracks, active);
+      active();
+      const catalog = { ...this.catalog, files: [...this.catalog.files] };
+      catalog.files[catalog.files.indexOf(entry)] = updated;
+      await this.writeCatalog(catalog, active);
+      return this.sign(catalog);
+    }
+
     async readThumbnail(entry) {
-      const active = this.#thumbnailSession(entry);
+      const active = this.#entrySession(entry);
       if (this.#guestEntry) {
         check(entry === this.#guestEntry && this.#guestKey, "Unlock this file with its password.");
       }
@@ -1621,7 +1636,7 @@ const Files = (() => {
 
     async setThumbnail(entry, jpeg) {
       this.requireClean();
-      const active = this.#thumbnailSession(entry);
+      const active = this.#entrySession(entry);
       await this.owner();
       if (entry.envelope) await this.checkSelection();
       if (jpeg !== null) check(await this.#supportsUpload(), "Update EpixNet to add a thumbnail.");
@@ -1845,7 +1860,7 @@ const Files = (() => {
       return stats.peers.map(({ peer, availability }) => {
         const { size, have, map, age } = availability || {};
         const known = size === stored && Number.isSafeInteger(have) && have >= 0 && have <= size &&
-          Number.isSafeInteger(age) && age >= 0 && typeof map === "string" && /^[hp.]{1,100}$/.test(map);
+          Number.isSafeInteger(age) && age >= 0 && age < 90 && typeof map === "string" && /^[hp.]{1,100}$/.test(map);
         return { peer, coverage: known ? { have, map, age, percent: Math.floor(100 * have / size) } : null };
       });
     }
@@ -1855,6 +1870,7 @@ const Files = (() => {
       active();
       const raw = await this.cmd("fileReadRange", { inner_path, offset, length, sha512: entry.sha512, mirror: true });
       active();
+      check(typeof raw === "string", "File range unavailable.");
       const bytes = decode(raw);
       check(bytes.length === length, "Incomplete public file range.");
       return bytes;

@@ -93,14 +93,28 @@ async function respond(event, token) {
 const pendingSaves = new Map();
 const SAVE_STEP = 1024 * 1024;
 
+// An archive can skip inaccessible files. It has no final byte count
+// until the central directory is ready. Keep fixed-size saves strict.
+function validSave({channel, name, size}) {
+  if (typeof name !== "string" || !name || name.length > 300 ||
+      /[\\/\p{Cc}\p{Cf}\p{Cs}]/u.test(name)) return false;
+  if (channel === "epix-files/zip/1") return size === undefined && name.endsWith(".zip");
+  return channel === "epix-files/save/1" && Number.isSafeInteger(size) && size > 0;
+}
+
+function validBlock(data, size, cursor) {
+  if (!(data instanceof Uint8Array) || !data.length || data.length > SAVE_STEP) return false;
+  return size === undefined ? Number.isSafeInteger(cursor + data.length) :
+    data.length === Math.min(size - cursor, SAVE_STEP);
+}
+
 function registerSave(event) {
-  const {channel, token, name, size} = event.data || {};
-  if (channel !== "epix-files/save/1" || event.source?.type !== "window" ||
+  const {token, name, size} = event.data || {};
+  if (!validSave(event.data || {}) || event.source?.type !== "window" ||
       event.origin !== new URL(self.registration.scope).origin) return;
   const port = event.ports[0];
   if (!port || typeof token !== "string" || !/^[0-9a-f]{32}$/.test(token) ||
-      pendingSaves.has(token) || !Number.isSafeInteger(size) || size <= 0 ||
-      typeof name !== "string" || !name || name.length > 300 || /[\\/\p{Cc}\p{Cf}\p{Cs}]/u.test(name)) return;
+      pendingSaves.has(token)) return;
 
   let output, cursor = 0, waiting = false, closed = false;
   let timer = setTimeout(cancel, 30000);
@@ -120,8 +134,12 @@ function registerSave(event) {
   port.onmessageerror = cancel;
   port.onmessage = ({data}) => {
     if (closed) return;
-    if (!waiting || !(data instanceof Uint8Array) ||
-        data.length !== Math.min(size - cursor, SAVE_STEP)) return cancel();
+    if (!waiting) return cancel();
+    if (size === undefined && data === "done" && cursor > 0) {
+      output.close();
+      return finish("done");
+    }
+    if (!validBlock(data, size, cursor)) return cancel();
     clearTimeout(timer);
     waiting = false;
     cursor += data.length;
@@ -148,8 +166,8 @@ function registerSave(event) {
     const safe = encodeURIComponent(name).replace(/['()*]/g, c => "%" + c.codePointAt(0).toString(16));
     return new Response(stream, {headers: {
       "Content-Disposition": "attachment; filename*=UTF-8''" + safe,
-      "Content-Type": "application/octet-stream",
-      "Content-Length": String(size),
+      "Content-Type": size === undefined ? "application/zip" : "application/octet-stream",
+      ...(size === undefined ? {} : { "Content-Length": String(size) }),
       "Cache-Control": "private, no-store",
       "X-Content-Type-Options": "nosniff",
       "Cross-Origin-Resource-Policy": "same-origin",
