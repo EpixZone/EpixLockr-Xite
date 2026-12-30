@@ -55,11 +55,17 @@ def main():
     if not args.workspace.is_dir():
         parser.error("Pass an existing directory as --workspace")
     with tempfile.TemporaryDirectory(prefix="lockr-scale-build-") as build:
-        binary = Path(build).resolve() / "scale_native"
+        name = "upload_native" if args.uploads else "scale_native"
+        binary = Path(build).resolve() / (name + (".exe" if os.name == "nt" else ""))
         compile_test(args.epixnet.resolve(), binary, args.uploads)
         with tempfile.TemporaryDirectory(prefix="lockr-scale-", dir=args.workspace) as profile:
-            command = ["node", HERE / "upload.native.cjs", binary] if args.uploads else [binary]
-            subprocess.run(command, cwd=profile, check=True)
+            if args.uploads:
+                # Run the local driver beside its freshly compiled test binary.
+                subprocess.run(["node", HERE / "upload.native.cjs"], cwd=binary.parent,
+                               env=dict(os.environ, LOCKR_TEST_PROFILE=str(Path(profile).resolve())),
+                               check=True)
+            else:
+                subprocess.run([binary], cwd=profile, check=True)
 
 
 if __name__ == "__main__":

@@ -8,8 +8,12 @@ const ObjectStore = (() => {
   const limit = 8 * 1024 * 1024;
   const root = "content.json";
   const base = "data/public/";
-  const staging = /^data\/staging\/[0-9a-f]{32}\/[0-9]{1,3}\.bin$/;
-  const passive = /\.(png|jpe?g|webp|avif|gif|bmp|tiff?|ico|heic|heif|mp3|m4a|aac|ogg|oga|opus|wav|flac|webm|mp4|m4v|mov|ogv|mkv|avi|pdf|zip|7z|tar|gz|bz2|xz|rar|txt|md|csv|tsv|bin)$/i;
+  const staging = /^data\/staging\/[0-9a-f]{32}\/\d{1,3}\.bin$/;
+  const passive = new Set([
+    "png", "jpg", "jpeg", "webp", "avif", "gif", "bmp", "tif", "tiff", "ico", "heic", "heif",
+    "mp3", "m4a", "aac", "ogg", "oga", "opus", "wav", "flac", "webm", "mp4", "m4v", "mov", "ogv", "mkv", "avi",
+    "pdf", "zip", "7z", "tar", "gz", "bz2", "xz", "rar", "txt", "md", "csv", "tsv", "bin"
+  ]);
   const optional = "^[^/]+$";
   const ignore = "^data/staging/.*$";
   const hash = /^[a-f0-9]{64}$/;
@@ -20,10 +24,15 @@ const ObjectStore = (() => {
   }
 
   function validName(name) {
-    return typeof name === "string" && name && name === name.trim() && !name.startsWith(".") &&
+    return typeof name === "string" && name.length > 0 && name === name.trim() && !name.startsWith(".") &&
       !/[. ]$|[\\/:*?"<>|\u0000-\u001f\u007f-\u009f\u061c\u200c-\u200f\u2028-\u202e\u2066-\u206f\ufeff\ud800-\udfff]/u.test(name) &&
       !/^(con|prn|aux|nul|conin\$|conout\$|git~1|com[1-9]|lpt[1-9])(\.|$)/i.test(name) && key(name) !== root &&
       encoder.encode(name).length <= 255;
+  }
+
+  function supportsName(name) {
+    const extension = /\.([a-z0-9]+)$/i.exec(name)?.[1];
+    return passive.has(extension?.toLowerCase());
   }
 
   function validPath(path, page = false) {
@@ -31,7 +40,7 @@ const ObjectStore = (() => {
     const parts = path.slice(base.length).split("/");
     const name = parts.pop();
     return parts.length <= 8 && parts.every(validName) &&
-      (page ? name === root : validName(name) && passive.test(name));
+      (page ? name === root : validName(name) && supportsName(name));
   }
 
   function storedSize(entry) {
@@ -118,7 +127,7 @@ const ObjectStore = (() => {
   function checkEdit(address, original, payload) {
     const site = JSON.parse(original);
     const next = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(
-      Uint8Array.from(atob(payload), c => c.charCodeAt(0))));
+      Uint8Array.from(atob(payload), c => c.codePointAt(0))));
     const additions = [], pins = [];
     for (const [name, rules] of Object.entries(next.includes)) {
       const prior = site.includes?.[name];
@@ -239,7 +248,7 @@ const ObjectStore = (() => {
       const raw = atob(data.content_base64);
       check(raw.length === length, "Incomplete staged data.");
       const bytes = new Uint8Array(length);
-      for (let i = 0; i < length; i++) bytes[i] = raw.charCodeAt(i);
+      for (let i = 0; i < length; i++) bytes[i] = raw.codePointAt(i);
       this.#digest.update(bytes);
       this.#offset += length;
       return bytes;
@@ -272,7 +281,6 @@ const ObjectStore = (() => {
     }
   }
 
-  const supportsName = name => passive.test(name);
   return { Transfer, storedSize, validName, supportsName, validPath, paths, path, pageFor,
     prepare, seal, sign, join, open, staging, draft, checkEdit };
 })();

@@ -135,7 +135,7 @@ const Files = (() => {
     check(typeof base64 === "string", "Missing file data.");
     const raw = atob(base64);
     const bytes = new Uint8Array(raw.length);
-    for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+    for (let i = 0; i < raw.length; i++) bytes[i] = raw.codePointAt(i);
     return bytes;
   }
   function metadata(value) {
@@ -156,27 +156,30 @@ const Files = (() => {
     ids.add(id);
   }
 
+  function validateStorage(entry) {
+    check(Number.isSafeInteger(entry.size) && entry.size > 0);
+    if (isObject(entry)) {
+      check(matches(messageId, entry.sha512));
+      if (entry.layout === 3) check(!entry.envelope && !entry.object);
+      objects.storedSize(entry);
+    } else {
+      check(entry.layout === undefined && chunks(entry.size) <= LEGACY_PARTS);
+      if (entry.envelope) check(!Object.hasOwn(entry, "sha512"));
+    }
+  }
+
   // A file keeps its ID when rotated, but its chunks move to a new object.
   // Never let cleanup target an object that is still in use.
-  const validPublicPath = objects.validPath;
-  function validateCatalogFiles(catalog, lockrAddress) {
+  function validateCatalogFiles(catalog, lockrAddress, access) {
     const ids = new Set();
     const objectIds = new Set();
     for (const entry of catalog.files) {
       registerId(ids, entry?.id);
       registerId(objectIds, entry.object ?? entry.id);
-      check(Number.isSafeInteger(entry.size) && entry.size > 0);
-      if (isObject(entry)) {
-        check(matches(messageId, entry.sha512));
-        if (entry.layout === 3) check(!entry.envelope && !entry.object);
-        objects.storedSize(entry);
-      } else {
-        check(entry.layout === undefined && chunks(entry.size) <= LEGACY_PARTS);
-        if (entry.envelope) check(!Object.hasOwn(entry, "sha512"));
-      }
+      validateStorage(entry);
       check(Number.isSafeInteger(entry.created) && entry.created > 0 && entry.created < 8_640_000_000_000_000);
       if (Object.hasOwn(entry, "envelope")) {
-        validateEncryptedEntry(entry, lockrAddress, catalog.access || (catalog.indexed && catalog.protected));
+        validateEncryptedEntry(entry, lockrAddress, access);
       } else {
         check(!Object.hasOwn(entry, "sealed"));
         metadata(entry);
@@ -187,7 +190,7 @@ const Files = (() => {
     check(Array.isArray(catalog.retired) && catalog.retired.length <= MAX_FILES);
     for (const item of catalog.retired) {
       registerId(objectIds, item?.id);
-      if (item.publicFile) check(item.count === 1 && validPublicPath(item.publicFile));
+      if (item.publicFile) check(item.count === 1 && objects.validPath(item.publicFile));
       check(Number.isSafeInteger(item.count) && item.count > 0 && item.count <= LEGACY_PARTS);
     }
   }
@@ -197,6 +200,19 @@ const Files = (() => {
   function parseCatalog(raw, lockrAddress) {
     check(typeof raw === "string" && encoder.encode(raw).length <= CATALOG_LIMIT, capacityError);
     return validateCatalog(JSON.parse(raw), lockrAddress);
+  }
+
+  function validateAccess(catalog) {
+    if (Object.hasOwn(catalog, "access")) {
+      check(catalog.access?.v === 1 && typeof catalog.access.data === "string" && catalog.access.data.length <= ACCESS_LIMIT);
+    }
+    const access = catalog.access || (catalog.indexed && catalog.protected);
+    if (Object.hasOwn(catalog, "memberships")) {
+      const list = catalog.memberships;
+      check(access && Array.isArray(list) && new Set(list).size === list.length);
+      for (const notice of list) cipher.validateMembership(notice);
+    }
+    return access;
   }
 
   function validateCatalog(catalog, lockrAddress) {
@@ -210,15 +226,8 @@ const Files = (() => {
       const pattern = key === "blocked" ? address : messageId;
       check(Array.isArray(ids) && ids.length <= MODERATION_LIMIT && ids.every(id => matches(pattern, id)));
     }
-    if (Object.hasOwn(catalog, "access")) {
-      check(catalog.access?.v === 1 && typeof catalog.access.data === "string" && catalog.access.data.length <= ACCESS_LIMIT);
-    }
-    if (Object.hasOwn(catalog, "memberships")) {
-      const list = catalog.memberships;
-      check((catalog.access || (catalog.indexed && catalog.protected)) && Array.isArray(list) && new Set(list).size === list.length);
-      for (const notice of list) cipher.validateMembership(notice);
-    }
-    validateCatalogFiles(catalog, lockrAddress);
+    const access = validateAccess(catalog);
+    validateCatalogFiles(catalog, lockrAddress, access);
     const tree = publicTree.index(catalog);
     if (catalog.files.some(isObject)) {
       const active = objects.paths(catalog, tree);
@@ -1435,7 +1444,7 @@ const Files = (() => {
       // inherited grant, verified reader key or directory revision creates an
       // independent draft and cannot silently reuse another file's key.
       const rule = access?.rule;
-      const sorted = items => items ? [...items].sort() : [];
+      const sorted = items => items ? [...items].sort(shares.compareEncoded) : [];
       const upload = cipher.uploadId([
         this.address, this.signer, cipher.digest(this.raw), file.name, file.size, media(file.type, file.name),
         options.folder, sorted(rule?.people), sorted(rule?.groups), sorted(rule?.exclude?.people),
@@ -1540,7 +1549,7 @@ const Files = (() => {
       return result;
     }
 
-    async upload(file, recipients, progress, options = {}) {
+    async #checkUpload(file, recipients, options) {
       this.requireClean();
       await this.owner();
       check(!this.store || options.folder, "Choose a folder before uploading.");
@@ -1555,6 +1564,11 @@ const Files = (() => {
       const named = this.indexed && recipients === null && objects.supportsName(file.name);
       if (this.indexed && recipients === null) check(objects.validName(file.name), "Choose a portable file name.");
       if (!named && !resumable) this.checkManifest(snapshot, chunks(file.size));
+      return { resumable, named };
+    }
+
+    async upload(file, recipients, progress, options = {}) {
+      const { resumable, named } = await this.#checkUpload(file, recipients, options);
       const id = acl.id();
       const entry = { id, created: Date.now(), size: file.size };
       const details = metadata(file);

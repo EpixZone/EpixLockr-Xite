@@ -2021,12 +2021,16 @@
       }, field("Vote as " + xid, choice)));
   }
 
+  function listingVote(item, ballot, signedIn) {
+    if (ballot?.own) return node("small", "You voted · " + IndexPolicy.reasons[ballot.own]);
+    if (!signedIn) return button("Select xID to vote", chooseXid, "", "moderation");
+    return button("Vote", () => reviewListing(item, true), "", "moderation");
+  }
+
   function listingRow(item) {
     const ballot = manager.ballot(item);
     const signedIn = Files.selectedXid(manager.moderation.site);
-    const vote = ballot?.own
-      ? node("small", "You voted · " + IndexPolicy.reasons[ballot.own])
-      : button(signedIn ? "Vote" : "Select xID to vote", signedIn ? () => reviewListing(item, true) : chooseXid, "", "moderation");
+    const vote = listingVote(item, ballot, signedIn);
     const details = group("grow listing-details", node("strong", item.name), node("code", item.address));
     if (item.xid) details.append(node("small", "Listed by " + item.xid));
     details.append(voteSummary(ballot));

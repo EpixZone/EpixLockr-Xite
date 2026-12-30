@@ -6,7 +6,9 @@ use std::io::{self, BufRead, Write};
 
 #[tokio::main]
 async fn main() {
-    let root = std::env::current_dir().unwrap().join("profile");
+    let workspace =
+        std::env::var_os("LOCKR_TEST_PROFILE").expect("run through scale.native.py --uploads");
+    let root = std::path::PathBuf::from(workspace).join("profile");
     let state = AppState::with_data_dir("upload-test", &root);
     let address = if let Some(address) = std::env::args().nth(1) {
         assert_eq!(state.restore_xites().await, 1);

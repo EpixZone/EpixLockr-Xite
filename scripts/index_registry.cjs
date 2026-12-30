@@ -12,7 +12,7 @@ try {
   if (config?.snapshot !== "removals.json" || config.policyId !== policyId ||
       !registry.accept(snapshot, { trustedCheckpoint: config.checkpoint }).ok ||
       !registry.records.every(row => row.subjectKind === "address" && row.action === "remove")) {
-    throw new Error();
+    throw new Error("Unverified legacy removal registry");
   }
   process.stdout.write(JSON.stringify(registry.records.map(row => row.removedKey)));
 } catch {

@@ -69,11 +69,15 @@ class PolicyTest(unittest.TestCase):
             original = xite / "data/users/someone.epix/data.json"
             original.parent.mkdir(parents=True)
             original.write_bytes(b"old data")
-            with self.assertRaisesRegex(RuntimeError, "Signing failed"):
+
+            def fail_signing():
                 with index.clean_tree(profile, xite, True):
                     self.assertEqual(list(xite.iterdir()), [])
                     (xite / "content.json").write_bytes(b"new")
                     raise RuntimeError("Signing failed")
+
+            with self.assertRaisesRegex(RuntimeError, "Signing failed"):
+                fail_signing()
             self.assertEqual(original.read_bytes(), b"old data")
             self.assertFalse((xite / "content.json").exists())
 

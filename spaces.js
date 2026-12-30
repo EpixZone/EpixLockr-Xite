@@ -82,11 +82,12 @@ const Spaces = (() => {
   }
 
   class Manager {
+    moderation = null;
+
     constructor(call, site) {
       this.call = call;
       this.address = site.content.address;
       this.directory = site.content.lockr_directory;
-      this.moderation = null;
       check(cipher.isLockrAddress(this.address) && site.content.lockr_manager === true &&
         !site.content.merged_type, "Invalid Lockr manager.");
     }
