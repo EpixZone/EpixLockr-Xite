@@ -10,6 +10,7 @@ const {Library} = require("../library.js");
 const objects = require("../object-store.js");
 const cipher = require("../vendor/crypto.js");
 const {id} = require("../access.js");
+const makeThumbnail = require("./thumbnail-fixture.cjs");
 
 const step = 1024 * 1024;
 const blocks = process.env.LOCKR_LARGE_TEST ? 256 : 2;
@@ -114,7 +115,18 @@ async function run() {
       assert.deepEqual(end,Uint8Array.of((blocks-1)%251,blocks%251,blocks%251));
       assert.ok(node.reads.length > 0 && node.reads.every(start => start >= (blocks-1)*slice));
       reader.close();
-      console.log(encrypted ? "Encrypted" : "Public",file.size,"bytes with process restart, signed page and tail seek passed");
+      assert.equal(node.library.details(entry).thumbnail, undefined);
+      await node.library.setThumbnail(entry, makeThumbnail());
+      const [published] = node.library.catalog.files;
+      const item = node.library.details(published).thumbnail;
+      assert.equal(item.size, makeThumbnail().length + (encrypted ? cipher.OVERHEAD : 0));
+      assert.equal(!!published.thumbnail, !encrypted);
+      node.reads.length = 0;
+      assert.deepEqual(await node.library.readThumbnail(published), makeThumbnail());
+      assert.deepEqual(node.reads, [0]);
+      await node.library.setThumbnail(published, null);
+      assert.equal(node.library.details(node.library.catalog.files[0]).thumbnail, undefined);
+      console.log(encrypted ? "Encrypted" : "Public",file.size,"bytes with process restart, signed page, tail seek and opt-in thumbnail passed");
       node.sent.length = node.reads.length = 0;
     }
   } finally {

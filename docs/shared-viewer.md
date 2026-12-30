@@ -46,6 +46,16 @@ Lockr ships a local copy of EpixFrame's `dist/epix-save.js` as
 The three shared PDF assets remain the only scripts a consuming Xite
 needs from Lockr for PDF rendering.
 
+## View a public thumbnail on request
+
+For a Lockr file card, **…** then **Show thumbnail** requests only the
+signed indexes and separate optional JPEG. Custom interfaces can call
+`await files.thumbnail(href, signal)` from an explicit user action.
+The result contains a JPEG Blob and its signed hash. Revoke any object
+URL when the preview closes. A missing preview leaves the file link
+usable. Keep encrypted previews in Lockr after the recipient unlocks
+the file.
+
 ## Let editors attach files from Lockr
 
 Use an EpixNet release with the wrapper's Xite picker and matching

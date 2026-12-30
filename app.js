@@ -11,7 +11,8 @@
   let exploring = false, indexTimer, indexSearch = "";
   let library, cmd, busy = false, view = "folder", timer, linked = query.get("file");
   let folderId = null, folderType = null, folderPage = 0;
-  let unlocked, scanTimer, activity;
+  let unlocked, scanTimer, activity, dialogThumbnail;
+  const rowThumbnails = new Map();
   let filePage = 0, fileIndex, typesExpanded = false;
   const pageSize = 40;
   const icons = {
@@ -89,6 +90,8 @@
   }
   function discardPreview() {
     FilePreview.close();
+    dialogThumbnail?.clear();
+    dialogThumbnail = null;
   }
   function close() {
     discardPreview();
@@ -142,6 +145,11 @@
         control.hidden = true;
         bar.removeAttribute("value");
         text.textContent = "Verifying and signing…";
+        return;
+      }
+      if (phase === "thumbnail") {
+        text.textContent = "Creating thumbnail locally…";
+        bar.removeAttribute("value");
         return;
       }
       const verb = { checking: "Checking saved data", uploading: "Uploading", download: "Downloading" }[phase];
@@ -222,6 +230,7 @@
 
   // Do not retain a key or reuse private results across unlock sessions.
   function syncNames(key) {
+    if (!key) clearRowThumbnails();
     if (!!key === !!unlocked) return;
     unlocked = key ? new WeakMap() : null;
     fileIndex = null;
@@ -413,6 +422,7 @@
 
   function render() {
     clearTimeout(scanTimer);
+    clearRowThumbnails();
     const lockr = library;
     syncNames(lockr.seed);
     if (fileIndex && fileIndex.files !== lockr.catalog.files) fileIndex = null;
@@ -508,11 +518,63 @@
     body.append(node("p", "No files to show yet.", "note"));
   }
 
+  // Only an explicit click may read thumbnail bytes. A private descriptor
+  // comes from unlocked metadata, never from the public listing.
+  function hasThumbnail(entry, details) {
+    return !!(entry.envelope ? details?.thumbnail : entry.thumbnail);
+  }
+
+  async function thumbnailBlob(lockr, entry, target) {
+    const bytes = await lockr.readThumbnail(entry);
+    try {
+      if (!target.isConnected || (library !== lockr && guest !== lockr)) return;
+      if (entry.envelope && lockr !== guest && !lockr.seed) return;
+      return new Blob([bytes], { type: "image/jpeg" });
+    } finally {
+      bytes.fill(0);
+    }
+  }
+
+  function clearRowThumbnails() {
+    for (const thumb of rowThumbnails.values()) thumb.clear();
+    rowThumbnails.clear();
+  }
+
+  function fileTile(entry, kind, label) {
+    if (!hasThumbnail(entry, detailsFor(entry))) return group("tile " + kind, icon(kind));
+    const image = Object.assign(node("img"), { alt: "", hidden: true });
+    const tile = button("", toggle, "tile thumbnail " + kind, kind);
+    tile.append(image);
+    function describe(visible) {
+      tile.title = visible ? "Hide thumbnail" : "Show thumbnail";
+      tile.setAttribute("aria-label", tile.title + " for " + label);
+      tile.setAttribute("aria-pressed", String(visible));
+      image.hidden = !visible;
+    }
+    async function toggle() {
+      if (rowThumbnails.has(entry)) return rowThumbnails.get(entry).clear();
+      const blob = await thumbnailBlob(library, entry, tile);
+      if (!blob || !tile.isConnected) return;
+      const url = URL.createObjectURL(blob);
+      function clear() {
+        image.removeAttribute("src");
+        URL.revokeObjectURL(url);
+        rowThumbnails.delete(entry);
+        describe(false);
+      }
+      rowThumbnails.set(entry, { blob, clear });
+      describe(true);
+      image.src = url;
+    }
+    describe(false);
+    return tile;
+  }
+
   function fileRows(body, visible, count) {
     const list = group("rows");
     for (const { entry, label, kind } of visible) {
       const open = () => openEntry(entry);
-      const row = group(view === "folder" ? "row folder-file" : "row", group("tile " + kind, icon(kind)),
+      const row = group(view === "folder" ? "row folder-file" : "row", fileTile(entry, kind, label),
         group("grow", button(label, open, "row-title"), node("small", size(entry.size))),
         visibility(entry.envelope ? "encrypted" : "public"),
         node("small", new Date(entry.created).toLocaleDateString(), "date"),
@@ -1540,9 +1602,48 @@
     show("Manage file access", editor);
   }
 
-  function uploadField() {
+  function supportedThumbnail(file) {
+    return !!file && typeof Thumbnails !== "undefined" && Thumbnails.supports(file);
+  }
+
+  async function canGenerateThumbnail() {
+    if (typeof Thumbnails === "undefined") return false;
+    try { return (await host("serverInfo"))?.file_upload === true; }
+    catch { return false; }
+  }
+
+  function thumbnailChoice(encrypted, batch = false) {
+    const input = Object.assign(node("input"), { type: "checkbox", checked: false });
+    const title = batch ? "Create thumbnails for these images and videos" : "Create a thumbnail";
+    const access = encrypted ? "Encrypted for the same readers as the file." : "Anyone can see the thumbnail.";
+    const label = node("label", null, "choice thumbnail-choice");
+    label.append(input, group("", node("span", title), node("small", "Created on this device. " + access)));
+    return { input, label };
+  }
+
+  // Generation is optional. Pausing during a decode must stop the upload
+  // even when a browser reports a codec failure instead of AbortError.
+  async function generateThumbnail(file, options) {
+    const { signal } = options;
+    signal.throwIfAborted();
+    try {
+      options.thumbnail = await Thumbnails.generate(file, signal);
+    } catch {
+      delete options.thumbnail;
+    }
+    signal.throwIfAborted();
+  }
+
+  function savedThumbnail(lockr, entry) {
+    if (!entry) return false;
+    try { return hasThumbnail(entry, entry.envelope && lockr.details(entry)); }
+    catch { return false; }
+  }
+
+  function uploadField(changed) {
     const native = Object.assign(node("input"), { type: "file", required: true });
     const caption = "File";
+    native.onchange = () => changed(native.files[0]);
     if (!host.bindFilePicker) return { content: field(caption, native), value: () => native.files[0] };
 
     let selected;
@@ -1552,15 +1653,31 @@
     const content = group("actions", choose, info);
     host.bindFilePicker(choose, file => {
       selected = file;
+      changed(file);
       choose.textContent = "Change file";
       info.textContent = file.name + " · " + size(file.size);
       status("");
     }, () => {
       selected = null;
+      changed(null);
       content.replaceChildren(field(caption, native));
       status("Choose the file again using your browser.", true);
     });
     return { content: group("", node("small", caption), content), value: () => selected || native.files[0] };
+  }
+
+  async function uploadSelected(lockr, selected, recipients, options, requested, report) {
+    if (requested) {
+      report(0, selected.size, "thumbnail");
+      await generateThumbnail(selected, options);
+    }
+    const result = await lockr.upload(selected, recipients, (count, total, phase) => {
+      report(Math.min(count * 1048576, selected.size), selected.size, phase || "uploading");
+    }, options);
+    if (requested && !savedThumbnail(lockr, lockr.catalog.files[0])) {
+      return "Original uploaded without a thumbnail. You can add one later from the preview. " + (result || "");
+    }
+    return result;
   }
 
   async function upload() {
@@ -1569,16 +1686,21 @@
     const folder = folderId;
     const type = folderType;
     const isPublic = type === "public";
-    const file = uploadField();
+    const resumable = (await host("serverInfo"))?.file_upload === true;
+    const thumbnail = thumbnailChoice(!isPublic);
+    thumbnail.label.hidden = true;
+    const file = uploadField(selected => {
+      thumbnail.input.checked = false;
+      thumbnail.label.hidden = !resumable || !supportedThumbnail(selected);
+    });
     const policy = isPublic ? null : lockr.policy();
     const picker = isPublic ? null : grantPicker(policy, { folder, groups: [], people: [] }, "upload");
     const folders = isPublic ? lockr.catalog.folders : policy.folders;
     const name = folders.find(item => item.id === folder).name;
     const note = isPublic ? "Anyone can see the name and download this file. Use a unique name in this folder. Public media, documents and archives appear under data/public on disk." :
       "File size, sender and recipient count are public.";
-    const fields = [file.content, node("small", note)];
+    const fields = [file.content, node("small", note), thumbnail.label];
     if (picker) fields.push(picker.content);
-    const resumable = (await host("serverInfo"))?.file_upload === true;
     const restart = Object.assign(node("input"), { type: "checkbox" });
     if (resumable) {
       const label = node("label", null, "choice");
@@ -1595,7 +1717,8 @@
       const recipients = isPublic ? null :
         options.people.map(author => lockr.contacts.find(user => user.author === author));
       const paused = new AbortController();
-      const task = activity = { cancel: () => paused.abort() };
+      const task = { cancel: () => paused.abort() };
+      activity = task;
       const report = transferMeter("Pause", resumable ? task.cancel : null);
       const controls = Array.from(editor.elements).filter(control => !control.disabled);
       for (const control of controls) control.disabled = true;
@@ -1605,9 +1728,8 @@
       }
       restart.checked = false;
       try {
-        const result = await lockr.upload(selected, recipients, (count, total, phase) => {
-          report(Math.min(count * 1048576, selected.size), selected.size, phase || "uploading");
-        }, options);
+        const requested = !thumbnail.label.hidden && thumbnail.input.checked;
+        const result = await uploadSelected(lockr, selected, recipients, options, requested, report);
         close();
         await select("folder", folder, type);
         return result;
@@ -1645,7 +1767,98 @@
     if (lockr === library) viewFile(lockr, entry, lockr.details(entry));
   }
 
-  function fileActions(lockr, entry, details, content) {
+  async function updateThumbnail(lockr, entry, bytes) {
+    if (lockr !== library || !lockr.own) throw new Error("Reopen the file in your Lockr.");
+    const result = await lockr.setThumbnail(entry, bytes);
+    if (lockr === library) {
+      unlocked?.delete(entry);
+      close();
+      render();
+    }
+    return result;
+  }
+
+  function captureControl(lockr, entry, player, signal, image, replace) {
+    const source = image ? "image" : "paused frame";
+    const caption = replace ? "Replace thumbnail with " + source : "Use " + source + " as thumbnail";
+    const ready = () => image ? player.complete && player.naturalWidth > 0 :
+      player.paused && !player.seeking && player.readyState >= 2;
+    const capture = button(caption, async () => {
+      if (!ready() || signal.aborted) throw new Error("Wait for the image or pause on a loaded frame.");
+      const bytes = await Thumbnails.capture(player, signal);
+      signal.throwIfAborted();
+      return updateThumbnail(lockr, entry, bytes);
+    });
+    const access = entry.envelope ? "Only this file’s readers can see its thumbnail." : "This thumbnail will be public.";
+    const controls = group("capture-thumbnail", capture, node("small", access));
+    const update = () => {
+      capture.disabled = !ready();
+      if (!image) capture.textContent = capture.disabled ? "Pause to use this frame" : caption;
+    };
+    for (const event of ["load", "loadeddata", "play", "pause", "seeking", "seeked"]) {
+      player.addEventListener(event, update, { signal });
+    }
+    update();
+    signal.addEventListener("abort", () => controls.remove(), { once: true });
+    return controls;
+  }
+
+  function thumbnailPanel(lockr, entry, details, content) {
+    const available = hasThumbnail(entry, details);
+    const owner = !picker && lockr.own && lockr !== guest;
+    const photo = Object.assign(node("img", null, "file-thumbnail"), { hidden: true, alt: "Thumbnail for " + details.name });
+    const toggle = button("Show thumbnail", async () => {
+      if (url) return clear();
+      const blob = await thumbnailBlob(lockr, entry, photo);
+      if (blob && dialogThumbnail === view) display(blob);
+    });
+    let url;
+    function clear() {
+      photo.hidden = true;
+      if (!url) return;
+      photo.removeAttribute("src");
+      URL.revokeObjectURL(url);
+      url = null;
+      toggle.textContent = "Show thumbnail";
+    }
+    function display(blob) {
+      url = URL.createObjectURL(blob);
+      photo.src = url;
+      photo.hidden = false;
+      toggle.textContent = "Hide thumbnail";
+    }
+    function mount(actions) {
+      dialogThumbnail = view;
+      if (!available) return;
+      actions.append(toggle);
+      if (owner) actions.append(button("Remove thumbnail", () => updateThumbnail(lockr, entry, null)));
+      const row = rowThumbnails.get(entry);
+      if (row) {
+        display(row.blob);
+        row.clear();
+      }
+    }
+    async function watch(signal) {
+      const player = content.firstElementChild;
+      const kind = fileCategory(details);
+      if (url && kind === "video") player.poster = url;
+      photo.hidden = true;
+      toggle.hidden = true;
+      signal.addEventListener("abort", () => {
+        if (kind === "video") player.removeAttribute("poster");
+        toggle.hidden = false;
+        photo.hidden = !url;
+      }, { once: true });
+      if (!owner || !["image", "video"].includes(kind)) return;
+      if (await canGenerateThumbnail() && !signal.aborted && dialogThumbnail === view) {
+        content.append(captureControl(lockr, entry, player, signal, kind === "image", available));
+      }
+    }
+    const view = { photo, mount, clear, watch };
+    return view;
+  }
+
+  function fileActions(lockr, entry, details, content, thumbnail) {
     const actions = group("actions");
     const action = { audio: "Play audio", video: "Play video", image: "View image", pdf: "Read PDF" }[fileCategory(details)];
     if (action) {
@@ -1655,6 +1868,7 @@
         opened = FilePreview.open(lockr, entry, details, content);
         toggle.textContent = "Close preview";
         opened.addEventListener("abort", () => { toggle.textContent = action; }, { once: true });
+        return thumbnail.watch(opened);
       }, "primary");
       actions.append(toggle);
     }
@@ -1724,11 +1938,13 @@
   function viewFile(lockr, entry, details) {
     const title = details.name;
     const content = group("preview");
-    const actions = fileActions(lockr, entry, details, content);
+    const thumbnail = thumbnailPanel(lockr, entry, details, content);
+    const actions = fileActions(lockr, entry, details, content, thumbnail);
     if (lockr === guest) {
       actions.append(button("Lock file", close));
-      show(title, node("p", size(entry.size) + " · Shared with a password"), content, actions,
+      show(title, node("p", size(entry.size) + " · Shared with a password"), thumbnail.photo, content, actions,
         node("small", "Closing this window locks the file. Downloads you save will remain on this device."));
+      thumbnail.mount(actions);
       return;
     }
     if (picker) actions.append(picker.select(entry));
@@ -1744,7 +1960,8 @@
         if (entry.envelope) rememberName(entry, details);
         close();
         return select("folder", details.path.at(-1).id, entry.envelope ? "encrypted" : "public");
-      }, "plain", "folder")] : []), content, actions, ...([3, 4].includes(entry.layout) ? [peerPanel(lockr, entry)] : []));
+      }, "plain", "folder")] : []), thumbnail.photo, content, actions, ...([3, 4].includes(entry.layout) ? [peerPanel(lockr, entry)] : []));
+    thumbnail.mount(actions);
     if (!picker && !entry.envelope && lockr.catalog.comments) showComments(lockr, entry);
   }
 
@@ -2264,6 +2481,7 @@
   const picker = picking ? AttachmentPicker.create({
     root: $("attachments"), panel, node, group, button, show, close, run, size, render, status,
     busy: () => busy, lockrName, grantSummary, detailsFor, rememberName, unlock: unlockKey,
+    supportedThumbnail, canGenerateThumbnail, thumbnailChoice, generateThumbnail, savedThumbnail,
     state: () => ({ lockr: library, folder: folderId, type: folderType, destination: canUpload(library) })
   }) : null;
   addEventListener("pagehide", () => {

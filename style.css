@@ -191,7 +191,7 @@ video, dialog img { display: block; width: 100%; max-height: 50vh; background: #
 a.button { text-decoration: none; display: block; white-space: nowrap; color: var(--green) }
 a.button:hover { background: #eef4ee }
 @media (max-width: 560px) {
-  .row:has(> button.danger) .tile { display: none }
+  .row:has(> button.danger) .tile:not(.thumbnail) { display: none }
   .row:has(> button.danger) button { padding-inline: 6px; font-size: 13px }
 }
 .grants { display: grid; gap: 10px; min-width: 0; grid-template-columns: minmax(0, 1fr) }
@@ -320,8 +320,37 @@ dialog:has(.pdf-controls), dialog:has(video) { width: min(840px, 94vw) }
   #attachments .actions > * { flex: 1 1 auto }
   #attachments .actions .primary { order: -1; flex-basis: 100% }
   #attachments:not([hidden]) ~ #library .row:has([aria-pressed]) { flex-wrap: wrap }
-  #attachments:not([hidden]) ~ #library .row:has([aria-pressed]) .tile { display: none }
+  #attachments:not([hidden]) ~ #library .row:has([aria-pressed]) .tile:not(.thumbnail) { display: none }
   #attachments:not([hidden]) ~ #library .row:has([aria-pressed]) .grow { flex-basis: 98px }
+}
+
+/* A small image badge marks files with an optional thumbnail. */
+.tile.thumbnail {
+  position: relative; width: 48px; height: 48px; flex: none; padding: 0;
+  border: 1px solid transparent; overflow: hidden; display: flex;
+}
+.tile.thumbnail:hover { border-color: var(--green) }
+.tile.thumbnail > span:empty { display: none }
+.thumbnail[aria-pressed=false]::after {
+  content: ""; position: absolute; right: 1px; bottom: 1px; width: 13px; height: 11px;
+  background: radial-gradient(circle at 70% 27%, #fcde88 1.5px, transparent 2px),
+    linear-gradient(135deg, transparent 59%, #6eac89 60%),
+    linear-gradient(45deg, #c9efb8 45%, transparent 46%), var(--dark);
+  border: 2px solid white; border-radius: 4px;
+}
+.thumbnail img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover }
+dialog .file-thumbnail {
+  max-width: 480px; max-height: min(34dvh, 480px); border-radius: 12px;
+  margin: 0 auto; object-fit: contain; background: #f2f6f3;
+}
+.thumbnail-choice small { font-weight: 400; font-size: 13px; margin-top: 2px }
+.thumbnail-warnings { display: grid; gap: 6px; padding: 8px 0; overflow-wrap: anywhere }
+.capture-thumbnail { display: flex; flex-wrap: wrap; gap: 8px 12px; margin-top: 12px; align-items: center }
+.capture-thumbnail small { flex: 1 1 130px; font-size: 13px }
+@media (max-width: 550px) {
+  .tile.thumbnail { width: 38px; height: 38px }
+  .row:has(.thumbnail) { flex-wrap: wrap }
+  .row:has(.thumbnail) .grow { flex-basis: 98px }
 }
 
 /* Keep hidden controls out of the layout even when they normally use flex or grid. */

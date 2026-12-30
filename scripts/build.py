@@ -64,6 +64,7 @@ def public_sources():
     root_files = (
         "index.html", "favicon.svg", "app.js", "access.js", "identity.js", "library.js", "frame.js", "style.css",
         "attachment-picker.js", "spaces.js", "index-policy.js", "recipient-picker.js", "public-folders.js", "object-store.js", "collection.js",
+        "thumbnails.js", "thumbnail-store.js",
         "folder-shares.js", "folder-store.js", "preview.js", "preview-worker.js", "pdf-viewer.js", MANIFEST, CLONE_TEMPLATE,
     )
     sources = {name: ROOT / name for name in root_files}

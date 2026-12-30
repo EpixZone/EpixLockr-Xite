@@ -5,6 +5,7 @@ const assert = require("node:assert/strict");
 const { readFileSync } = require("node:fs");
 const { runInNewContext } = require("node:vm");
 const { randomBytes } = require("node:crypto");
+const { resolveObjectURL } = require("node:buffer");
 const Files = require("../library.js");
 const { hybrid } = require("./lockrs.cjs");
 
@@ -26,7 +27,8 @@ test("password links keep one complete token and file ID across EpixNet ports", 
 
 function element(tag) {
   return {
-    tag, children: [], value: "", textContent: "",
+    tag, children: [], value: "", textContent: "", isConnected: true,
+    removeAttribute(name) { delete this[name]; },
     append(...items) { this.children.push(...items); },
     replaceChildren(...items) { this.children = items; },
     showModal() { this.open = true; },
@@ -48,7 +50,7 @@ test("the guest view needs no xID, allows retry and clears access on close", asy
     return nodes.get(id);
   };
   const document = { getElementById: get, querySelector: get, createElement: element, body: element("body") };
-  let locked = 0, attempts = 0;
+  let locked = 0, attempts = 0, thumbnailReads = 0;
   const secret = randomBytes(18).toString("base64url");
   const visitor = {
     address: hybrid,
@@ -56,13 +58,18 @@ test("the guest view needs no xID, allows retry and clears access on close", asy
       assert.equal(token, share);
       if (!attempts++) throw new Error("Incorrect password");
       assert.equal(value, secret);
-      return { name: "Guest photo.png", type: "image/png" };
+      return { name: "Guest photo.png", type: "image/png", thumbnail: {id:"private"} };
+    },
+    async readThumbnail(entry) {
+      assert.equal(entry.id, file);
+      thumbnailReads++;
+      return Uint8Array.of(1, 2, 3);
     },
     lock() { locked++; }
   };
   const commands = [];
   const browser = {
-    document, location: { search }, URL, URLSearchParams, window: {}, addEventListener() {},
+    document, location: { search }, Blob, URL, URLSearchParams, window: {}, addEventListener() {},
     setTimeout: (...args) => setTimeout(...args).unref(), clearTimeout, FilePreview: { close() {} },
     Files: { ...Files, Library: { async passwordGuest(cmd, id) {
       assert.equal(id, file);
@@ -85,8 +92,16 @@ test("the guest view needs no xID, allows retry and clears access on close", asy
     if (attempts === 1) assert.equal(get("notice").textContent, "Incorrect password");
   }
   assert.equal(get("panel-title").textContent, "Guest photo.png");
-  assert.deepEqual(labels(), ["View image", "Download", "Lock file"]);
+  assert.deepEqual(labels(), ["View image", "Download", "Lock file", "Show thumbnail"]);
+  assert.equal(thumbnailReads, 0);
   await controls("button").at(-1).onclick();
+  assert.equal(thumbnailReads, 1);
+  const thumbnail = controls("img")[0];
+  const url = thumbnail.src;
+  assert.match(url, /^blob:/);
+  await controls("button")[2].onclick();
+  assert.equal(thumbnail.src, undefined);
+  assert.equal(resolveObjectURL(url), undefined);
   assert.equal(locked, 1);
   assert.equal(get("panel").open, false);
   assert.equal(body.children.length, 0);

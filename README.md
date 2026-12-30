@@ -162,6 +162,36 @@ draft and final file. Older nodes support up to 256 MiB without resume.
    Once **Verifying and signing** starts, keep the tab open until it
    finishes. The node checks the whole stored file before Lockr signs it.
 
+## Choose a thumbnail or video poster
+
+Thumbnail creation is off by default. On an updated EpixNet node, select
+a supported image or video and check **Create a thumbnail** before upload.
+In the attachment picker, **Create thumbnails for these images and videos**
+applies only to the new files in the current review. Later automatic
+pastes never inherit that choice.
+
+Lockr processes one file at a time on this device. For video, it tries a
+frame 10% into the clip, up to ten seconds in. It uses the first frame
+when the browser cannot determine the duration. Older browsers or an
+unsupported codec may skip the thumbnail. The original can still upload.
+
+For an existing file, open the image or play a video and pause on the
+frame you want. Choose **Use image as thumbnail** or **Use paused frame
+as thumbnail**. The owner can also replace or remove an existing
+thumbnail without uploading the original again.
+
+Click the thumbnail icon beside a file or choose **Show thumbnail** in
+its dialog. This requests a separate JPEG of up to 480 × 480 pixels and
+48 KiB. The viewer can use it as the poster when you play the video.
+Opening a folder does not fetch thumbnails. **Sync all Lockr** still
+includes optional files under the normal sync rules.
+
+Public thumbnails are visible to anyone. Encrypted thumbnails use the
+file's access rules and require the same unlock. Former readers and peers
+can keep copies they already received. If you turn a public file into an
+encrypted one, its previous public thumbnail may still be available to
+people who downloaded it.
+
 ## Attach files to a draft
 
 1. In a supported editor, choose **Attach from Lockr**, paste a screenshot

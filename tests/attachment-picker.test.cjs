@@ -93,7 +93,7 @@ function fixture() {
     catalog: { name: "Home", files, folders: [folder] }, raw: "revision-1", cmd: async () => site,
     readCatalog: async () => lockr.raw, announcements: [], contacts: [{author: reader, display_name: "team.epix"}],
     publicFolders: () => ({path: () => [folder]}), policy: () => policy,
-    details: entry => ({name: entry.name, path: [folder]}),
+    details: entry => ({name: entry.name, path: [folder], thumbnail: entry.thumbnail || entry.privatePicture}),
     lock() { this.seed = null; }, async refresh() {}, async loadFolder() {}, async prepareKeys() {},
     async upload(file, recipients, progress, options) {
       uploads.push({file, recipients, options});
@@ -107,6 +107,9 @@ function fixture() {
         entry.envelope = { boxes: [{},{}] };
         policy.files.push({id:entry.id, folder:options.folder, people:[], groups:[]});
       } else entry.folder = options.folder;
+      if (options.thumbnail && !lockr.skipThumbnail) {
+        entry[recipients ? "privatePicture" : "thumbnail"] = {id:Access.id()};
+      }
       files.unshift(entry);
     }
   };
@@ -115,7 +118,7 @@ function fixture() {
 
 // Exercise the real app and picker together. Replace only the wrapper, DOM
 // and owner storage, which have their own command and signing tests.
-async function page({encrypted = false, clone = false} = {}) {
+async function page({encrypted = false, clone = false, Thumbnails, resumable = true} = {}) {
   const fixtureData = fixture();
   const {lockr} = fixtureData;
   if (encrypted) Object.assign(lockr, {seed:"unlocked", activeAuthor:owner});
@@ -142,12 +145,15 @@ async function page({encrypted = false, clone = false} = {}) {
     location:{search:"?pick=1"}, URL, URLSearchParams, AbortController, File, window:{}, performance,
     addEventListener(name, callback) { events.set(name,callback); },
     setTimeout(callback, ms) { return setTimeout(callback, ms).unref(); }, clearTimeout,
-    FileCrypto, Access, Spaces:{Manager}, FilePreview:{close() {}},
+    FileCrypto, Access, Thumbnails, Spaces:{Manager}, FilePreview:{close() {}},
     Files:{...Files, Library: function () { return lockr; }},
     async requireXid() {},
     connectLockr(open, reset, frame, identity, sync, bind) {
       bind(caller, port);
-      open(async () => clone ? lockr.site : manager, "http://localhost:42222");
+      open(async command => {
+        if (command === "serverInfo") return {file_upload: resumable};
+        return clone ? lockr.site : manager;
+      }, "http://localhost:42222");
     }
   });
   for (const file of ["attachment-picker.js", "app.js"]) {
@@ -318,4 +324,76 @@ test("revoking owner access during a request stops signing and no results are se
   await p.submit();
   assert.equal(p.results().length,0);
   assert.equal(p.uploads.length,0);
+});
+
+const thumbnailInput = p => p.find("panel-body","label")
+  .find(element => element.className === "choice thumbnail-choice")?.children[0];
+
+test("picker thumbnail consent applies only to supported files in the reviewed batch", async () => {
+  const generated = [];
+  const jpeg = Uint8Array.of(1, 2, 3);
+  const Thumbnails = {
+    supports: file => file.type.startsWith("image/"),
+    async generate(file, signal) {
+      generated.push(file);
+      assert.ok(!signal.aborted);
+      return jpeg;
+    }
+  };
+  const p = await page({Thumbnails, encrypted:true});
+  p.request([screenshot(),new File(["notes"],"notes.txt")]);
+  await p.choose("Shared");
+  await p.review();
+  assert.equal(generated.length,0);
+  assert.equal(thumbnailInput(p).checked,false);
+  assert.match(p.text("panel-body"),/Encrypted for the same readers/);
+  p.find("panel-body","input")[0].checked = true;
+  thumbnailInput(p).checked = true;
+  await p.submit();
+  assert.equal(p.results()[0].keepOpen,true);
+  assert.equal(p.uploads[0].options.thumbnail,jpeg);
+  assert.equal(p.uploads[1].options.thumbnail,undefined);
+  p.request([screenshot()]);
+  await settle();
+  assert.equal(generated.length,1);
+  assert.equal(p.uploads[2].options.thumbnail,undefined);
+  assert.equal(p.results().length,2);
+});
+
+test("picker omits thumbnail controls on older nodes and never decodes unchecked uploads", async () => {
+  for (const resumable of [false,true]) {
+    const p = await page({Thumbnails:{supports:() => true,generate:assert.fail},resumable});
+    p.request([screenshot()]);
+    await p.choose();
+    await p.review();
+    assert.equal(!!thumbnailInput(p),resumable);
+    await p.submit();
+    assert.equal(p.uploads[0].options.thumbnail,undefined);
+    assert.equal(p.results().length,1);
+  }
+});
+
+test("picker warns on thumbnail decode and storage failures without repeating uploads", async () => {
+  for (const failStorage of [false,true]) {
+    const Thumbnails = {
+      supports:() => true,
+      async generate() {
+        if (!failStorage) throw new Error("Decode failed");
+        return Uint8Array.of(1, 2);
+      }
+    };
+    const p = await page({Thumbnails});
+    p.lockr.skipThumbnail = failStorage;
+    p.request([screenshot()]);
+    await p.choose();
+    await p.review();
+    thumbnailInput(p).checked = true;
+    await p.submit();
+    assert.equal(p.uploads.length,1);
+    assert.equal(p.results().length,0);
+    assert.match(p.text("panel-title"),/without thumbnails/);
+    await p.click("Attach links","panel-body");
+    assert.equal(p.results().length,1);
+    assert.equal(p.uploads.length,1);
+  }
 });

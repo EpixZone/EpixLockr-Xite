@@ -266,3 +266,18 @@ test("encrypted key backups bind the passphrase, scope and exact seed", async ()
   await assert.rejects(FileCrypto.unlock({ ...locked, N: 2 ** 25 }, password, scope));
   await assert.rejects(FileCrypto.lock(seed, "  ", scope));
 });
+
+test("a private thumbnail is authenticated separately from metadata, file chunks and other posters", () => {
+  const alice = person("q");
+  const poster = "12".repeat(16);
+  const {key, envelope} = FileCrypto.sealV2(header, [alice.contact]);
+  const sealed = FileCrypto.sealThumbnail(envelope, key, poster, bytes);
+  assert.deepEqual(FileCrypto.openThumbnail(envelope, key, poster, sealed), bytes);
+  assert.throws(() => FileCrypto.decrypt(envelope, key, -1, sealed));
+  assert.throws(() => FileCrypto.decrypt(envelope, key, 0, sealed));
+  assert.throws(() => FileCrypto.openThumbnail(envelope, key, "13".repeat(16), sealed));
+  assert.throws(() => FileCrypto.openThumbnail({...envelope, id: poster}, key, poster, sealed));
+  assert.throws(() => FileCrypto.sealThumbnail(envelope, key, poster, new Uint8Array(48 * 1024 + 1)));
+  sealed[1] ^= 1;
+  assert.throws(() => FileCrypto.openThumbnail(envelope, key, poster, sealed));
+});

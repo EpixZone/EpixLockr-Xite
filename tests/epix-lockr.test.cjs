@@ -3,7 +3,7 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const { createHash } = require("node:crypto");
-const { File } = require("node:buffer");
+const { File, resolveObjectURL } = require("node:buffer");
 const { readFileSync } = require("node:fs");
 const { createContext, runInContext } = require("node:vm");
 const {
@@ -467,7 +467,7 @@ test("the cloneable starter uses Epix Lockr in the dashboard and browser tab", (
 test("the browser loads the xID adapter before the library without CommonJS globals", () => {
   const page = readFileSync(require.resolve("../index.html"), "utf8");
   const browser = createContext({ FileCrypto: cipher, Access, TextEncoder, TextDecoder });
-  for (const [, name] of page.matchAll(/<script defer src="(identity|public-folders|object-store|folder-store|folder-shares|library)\.js">/g)) {
+  for (const [, name] of page.matchAll(/<script defer src="(identity|public-folders|object-store|thumbnails|thumbnail-store|folder-store|folder-shares|library)\.js">/g)) {
     const filename = require.resolve("../" + name + ".js");
     runInContext(readFileSync(filename, "utf8"), browser, { filename });
   }
@@ -1232,7 +1232,7 @@ test("public folder paths need no key, moves leave chunks intact and encryption 
   assert.throws(() => anonymous.details(anonymous.catalog.files[0]), /Unlock/);
 });
 
-async function libraryView(library, bindFilePicker, resumable = false) {
+async function libraryView(library, bindFilePicker, resumable = false, extras = {}) {
   const buttons = new Map();
   const elements = Object.create(null);
   let onSite;
@@ -1241,6 +1241,8 @@ async function libraryView(library, bindFilePicker, resumable = false) {
       tag, children: [], value: "", parentElement: {}, isConnected: true,
       get elements() { return controls(this).filter(item => ["input","button","select"].includes(item.tag)); },
       get lastElementChild() { return this.children.at(-1); },
+      get firstElementChild() { return this.children[0]; },
+      remove() { this.isConnected = false; },
       removeAttribute(name) { delete this[name]; },
       setAttribute(name, value) { this[name] = String(value); },
       showModal() { this.open = true; },
@@ -1269,7 +1271,8 @@ async function libraryView(library, bindFilePicker, resumable = false) {
     connectLockr(ready, close, frame, identity, update) {
       onSite = update;
       ready(host, "https://localhost");
-    }
+    },
+    ...extras
   });
   runInContext(readFileSync(require.resolve("../recipient-picker.js"), "utf8"), browser);
   runInContext(readFileSync(require.resolve("../app.js"), "utf8"), browser);
@@ -1576,6 +1579,188 @@ test("pause keeps the selected file and sharing choices available for resume", a
   assert.equal(uploads[0].options.signal.aborted, true);
   assert.equal(uploads[1].options.signal.aborted, false);
   assert.equal(elements.panel.open, false);
+});
+
+async function thumbnailUpload(Thumbnails, resumable = true) {
+  const folder = { name: "Media", id: Access.id(), parent: null };
+  const uploads = [];
+  const lib = {
+    own: true, catalog: { files: [], folders:[folder] }, refresh: noop, loadFolder: noop,
+    async upload(file, recipients, report, options) {
+      uploads.push({file, options});
+      this.catalog.files.unshift({id:Access.id(), name:file.name, size:file.size, folder:folder.id,
+        created:Date.now(), thumbnail:options.thumbnail && {id:Access.id()}});
+      return "Signed.";
+    }
+  };
+  const { buttons, elements } = await libraryView(lib, null, resumable, {Thumbnails});
+  await buttons.get("Media").onclick();
+  await elements.upload.onclick();
+  const [form] = elements["panel-body"].children;
+  const input = controls(form).find(item => item.type === "file");
+  const box = () => controls(form).find(item => item.className === "choice thumbnail-choice")?.firstElementChild;
+  const choose = file => { input.files = [file]; input.onchange(); };
+  async function submit() {
+    form.onsubmit({preventDefault:noop});
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  return {box, choose, submit, uploads, elements, form};
+}
+
+test("thumbnail generation starts only after explicit consent for the selected media file", async () => {
+  const calls = [];
+  const jpeg = Uint8Array.of(1,2,3);
+  const Thumbnails = {
+    supports:file => file === video,
+    async generate(file,signal) { calls.push({file,signal}); return jpeg; }
+  };
+  for (const resumable of [false,true]) {
+    const p = await thumbnailUpload(Thumbnails, resumable);
+    p.choose(video);
+    assert.equal(!!p.box(),resumable);
+    if (p.box()) p.box().checked = true;
+    p.choose(note);
+    assert.equal(p.box(),undefined);
+    p.choose(video);
+    assert.ok(!p.box()?.checked);
+    await p.submit();
+    assert.equal(p.uploads[0].options.thumbnail,undefined);
+  }
+  const p = await thumbnailUpload(Thumbnails);
+  p.choose(video);
+  p.box().checked = true;
+  assert.equal(calls.length,0);
+  await p.submit();
+  assert.equal(calls.length,1);
+  assert.equal(calls[0].file,video);
+  assert.equal(calls[0].signal,p.uploads[0].options.signal);
+  assert.equal(p.uploads[0].options.thumbnail,jpeg);
+  assert.equal(p.elements.notice.textContent,"Signed.");
+});
+
+test("a paused thumbnail decode stops the upload, a failed decode still uploads the original", async () => {
+  let tries = 0;
+  const p = await thumbnailUpload({
+    supports:() => true,
+    async generate(file,signal) {
+      if (!tries++) await new Promise(resolve => signal.addEventListener("abort",resolve,{once:true}));
+      throw new Error("Decoder stopped");
+    }
+  });
+  p.choose(video);
+  p.box().checked = true;
+  const work = p.submit();
+  controls(p.elements.notice).find(item => item.textContent === "Pause").onclick();
+  await work;
+  assert.equal(p.uploads.length,0);
+  assert.equal(p.form.lastElementChild.textContent,"Resume upload");
+  await p.submit();
+  assert.equal(p.uploads[0].file,video);
+  assert.equal(p.uploads[0].options.thumbnail,undefined);
+  assert.match(p.elements.notice.textContent,/Original uploaded without a thumbnail/);
+});
+
+function thumbnailLibrary() {
+  const entry = {id:Access.id(),name:"Movie.mp4",type:"video/mp4",size:1500,created:1,thumbnail:{id:Access.id()}};
+  const reads = [], writes = [];
+  const lib = {
+    own:true, catalog:{files:[entry]}, address:lockr, refresh:noop, prepareKeys:noop, announcements:[],
+    details:() => entry,
+    async readThumbnail(source) { reads.push(source); return Uint8Array.of(1,2,3); },
+    async setThumbnail(source,jpeg) { writes.push({source,jpeg}); }
+  };
+  return {entry, reads, writes, lib};
+}
+
+test("only requested thumbnails load, row images become posters and are revoked on close", async () => {
+  const {entry, reads, writes, lib} = thumbnailLibrary();
+  const state = new AbortController();
+  const player = {removeAttribute(name) { delete this[name]; }};
+  const FilePreview = {
+    open(lockr,source,details,container) {
+      assert.equal(source,entry);
+      container.replaceChildren(player);
+      return state.signal;
+    },
+    close() { if (player.poster) state.abort(); }
+  };
+  const {buttons,elements} = await libraryView(lib,null,true,{Blob,FilePreview});
+  assert.equal(reads.length,0);
+  const thumb = controls(elements.body).find(item => item["aria-label"] === "Show thumbnail for Movie.mp4");
+  await thumb.onclick();
+  const url = thumb.lastElementChild.src;
+  assert.ok(resolveObjectURL(url));
+  await buttons.get("Movie.mp4").onclick();
+  assert.equal(resolveObjectURL(url),undefined);
+  await buttons.get("Play video").onclick();
+  const poster = player.poster;
+  assert.ok(resolveObjectURL(poster));
+  assert.deepEqual(reads,[entry]);
+  await elements.close.onclick();
+  assert.equal(player.poster,undefined);
+  assert.equal(resolveObjectURL(poster),undefined);
+  await buttons.get("Movie.mp4").onclick();
+  assert.equal(reads.length,1);
+  await buttons.get("Remove thumbnail").onclick();
+  assert.deepEqual(writes,[{source:entry,jpeg:null}]);
+});
+
+test("an owner can capture an already loaded image or paused frame without a thumbnail read", async () => {
+  for (const image of [false,true]) {
+    const {entry, lib, reads, writes} = thumbnailLibrary();
+    if (image) Object.assign(entry,{name:"Image.png",type:"image/png",thumbnail:undefined});
+    const player = Object.assign(new EventTarget(), {complete:true,naturalWidth:10,paused:false,readyState:2});
+    const controller = new AbortController();
+    const jpeg = Uint8Array.of(1,2,3);
+    const Thumbnails = {async capture(element,signal) {
+      assert.equal(element,player);
+      assert.equal(signal,controller.signal);
+      return jpeg;
+    }};
+    const FilePreview = {close:noop,open(lockr,entry,details,container) {
+      container.replaceChildren(player);
+      return controller.signal;
+    }};
+    const {buttons} = await libraryView(lib,null,true,{Blob,FilePreview,Thumbnails});
+    await buttons.get(entry.name).onclick();
+    await buttons.get(image ? "View image" : "Play video").onclick();
+    const capture = buttons.get(image ? "Use image as thumbnail" : "Replace thumbnail with paused frame");
+    assert.equal(capture.disabled,!image);
+    player.paused = true;
+    player.dispatchEvent(new Event("pause"));
+    assert.equal(capture.disabled,false);
+    assert.equal(reads.length,0);
+    assert.equal(writes.length,0);
+    await capture.onclick();
+    assert.deepEqual(writes,[{source:entry,jpeg}]);
+  }
+});
+
+test("an encrypted thumbnail is invisible until unlocked and removed immediately on lock", async () => {
+  const {entry, lib, reads} = thumbnailLibrary();
+  lib.own = false;
+  lib.activeAuthor = owner;
+  const pictured = { ...entry };
+  Object.assign(entry,{envelope:{author:owner,boxes:[{}]},auxiliary:entry.thumbnail.id});
+  delete entry.thumbnail;
+  const names = Promise.withResolvers();
+  lib.details = () => { names.resolve(); return pictured; };
+  const {buttons,elements} = await libraryView(lib,null,true,{Blob});
+  await buttons.get("All files").onclick();
+  const thumb = () => controls(elements.body).find(item => item["aria-label"]?.startsWith("Show thumbnail"));
+  assert.equal(thumb(),undefined);
+  lib.seed = cipher.newSeed();
+  await elements.refresh.onclick();
+  await names.promise;
+  assert.equal(reads.length,0);
+  const tile = thumb();
+  await tile.onclick();
+  const url = tile.lastElementChild.src;
+  assert.ok(resolveObjectURL(url));
+  lib.seed = null;
+  await elements.refresh.onclick();
+  assert.equal(resolveObjectURL(url),undefined);
+  assert.equal(thumb(),undefined);
 });
 
 test("personal Lockrs have no directory or cloning controls and the manager retains creation and discovery", () => {

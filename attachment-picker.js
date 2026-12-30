@@ -282,10 +282,17 @@ const AttachmentPicker = (() => {
       if (file) info.append(node("small", "Upload · " + size(file.size)));
       else info.append(node("small", trail(details.path) + " · " + readers(people)));
       if (item.error) info.append(node("small", item.error, "attach-error"));
+      if (item.missingThumbnail) info.append(node("small", "Uploaded without a thumbnail.", "attach-error"));
       return group("attach-item", info, button("Remove", () => remove(item), "plain"));
     }
 
-    function review() {
+    async function thumbnailOption(batch) {
+      const supported = batch.items.some(row => ui.supportedThumbnail(row.file));
+      if (!supported || !await ui.canGenerateThumbnail()) return null;
+      return ui.thumbnailChoice(batch.scope.type === "encrypted", true);
+    }
+
+    async function review() {
       const batch = plan();
       const { lockr } = batch.scope;
       const intro = group("attach-target", node("strong", ui.lockrName(lockr)), node("code", lockr.address),
@@ -300,8 +307,16 @@ const AttachmentPicker = (() => {
         controls.push(group("attach-opt", label,
           node("small", "Allow this Xite to publish more files in this folder without asking again. Only allow a trusted editor. Close the picker to stop.")));
       }
+      const thumbnail = await thumbnailOption(batch);
+      if (!session.pending || !matches(batch.scope, state())) return;
+      if (thumbnail) controls.push(thumbnail.label);
       const label = batch.uploads ? "Upload and attach" : "Attach links";
-      controls.push(button(label, () => submit(batch, opt.checked), "primary"));
+      controls.push(button(label, () => {
+        // This consent belongs to the displayed files only. Automatic
+        // follow-up batches are new plans and never inherit this flag.
+        batch.thumbnails = thumbnail?.input.checked === true;
+        return submit(batch, opt.checked);
+      }, "primary"));
       show("Review attachments", ...controls);
     }
 
@@ -349,7 +364,8 @@ const AttachmentPicker = (() => {
       root.scrollIntoView?.({ block: "nearest" });
       let lastPercent = -1;
       return (index, done, total, phase) => {
-        const stage = { checking: "Checking", finishing: "Signing", uploading: "Uploading" }[phase] || "Uploading";
+        const stages = { checking: "Checking", finishing: "Signing", thumbnail: "Creating thumbnail for" };
+        const stage = stages[phase] || "Uploading";
         text.textContent = stage + " " + (index + 1) + " of " + count() + " · " + batch.items[index].file.name;
         bar.max = total;
         bar.value = done;
@@ -365,15 +381,23 @@ const AttachmentPicker = (() => {
       const { file, item } = batch.items[index];
       const privateFile = type === "encrypted";
       await verify(batch.scope, state, signal);
+      const options = { folder, signal };
+      const requested = batch.thumbnails && ui.supportedThumbnail(file);
+      if (requested) {
+        report(index, 0, 1, "thumbnail");
+        await ui.generateThumbnail(file, options);
+        await verify(batch.scope, state, signal);
+      }
       report(index, 0, 1, "uploading");
       const previous = lockr.catalog.files[0];
       await lockr.upload(file, privateFile ? [] : null, (done, total, phase) => {
         report(index, done, total, phase);
         if (phase === "finishing") return verify(batch.scope, state, signal);
-      }, { folder, signal });
+      }, options);
       const entry = lockr.catalog.files[0];
       check(entry && entry !== previous && entry.size === file.size && !!entry.envelope === privateFile);
       item.entry = entry;
+      item.missingThumbnail = requested && !ui.savedThumbnail(lockr, entry);
       if (privateFile) ui.rememberName(entry, lockr.details(entry));
       delete item.file;
       delete item.error;
@@ -395,6 +419,27 @@ const AttachmentPicker = (() => {
       await verify(batch.scope, state, signal);
     }
 
+    function sendLinks(batch, keepOpen) {
+      session.send(batch.scope.lockr, items.map(item => item.entry), keepOpen);
+      items = [];
+      if (keepOpen) automatic = { ...batch.scope, path: trail(batch.path), review: readers(batch.people) };
+    }
+
+    function thumbnailWarning(batch, keepOpen) {
+      const missing = items.filter(item => item.missingThumbnail);
+      const names = missing.map(item => node("bdi", batch.scope.lockr.details(item.entry).name));
+      show("Uploaded without thumbnails",
+        node("p", "The originals are saved. You can add thumbnails later from their previews."),
+        group("attach-list thumbnail-warnings", ...names), caller(),
+        button("Attach links", async () => {
+          check(session.pending && batch.items.every((row, i) => items[i] === row.item));
+          await verify(batch.scope, state, new AbortController().signal);
+          sendLinks(batch, keepOpen);
+          close();
+          render();
+        }, "primary"));
+    }
+
     async function submit(batch, keepOpen) {
       const { lockr } = batch.scope;
       check(!active && session.pending && matches(batch.scope, state()));
@@ -406,9 +451,8 @@ const AttachmentPicker = (() => {
       active = controller;
       try {
         await process(batch, meter(batch, controller), controller.signal);
-        session.send(lockr, items.map(item => item.entry), keepOpen);
-        items = [];
-        if (keepOpen) automatic = { ...batch.scope, path: trail(batch.path), review: readers(batch.people) };
+        if (items.some(item => item.missingThumbnail)) thumbnailWarning(batch, keepOpen);
+        else sendLinks(batch, keepOpen);
       } catch (error) {
         if (controller.signal.aborted) return "Upload stopped. Completed files stay in your Lockr.";
         throw error;

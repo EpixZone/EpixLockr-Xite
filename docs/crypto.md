@@ -88,6 +88,31 @@ A native hybrid Lockr requires secp256k1 and ML-DSA-65 signatures on its root. T
 
 This implementation has not had an independent security review. JavaScript cannot guarantee constant-time execution or zeroization of strings and temporary values.
 
+## Optional image thumbnails and video posters
+
+The owner can choose to publish one companion JPEG. Lockr draws a fresh
+canvas, strips metadata, and limits each image to 480 pixels on either
+axis and 48 KiB before encryption. A signed folder index carries a small
+descriptor. The image itself is a separately signed optional object
+with a random ID under the same sharded binary paths as other files.
+
+Private images use the file's key and a fresh XChaCha20-Poly1305 nonce.
+The authenticated data uses the separate `thumbnail-v1` domain, file
+header, companion ID and plaintext byte count. The descriptor, including
+size and hash, stays inside the encrypted metadata. For cleanup without
+unlocking, an `auxiliary` table next to the file rows associates the file
+ID with the opaque object ID. Presence, stored byte length and the hash
+of ciphertext remain visible in the signed listings. No public JPEG,
+filename or list of readers is needed.
+
+A grant alone keeps the same companion. When the file key rotates, the
+new listing uses a newly encrypted thumbnail and retires the old object.
+If the previous image is corrupt or unavailable, Lockr can drop it and
+finish revoking access. Removing the file or replacing the thumbnail also
+retires the old image. Cached copies cannot be recalled. Older clients
+can read the underlying files, but should be updated before editing a
+catalog with thumbnails so they preserve its companion references.
+
 ## Encrypted file formats
 
 Epix Lockr keeps the original `hub` field for the Lockr address in file

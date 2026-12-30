@@ -570,3 +570,22 @@ export function encrypt(envelope, key, index, data) {
 export function decrypt(envelope, key, index, data) {
   return read(key, data, chunkData(envelope, key, index, data, OVERHEAD));
 }
+
+// A thumbnail has its own authenticated domain and random object ID.
+// Changes to the recipient boxes alone leave the file key unchanged.
+function thumbnailData(envelope, key, id, bytes, overhead) {
+  validateEnvelope(envelope);
+  check(typeof id === "string" && /^[a-f0-9]{32}$/.test(id));
+  check(isBytes(key) && key.length === KEY && isBytes(bytes));
+  const length = bytes.length - overhead;
+  check(length > 0 && length <= 48 * 1024, "Invalid thumbnail length.");
+  return associatedData("thumbnail-v1", header(envelope), id, length);
+}
+
+export function sealThumbnail(envelope, key, id, bytes) {
+  return write(key, bytes, thumbnailData(envelope, key, id, bytes, 0));
+}
+
+export function openThumbnail(envelope, key, id, bytes) {
+  return read(key, bytes, thumbnailData(envelope, key, id, bytes, OVERHEAD));
+}

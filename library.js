@@ -18,6 +18,7 @@ const Files = (() => {
   const shares = typeof FolderShares !== "undefined" ? FolderShares : require("./folder-shares.js");
   const publicTree = typeof PublicFolders !== "undefined" ? PublicFolders : require("./public-folders.js");
   const objects = typeof ObjectStore !== "undefined" ? ObjectStore : require("./object-store.js");
+  const pictures = typeof ThumbnailStore !== "undefined" ? ThumbnailStore : require("./thumbnail-store.js");
   const identities = typeof LockrIdentity !== "undefined" ? LockrIdentity : require("./identity.js");
   const { validLabel } = acl;
   const sealedLength = bytes => 4 * Math.ceil((bytes + cipher.OVERHEAD) / 3);
@@ -143,6 +144,29 @@ const Files = (() => {
     return { name: value.name, type: media(value.type, value.name) };
   }
 
+  function thumbnailOf(entry) {
+    return entry.envelope ? entry.auxiliary && { id: entry.auxiliary } : entry.thumbnail;
+  }
+
+  function thumbnailFields(entry, details, key, thumbnail) {
+    if (!entry.envelope) {
+      const { thumbnail: previous, ...fields } = entry;
+      return thumbnail ? { ...fields, thumbnail } : fields;
+    }
+    const { auxiliary, ...fields } = entry;
+    const updated = { ...details };
+    if (thumbnail) {
+      updated.thumbnail = thumbnail;
+      // Keep just the opaque cleanup handle available to a locked owner.
+      fields.auxiliary = thumbnail.id;
+    } else delete updated.thumbnail;
+    const bytes = encoder.encode(JSON.stringify(updated));
+    try {
+      fields.sealed = encode(cipher.encrypt(entry.envelope, key, -1, bytes));
+      return fields;
+    } finally { bytes.fill(0); }
+  }
+
   function validateEncryptedEntry(entry, lockrAddress, access) {
     const box = cipher.validateEnvelope(entry.envelope);
     if (box.kind === "file-v2") check(access);
@@ -168,6 +192,17 @@ const Files = (() => {
     }
   }
 
+  function validateThumbnail(entry, ids) {
+    check(entry.id !== thumbnailOf(entry)?.id);
+    if (entry.envelope) {
+      check(!Object.hasOwn(entry, "thumbnail"));
+      if (Object.hasOwn(entry, "auxiliary")) registerId(ids, entry.auxiliary);
+    } else {
+      check(!Object.hasOwn(entry, "auxiliary"));
+      if (Object.hasOwn(entry, "thumbnail")) registerId(ids, pictures.descriptor(entry.thumbnail, false).id);
+    }
+  }
+
   // A file keeps its ID when rotated, but its chunks move to a new object.
   // Never let cleanup target an object that is still in use.
   function validateCatalogFiles(catalog, lockrAddress, access) {
@@ -177,6 +212,7 @@ const Files = (() => {
       registerId(ids, entry?.id);
       registerId(objectIds, entry.object ?? entry.id);
       validateStorage(entry);
+      validateThumbnail(entry, objectIds);
       check(Number.isSafeInteger(entry.created) && entry.created > 0 && entry.created < 8_640_000_000_000_000);
       if (Object.hasOwn(entry, "envelope")) {
         validateEncryptedEntry(entry, lockrAddress, access);
@@ -187,7 +223,7 @@ const Files = (() => {
     }
     acl.checkFolderCounts(catalog.files.filter(file => !file.envelope));
     if (!Object.hasOwn(catalog, "retired")) return;
-    check(Array.isArray(catalog.retired) && catalog.retired.length <= MAX_FILES);
+    check(Array.isArray(catalog.retired) && catalog.retired.length <= 2 * MAX_FILES);
     for (const item of catalog.retired) {
       registerId(objectIds, item?.id);
       if (item.publicFile) check(item.count === 1 && objects.validPath(item.publicFile));
@@ -199,7 +235,7 @@ const Files = (() => {
   // catalog supplies only IDs, sizes and short display fields.
   function parseCatalog(raw, lockrAddress) {
     check(typeof raw === "string" && encoder.encode(raw).length <= CATALOG_LIMIT, capacityError);
-    return validateCatalog(JSON.parse(raw), lockrAddress);
+    return validateCatalog(storage.unpack(JSON.parse(raw)), lockrAddress);
   }
 
   function validateAccess(catalog) {
@@ -229,13 +265,16 @@ const Files = (() => {
     const access = validateAccess(catalog);
     validateCatalogFiles(catalog, lockrAddress, access);
     const tree = publicTree.index(catalog);
-    if (catalog.files.some(isObject)) {
-      const active = objects.paths(catalog, tree);
-      if (catalog.retired) {
-        const paths = new Set(active.values());
-        for (const old of catalog.retired) check(!paths.has(old.publicFile));
+    const paths = new Set(objects.paths(catalog, tree).values());
+    for (const entry of catalog.files) {
+      const item = thumbnailOf(entry);
+      if (item) {
+        const name = pictures.path(item);
+        check(!paths.has(name), "A file already uses this thumbnail path.");
+        paths.add(name);
       }
     }
+    for (const old of catalog.retired || []) check(!paths.has(old.publicFile));
     return catalog;
   }
 
@@ -429,11 +468,11 @@ const Files = (() => {
       const attempt = this.#unlockAttempt;
       const key = await cipher.openPasswordLink(entry, token, password);
       try {
-        const { name, type } = this.metadata(entry, key);
+        const { name, type, thumbnail } = this.metadata(entry, key);
         const current = await this.readCatalog();
         check(attempt === this.#unlockAttempt && this.raw === current, "This file changed. Reopen the link.");
         this.#guestKey = key;
-        return { name, type };
+        return thumbnail ? { name, type, thumbnail } : { name, type };
       } finally {
         if (this.#guestKey !== key) key.fill(0);
       }
@@ -929,7 +968,7 @@ const Files = (() => {
       await this.owner();
       validateCatalog(catalog, this.address);
       const next = this.store?.prepare(catalog, await this.distribution(catalog));
-      const raw = JSON.stringify(next?.directory || catalog);
+      const raw = JSON.stringify(next?.directory || storage.pack(catalog));
       parseCatalog(raw, this.address);
       const snapshot = {};
       check(await this.readCatalog(snapshot) === this.raw, "This Lockr changed. Refresh before editing.");
@@ -956,6 +995,8 @@ const Files = (() => {
         policy.files = policy.files.filter(rule => rule.id !== remove.id);
         catalog.access = this.sealPolicy(acl.pin(policy, []));
       }
+      const picture = remove && thumbnailOf(remove);
+      if (picture) catalog.retired = [pictures.retired(picture)];
       const edits = await this.movePublic(catalog, remove);
       if (remove && !isObject(remove)) {
         const paths = chunkPaths([{ id: remove.object ?? remove.id, count: chunks(remove.size) }]);
@@ -1233,6 +1274,29 @@ const Files = (() => {
       }
     }
 
+    async #rotateThumbnail(entry, details, oldKey, replacement, key, batch) {
+      const previous = details.thumbnail;
+      if (!previous) return;
+      // A private preview follows the same key rotation as its file. Never
+      // carry a public preview over when converting a file to private.
+      const active = () => check(this.seed === batch.seed && this.catalog === batch.catalog, changedIdentity);
+      batch.retired.push(pictures.retired(previous));
+      let jpeg;
+      try {
+        jpeg = await pictures.read(this.cmd, previous, entry.envelope, oldKey, active);
+        const item = await pictures.stage(this, jpeg, replacement.envelope, key);
+        const path = pictures.path(item);
+        batch.staged.push(path);
+        batch.edits.push(path);
+        details.thumbnail = item;
+      } catch (error) {
+        // A missing or corrupt optional image must not prevent revocation.
+        pictures.checkFailure(error);
+        delete details.thumbnail;
+      } finally { jpeg?.fill(0); }
+      active();
+    }
+
     async updateEntry(entry, mode, rule, batch, step) {
       const { policy, view, fresh } = batch;
       const oldKey = this.fileKey(entry);
@@ -1255,8 +1319,9 @@ const Files = (() => {
           if (mode === "grant") envelope = cipher.rewrap(envelope, key, this.recipients(policy, rule, fresh, view));
           await step(details.name, 0);
         }
-        const sealed = encode(cipher.encrypt(envelope, key, -1, encoder.encode(JSON.stringify(details))));
-        return { id, created, size, ...(object ? { object } : {}), ...storage, envelope, sealed };
+        const replacement = { id, created, size, ...(object ? { object } : {}), ...storage, envelope };
+        if (mode === "rotate") await this.#rotateThumbnail(entry, details, oldKey, replacement, key, batch);
+        return thumbnailFields(replacement, details, key, details.thumbnail);
       } finally {
         key?.fill(0);
         oldKey?.fill(0);
@@ -1301,8 +1366,9 @@ const Files = (() => {
       const byId = new Map(catalog.files.map((file, index) => [file.id, index]));
       const rules = new Map(policy.files.map(rule => [rule.id, rule]));
       const retired = [], staged = [];
-      const batch = { policy, view: acl.resolve(policy), fresh, staged, chunks: snapshot.chunks, transfers, replacements };
       const edits = [...transfers.values()];
+      const batch = { policy, view: acl.resolve(policy), fresh, staged, chunks: snapshot.chunks, transfers, replacements,
+        edits, retired, seed: this.seed, catalog: this.catalog };
       await objects.prepare(this.cmd, this.address, edits);
       let done = 0, processed = 0;
       try {
@@ -1508,6 +1574,77 @@ const Files = (() => {
       active();
     }
 
+    async #discardThumbnail(path) {
+      if (!path) return;
+      const status = await this.cmd("fileDelete", [path]).catch(() => null);
+      check(status === "ok", "A thumbnail draft remains. Check your Lockr before signing.");
+    }
+
+    async #uploadThumbnail(entry, details, key, jpeg, edits) {
+      if (!/^(image|video)\//.test(details.type)) return;
+      let path;
+      try {
+        const item = await pictures.stage(this, jpeg, entry.envelope, key);
+        path = pictures.path(item);
+        Object.assign(entry, thumbnailFields(entry, details, key, item));
+        edits.push(path);
+      } catch (error) {
+        pictures.checkFailure(error);
+        // The user can add a thumbnail later. Keep the verified original
+        // and let the upload UI report that the optional image is absent.
+        await this.#discardThumbnail(path);
+      }
+    }
+
+    #thumbnailSession(entry) {
+      const { catalog, seed } = this;
+      const attempt = this.#unlockAttempt;
+      check(catalog?.files.includes(entry), "This listing changed. Reopen the file.");
+      return () => {
+        check(catalog === this.catalog, "This listing changed. Reopen the file.");
+        check(attempt === this.#unlockAttempt && seed === this.seed, changedIdentity);
+      };
+    }
+
+    async readThumbnail(entry) {
+      const active = this.#thumbnailSession(entry);
+      if (this.#guestEntry) {
+        check(entry === this.#guestEntry && this.#guestKey, "Unlock this file with its password.");
+      }
+      const key = this.#guestEntry ? this.#guestKey.slice() : this.fileKey(entry);
+      try {
+        const { thumbnail } = this.metadata(entry, key);
+        check(thumbnail, "This file has no thumbnail.");
+        return await pictures.read(this.cmd, thumbnail, entry.envelope, key, active);
+      } finally { key?.fill(0); }
+    }
+
+    async setThumbnail(entry, jpeg) {
+      this.requireClean();
+      const active = this.#thumbnailSession(entry);
+      await this.owner();
+      if (entry.envelope) await this.checkSelection();
+      if (jpeg !== null) check(await this.#supportsUpload(), "Update EpixNet to add a thumbnail.");
+      active();
+      const key = this.fileKey(entry);
+      const catalog = { ...this.catalog, files: [...this.catalog.files] };
+      let item;
+      try {
+        const details = this.metadata(entry, key);
+        check(jpeg === null ? details.thumbnail : /^(image|video)\//.test(details.type), "Select an image or video.");
+        if (details.thumbnail) catalog.retired = [pictures.retired(details.thumbnail)];
+        if (jpeg !== null) item = await pictures.stage(this, jpeg, entry.envelope, key);
+        catalog.files[catalog.files.indexOf(entry)] = thumbnailFields(entry, details, key, item);
+        if (entry.envelope) await this.checkSelection();
+        active();
+        await this.writeCatalog(catalog, active);
+      } catch (error) {
+        await this.#discardThumbnail(item && pictures.path(item));
+        throw error;
+      } finally { key?.fill(0); }
+      return this.sign(catalog, true, item ? [pictures.path(item)] : []);
+    }
+
     async #uploadObject(catalog, entry, file, progress, options, access) {
       check(catalog.files.length <= MAX_FILES, capacityError);
       if (!access) acl.checkFolderCounts(catalog.files.filter(file => !file.envelope));
@@ -1520,6 +1657,7 @@ const Files = (() => {
       active();
       const target = objects.paths(catalog, this.publicFolders()).get(entry.id);
       await objects.prepare(this.cmd, this.address, [target]);
+      const edits = [target];
       const transfer = new objects.Transfer(this.cmd, target, draft.upload, objects.storedSize(entry));
       let key;
       try {
@@ -1537,14 +1675,24 @@ const Files = (() => {
         check(await this.readCatalog() === draft.raw, "This Lockr changed. Refresh before retrying.");
         active();
         entry.sha512 = await transfer.finish();
+        if (options.thumbnail) {
+          active();
+          await this.#uploadThumbnail(entry, access?.details || entry, key, options.thumbnail, edits);
+        }
       } finally {
         key?.fill(0);
         transfer.close();
       }
       // Keep the completed session until the catalog commits. An interrupted
       // final reply can be retried without sending any payload again.
-      await this.writeCatalog(catalog);
-      const result = await this.sign(catalog, true, [target]);
+      try {
+        active();
+        await this.writeCatalog(catalog, active);
+      } catch (error) {
+        await this.#discardThumbnail(edits[1]);
+        throw error;
+      }
+      const result = await this.sign(catalog, true, edits);
       await transfer.cancel().catch(() => {});
       return result;
     }
@@ -1649,11 +1797,16 @@ const Files = (() => {
     metadata(entry, key) {
       if (!entry.envelope) {
         const details = metadata(entry);
+        if (entry.thumbnail) details.thumbnail = pictures.descriptor(entry.thumbnail, false);
         if (entry.folder) details.path = this.publicFolders().path(entry.folder);
         return details;
       }
       const raw = JSON.parse(decoder.decode(cipher.decrypt(entry.envelope, key, -1, decode(entry.sealed))));
       const details = metadata(raw);
+      if (raw.thumbnail && entry.auxiliary) {
+        details.thumbnail = pictures.descriptor(raw.thumbnail, true);
+        check(details.thumbnail.id === entry.auxiliary);
+      }
       if (raw.path) {
         check(Array.isArray(raw.path) && raw.path.length <= 8 &&
           raw.path.every(item => matches(fileId, item?.id) && validLabel(item.name, 60)));

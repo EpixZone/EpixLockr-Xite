@@ -1,7 +1,7 @@
 "use strict";
 
 const PublicFolders = (() => {
-  const encryptedFields = new Set(["id", "object", "size", "created", "envelope", "sealed", "layout", "sha512"]);
+  const encryptedFields = new Set(["id", "object", "size", "created", "envelope", "sealed", "layout", "sha512", "auxiliary"]);
   const isId = value => typeof value === "string" && /^[0-9a-f]{32}$/.test(value);
   const isRecord = value => value !== null && typeof value === "object" && !Array.isArray(value);
 
@@ -56,7 +56,8 @@ const PublicFolders = (() => {
         "Invalid or duplicate file or public folder ID.");
       ids.add(file.id);
       if (Object.hasOwn(file, "envelope") || Object.hasOwn(file, "sealed")) {
-        check(Object.keys(file).every(key => encryptedFields.has(key)),
+        check(Object.keys(file).every(key => encryptedFields.has(key)) &&
+          (!Object.hasOwn(file, "auxiliary") || isId(file.auxiliary)),
           "Encrypted files cannot expose a public folder or plaintext metadata.");
       } else {
         check(!Object.hasOwn(file, "path"), "Public files must use a folder ID.");

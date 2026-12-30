@@ -56,10 +56,40 @@ const FolderStore = (() => {
     return raw;
   }
 
+  // Older readers strictly check the keys in encrypted rows. Keep the
+  // owner's opaque cleanup handles beside the rows on disk, so those
+  // readers can still open the files and ignore their optional previews.
+  function pack(data) {
+    if (!data.files.some(file => file.auxiliary)) return data;
+    const auxiliary = {};
+    const files = data.files.map(file => {
+      if (!file.auxiliary) return file;
+      const { auxiliary: handle, ...row } = file;
+      check(row.envelope && id(row.id) && id(handle));
+      auxiliary[row.id] = handle;
+      return row;
+    });
+    return { ...data, files, auxiliary };
+  }
+
+  function unpack(data) {
+    if (!data || !Object.hasOwn(data, "auxiliary")) return data;
+    const { auxiliary, files } = data;
+    check(Array.isArray(files) && auxiliary && typeof auxiliary === "object" && !Array.isArray(auxiliary));
+    const rows = new Map(files.map(file => [file?.id, file]));
+    for (const [name, handle] of Object.entries(auxiliary)) {
+      const file = rows.get(name);
+      check(file?.envelope && !Object.hasOwn(file, "auxiliary") && id(handle));
+      file.auxiliary = handle;
+    }
+    delete data.auxiliary;
+    return data;
+  }
+
   function rows(raw) {
     const data = JSON.parse(raw);
     check(data.version === 1 && Array.isArray(data.files) && data.files.length <= 4096);
-    return data.files;
+    return unpack(data).files;
   }
 
   function partition(files, ruleFolders, previous) {
@@ -210,7 +240,7 @@ const FolderStore = (() => {
       const docs = new Map();
       for (const [token, entries] of pages) {
         acl.checkFolderSize(entries.length);
-        put(docs, page(token), { version: 1, files: entries });
+        put(docs, page(token), pack({ version: 1, files: entries }));
       }
       for (const [path, locations] of routes) put(docs, path, { version: 1, locations });
       const { boxes, slots } = distribution || this;
@@ -244,7 +274,7 @@ const FolderStore = (() => {
     }
   }
 
-  return { Store, tokenFor, indexFile, read, rows, page };
+  return { Store, tokenFor, indexFile, read, rows, page, pack, unpack };
 })();
 
 if (typeof module !== "undefined") module.exports = FolderStore;

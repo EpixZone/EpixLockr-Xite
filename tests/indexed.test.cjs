@@ -854,3 +854,190 @@ test("resumable uploads keep unknown public types inside passive objects", async
   assert.equal(new TextDecoder().decode(await stream.read(0, 4)), "test");
   stream.close();
 });
+
+const makePicture = require("./thumbnail-fixture.cjs");
+const pictures = require("../thumbnail-store.js");
+
+test("thumbnails are opt-in, independently signed and read without the video", async () => {
+  const { library, client, photos, files } = await fixture(true);
+  await library.upload(virtualVideo(0), null, noop, {folder: photos});
+  const [video] = library.catalog.files;
+  assert.equal(video.thumbnail, undefined);
+  await assert.rejects(library.readThumbnail(video), /no thumbnail/);
+  await library.setThumbnail(video, makePicture());
+  const [entry] = library.catalog.files;
+  const path = pictures.path(entry.thumbnail);
+  assert.equal(entry.id, video.id);
+  assert.deepEqual(declaration(files.get(path)), {sha512: entry.thumbnail.sha512, size: entry.thumbnail.size});
+  const visitor = await client();
+  const item = await visitor.library.findFile(entry.id);
+  assert.deepEqual(visitor.paths("fileReadRange"), []);
+  assert.deepEqual(await visitor.library.readThumbnail(item), makePicture());
+  assert.deepEqual(visitor.paths("fileReadRange"), [path]);
+  await assert.rejects(visitor.library.setThumbnail(item, null), /owner/);
+  files.get(path)[4] ^= 1;
+  await assert.rejects(visitor.library.readThumbnail(item));
+  assert.deepEqual(await visitor.library.openReader(item).read(0, 2), Uint8Array.of(3, 3));
+  await library.setThumbnail(entry, makePicture());
+  assert.ok(!files.has(path));
+  const [updated] = library.catalog.files;
+  assert.notEqual(updated.thumbnail.id, entry.thumbnail.id);
+  await library.setThumbnail(updated, null);
+  assert.ok(!files.has(pictures.path(updated.thumbnail)));
+  assert.equal(library.catalog.files[0].thumbnail, undefined);
+  assert.deepEqual(await library.openReader(library.catalog.files[0]).read(0, 2), Uint8Array.of(3, 3));
+});
+
+test("an invalid optional thumbnail cannot block publishing the original or become a file path", async () => {
+  const { library, photos, files } = await fixture(true);
+  await library.upload(virtualVideo(0), null, noop, {folder: photos, thumbnail: Uint8Array.of(1,2,3)});
+  const [entry] = library.catalog.files;
+  assert.equal(entry.thumbnail, undefined);
+  const count = files.size;
+  await assert.rejects(library.setThumbnail(entry, new Uint8Array(48 * 1024 + 1)), /thumbnail/);
+  assert.equal(files.size, count);
+  const good = {id: Access.id(), ...declaration(makePicture())};
+  for (const bad of [{id:"../video"}, {id:entry.id}, {size:49153}, {sha512:"x"}, {path:"user.json"}]) {
+    const modified = {...entry, thumbnail: {...good, ...bad}};
+    await assert.rejects(library.save({...library.catalog, files:[modified]}));
+  }
+});
+
+test("group access, public to private conversion and revocation follow the same thumbnail as the file", async () => {
+  const {library, client, photos, files, uploads} = await fixture(true);
+  const alice = await client();
+  await announceKeys(alice.library, library);
+  const secret = await privateFolder(library);
+  await library.upload(virtualVideo(0), null, noop, {folder:photos, thumbnail:makePicture()});
+  const [initial] = library.catalog.files;
+  assert.deepEqual(await library.readThumbnail(initial), makePicture());
+  const policy = library.policy();
+  const group = Access.id();
+  policy.groups.push({id:group, name:"Artists", members:[]});
+  policy.folders[0].groups = [group];
+  policy.files.push({id:initial.id, folder:secret, groups:[], people:[]});
+  await library.applyAccess(library.previewAccess(policy));
+  const [hidden] = library.catalog.files;
+  assert.ok(!files.has(pictures.path(initial.thumbnail)));
+  assert.ok(!JSON.stringify(hidden).includes("thumbnail"));
+  const old = library.details(hidden).thumbnail;
+  assert.equal(hidden.auxiliary, old.id);
+  assert.ok(!files.get(pictures.path(old)).includes(Buffer.from(makePicture())));
+  assert.equal(old.size, makePicture().length + cipher.OVERHEAD);
+  const grant = library.policy();
+  grant.groups[0].members = [reader];
+  uploads.events.length = 0;
+  await library.applyAccess(library.previewAccess(grant));
+  assert.deepEqual(uploads.events, []);
+  await alice.library.refresh();
+  const shared = await alice.library.findFile(initial.id);
+  assert.deepEqual(await alice.library.readThumbnail(shared), makePicture());
+  const revoke = library.policy();
+  revoke.groups[0].members = [];
+  await library.applyAccess(library.previewAccess(revoke));
+  const [current] = library.catalog.files;
+  const fresh = library.details(current).thumbnail;
+  assert.notEqual(fresh.id, old.id);
+  assert.notEqual(fresh.sha512, old.sha512);
+  assert.ok(!files.has(pictures.path(old)));
+  assert.deepEqual(await library.readThumbnail(current), makePicture());
+  await alice.library.refresh();
+  const restricted = await alice.library.findFile(initial.id);
+  alice.calls.length = 0;
+  await assert.rejects(alice.library.readThumbnail(restricted), /not shared|changed/);
+  assert.deepEqual(alice.paths("fileReadRange"), []);
+  library.lock();
+  await library.save({...library.catalog, files:[]}, current);
+  assert.ok(!files.has(pictures.path(fresh)));
+});
+
+test("private thumbnails work with password links only after unlock and close on key reset", async () => {
+  const {library, files} = await fixture(true);
+  await announceKeys(library);
+  const destination = await privateFolder(library);
+  await library.upload(virtualVideo(0), [], noop, {folder:destination, thumbnail:makePicture()});
+  const [entry] = library.catalog.files;
+  const before = library.details(entry).thumbnail;
+  const password = cipher.newSharePassword();
+  const {share} = require("../library.js").parseLink(await library.createPasswordLink(entry, password));
+  const node = guestNode(library.cmd);
+  const guest = await Library.passwordGuest(node.cmd, entry.id);
+  await assert.rejects(guest.visitor.readThumbnail(guest.entry), /password/);
+  assert.deepEqual(node.paths("fileReadRange"), []);
+  const info = await guest.visitor.unlockPasswordFile(share, password);
+  assert.deepEqual(info.thumbnail, before);
+  assert.deepEqual(await guest.visitor.readThumbnail(guest.entry), makePicture());
+  assert.deepEqual(node.paths("fileReadRange"), [pictures.path(before)]);
+  guest.visitor.lock();
+  await assert.rejects(guest.visitor.readThumbnail(guest.entry), /password/);
+  await library.applyAccess(library.previewLinkReset(entry));
+  assert.ok(!files.has(pictures.path(before)));
+  const after = await Library.passwordGuest(node.cmd, entry.id);
+  await assert.rejects(after.visitor.unlockPasswordFile(share, password), /outdated link/);
+  const [rotated] = library.catalog.files;
+  assert.deepEqual(await library.readThumbnail(rotated), makePicture());
+  await library.setThumbnail(rotated, null);
+  assert.equal(library.details(library.catalog.files[0]).thumbnail, undefined);
+});
+
+test("losing the thumbnail installation reply leaves only the requested original", async () => {
+  const {library, photos, files, uploads} = await fixture(true);
+  const command = library.cmd;
+  let lost;
+  library.cmd = async (name, args) => {
+    const result = await command(name, args);
+    if (name === "fileUpload" && args.action === "finish" && args.inner_path.startsWith("data/public/objects/")) {
+      lost = args.inner_path;
+      throw new Error("Lost reply");
+    }
+    return result;
+  };
+  await library.upload(virtualVideo(0), null, noop, {folder:photos, thumbnail:makePicture()});
+  const [entry] = library.catalog.files;
+  assert.ok(lost);
+  assert.ok(!files.has(lost));
+  assert.ok(!entry.thumbnail);
+  assert.equal(uploads.sessions.size, 0);
+  assert.deepEqual(await library.openReader(entry).read(0, 1), Uint8Array.of(3));
+});
+
+test("a corrupt optional poster cannot prevent key rotation or break older encrypted row readers", async () => {
+  const {library, files, client} = await fixture(true);
+  await announceKeys(library);
+  const folder = await privateFolder(library);
+  await library.upload(virtualVideo(0), [], noop, {folder, thumbnail:makePicture()});
+  const [entry] = library.catalog.files;
+  const raw = JSON.parse(files.get(page(tokenFor(folder, "encrypted"))));
+  const [stored] = raw.files;
+  assert.equal(raw.auxiliary[stored.id], entry.auxiliary);
+  assert.deepEqual(Object.keys(stored).sort(), ["created","envelope","id","layout","object","sealed","sha512","size"]);
+  const {library: reopened} = await client(owner);
+  reopened.seed = library.seed;
+  reopened.activeAuthor = owner;
+  const [first] = reopened.catalog.files;
+  assert.deepEqual(await reopened.readThumbnail(first), makePicture());
+  const path = pictures.path(reopened.details(first).thumbnail);
+  files.get(path)[0] ^= 1;
+  await assert.rejects(reopened.readThumbnail(first));
+  await reopened.applyAccess(reopened.previewLinkReset(first));
+  const [rotated] = reopened.catalog.files;
+  assert.notEqual(rotated.object, entry.object);
+  assert.equal(reopened.details(rotated).thumbnail, undefined);
+  assert.ok(!files.has(path));
+  assert.deepEqual(await reopened.openReader(rotated).read(0, 1), Uint8Array.of(3));
+});
+
+test("locking a private file while fetching a thumbnail discards the result", async () => {
+  const {library} = await fixture(true);
+  await announceKeys(library);
+  const folder = await privateFolder(library);
+  await library.upload(virtualVideo(0), [], noop, {folder, thumbnail:makePicture()});
+  const [entry] = library.catalog.files;
+  const command = library.cmd;
+  library.cmd = async (name, args) => {
+    const result = await command(name, args);
+    if (name === "fileReadRange") library.lock();
+    return result;
+  };
+  await assert.rejects(library.readThumbnail(entry), /xID changed/);
+});
