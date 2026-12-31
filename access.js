@@ -114,7 +114,8 @@ const Access = (() => {
     for (const file of files.values()) {
       if (!Object.hasOwn(file, "source")) continue;
       const { source } = file;
-      fields(source, ["directory", "name", "revision"]);
+      fields(source, ["directory", "name", "revision"], "consume");
+      check(!Object.hasOwn(source, "consume") || source.consume === true, "Invalid inbox cleanup rule.");
       check(matches(/^[0-9a-f]{64}$/, source.directory) && matches(/^[0-9a-f]{64}$/, source.revision) &&
         validLabel(source.name, 255) && !/[\/]/u.test(source.name), "Invalid local import record.");
     }

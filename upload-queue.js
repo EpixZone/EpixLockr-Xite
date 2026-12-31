@@ -285,11 +285,20 @@ const UploadQueue = (() => {
         const { name, revision } = row;
         const rule = existing.get(name);
         existing.delete(name);
-        if (row.partial || rule?.source.revision === revision) continue;
-        const source = { name, revision, directory: list.directory_id };
-        changes.push({ kind: rule ? "Modified" : "New", name, row, source, entry: entries.get(rule?.id) });
+        if (row.partial) continue;
+        const same = rule?.source.revision === revision;
+        // A previous import may have signed locally without reaching a peer.
+        // A retry verifies the existing object and never creates a duplicate.
+        if (same && !rule.source.consume) continue;
+        const source = { name, revision, directory: list.directory_id, consume: true };
+        const kind = same ? "Retry" : rule ? "Modified" : "New";
+        changes.push({ kind, name, row, source, entry: entries.get(rule?.id) });
       }
-      for (const [name, rule] of existing) changes.push({ kind: "Missing", name, entry: entries.get(rule.id) });
+      // A consumed inbox is expected to be empty. Only older, persistent
+      // source folders use an absent original to suggest a removal.
+      for (const [name, rule] of existing) {
+        if (!rule.source.consume) changes.push({ kind: "Missing", name, entry: entries.get(rule.id) });
+      }
       return changes;
     }
 

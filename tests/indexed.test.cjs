@@ -166,13 +166,15 @@ async function fixture(resumable = false) {
         case "fileReadRange": {
           const body = files.get(path);
           assert.equal(args.sha512, declaration(body).sha512);
-          assert.equal(args.mirror, true);
+          if (args.local_only) assert.equal(args.mirror, undefined);
+          else assert.equal(args.mirror, true);
           assert.ok(args.length > 0 && args.length <= 1024 * 1024);
           return body.subarray(args.offset, args.offset + args.length).toString("base64");
         }
         case "fileDelete": return files.delete(path) ? "ok" : null;
         case "siteSign": return sign(path);
-        case "sitePublish": return "ok";
+        case "sitePublish": return args.publish_receipt
+          ? { published: true, peers: 1, sha512: declaration(Buffer.from(JSON.stringify(root))).sha512 } : "ok";
         default: throw new Error("Unexpected command " + cmd);
       }
     }
@@ -1536,13 +1538,21 @@ function explorer(node, encrypted = false) {
     const data = originals.get(prefix + params.name);
     assert.equal(revision, declaration(data).sha512);
     if (action === "hash") return declaration(data);
+    if (action === "consume") {
+      assert(encrypted);
+      assert.equal(params.directory_id, state.directory_id);
+      assert.equal(params.sha512, declaration(data).sha512);
+      assert.equal(params.stored_sha512, declaration(files.get(params.stored_path)).sha512);
+      assert(originals.delete(params.name));
+      return { consumed: true };
+    }
     assert.equal(action, "read");
     assert(encrypted);
     widths.push(params.length);
     return data.subarray(params.offset, params.offset + params.length).toString("base64");
   };
   const { FolderImport } = require("../upload-queue.js");
-  return { state, widths, put: (name, data) => originals.set(prefix + name, Buffer.from(data)),
+  return { state, originals, widths, put: (name, data) => originals.set(prefix + name, Buffer.from(data)),
     drop: name => originals.delete(prefix + name),
     open: () => new FolderImport(library, photos, encrypted, encrypted && library.policy()) };
 }
@@ -1609,6 +1619,10 @@ test("private Explorer imports stream chunks, inherit group grants and remember 
   assert.equal(entry.envelope.boxes.length, 2);
   assert.deepEqual(source.widths, [1048576, secret.length]);
   assert(progress.includes("encrypting"));
+  assert(progress.includes("verifying"));
+  assert(progress.includes("publishing"));
+  assert(progress.includes("consuming"));
+  assert.equal(source.originals.size, 0);
   assert.deepEqual((await source.open().scan()).changes, []);
   for (const raw of files.values()) {
     assert(!raw.includes(secret));
@@ -1616,7 +1630,7 @@ test("private Explorer imports stream chunks, inherit group grants and remember 
   }
   await visitor.refresh();
   const shared = await visitor.findFile(entry.id);
-  assert.deepEqual(Buffer.from(await (await visitor.download(shared, noop)).arrayBuffer()), data);
+  assert.ok(Buffer.from(await (await visitor.download(shared, noop)).arrayBuffer()).equals(data));
   const oldPath = disk.path(null, entry);
   source.put(file, "replacement");
   const changes = await source.open().scan();
@@ -1626,13 +1640,15 @@ test("private Explorer imports stream chunks, inherit group grants and remember 
   assert.equal(files.has(oldPath), false);
   await visitor.refresh();
   assert.equal(await (await visitor.download(await visitor.findFile(entry.id), noop)).text(), "replacement");
-  source.drop(file);
+  assert.equal(source.originals.size, 0);
+  assert.deepEqual((await source.open().scan()).changes, []);
   source.state.directory_id = "e".repeat(64);
   assert.deepEqual((await source.open().scan()).changes, []);
   source.state.directory_id = "f".repeat(64);
-  await library.importFolder(await source.open().scan(), noop, true);
-  assert.equal(library.catalog.files.length, 0);
-  assert.equal(library.policy().files.length, 0);
+  await library.refresh();
+  assert.deepEqual((await source.open().scan()).changes, []);
+  assert.equal(library.catalog.files.length, 1);
+  assert.equal(library.policy().files.length, 1);
 });
 
 test("a normal upload cannot silently publish other files dropped in Explorer", async () => {
@@ -1677,4 +1693,117 @@ test("a new Lockr cannot sign loose Explorer files as required root files", () =
     assert.match("data/staging/part.bin", ignore);
     assert.doesNotMatch("data/catalog.json", ignore);
   }
+});
+
+async function inboxFixture() {
+  const node = await fixture(true);
+  const { library, photos } = node;
+  await announceKeys(library);
+  const policy = library.policy();
+  policy.folders.push({ ...folder("Private"), id: photos, groups: [], people: [] });
+  await library.applyAccess(library.previewAccess(policy));
+  const source = explorer(node, true);
+  source.put("original.txt", "private content");
+  const run = async () => library.importFolder(await source.open().scan(), noop);
+  return { ...node, source, run, command: library.cmd };
+}
+
+test("encrypted Explorer cleanup requires the exact peer receipt and can retry after refresh", async () => {
+  const { library, source, run, command, uploads } = await inboxFixture();
+  const attempts = [
+    null, "ok", { published: false, peers: 0 }, { published: true, peers: 0 },
+    { published: true, peers: 1, sha512: "0".repeat(64) }
+  ];
+  let cleanups = 0;
+  library.cmd = async (name, params) => {
+    if (name === "sitePublish") {
+      assert.equal(params.publish_receipt, true);
+      assert.equal(params.sign, false);
+      assert(source.originals.has("original.txt"));
+      if (attempts.length) {
+        const receipt = attempts.shift();
+        if (receipt === null) throw new Error("Offline");
+        return receipt;
+      }
+    }
+    if (name === "fileImport" && params.action === "consume") cleanups++;
+    return command(name, params);
+  };
+  await assert.rejects(run(), /unconfirmed/);
+  const [entry] = library.catalog.files;
+  const writes = uploads.events.length;
+  await library.refresh();
+  while (attempts.length) {
+    assert.equal((await source.open().scan()).changes[0].kind, "Retry");
+    await assert.rejects(run(), /unconfirmed/);
+    assert.equal(cleanups, 0);
+  }
+  await run();
+  assert.equal(cleanups, 1);
+  assert.equal(source.originals.size, 0);
+  assert.equal(uploads.events.length, writes);
+  assert.deepEqual(library.catalog.files, [entry]);
+  assert.equal((await source.open().scan()).changes.length, 0);
+});
+
+test("an unsigned, incomplete or undecryptable inbox import never deletes the input", async () => {
+  for (const fail of ["fileUpload", "siteSign", "fileReadRange", "hash"]) {
+    const { library, source, run, command } = await inboxFixture();
+    const calls = [];
+    library.cmd = async (name, params) => {
+      const op = name === "fileImport" ? params.action : name;
+      calls.push(op);
+      if (op !== fail) return command(name, params);
+      if (op === "fileReadRange") {
+        assert.equal(params.local_only, true);
+        const bytes = Buffer.from(await command(name, params), "base64");
+        bytes[0] ^= 1;
+        return bytes.toString("base64");
+      }
+      if (op === "hash") return { sha512: "1".repeat(64) };
+      throw new Error("interrupted");
+    };
+    await assert.rejects(run());
+    assert(calls.includes(fail));
+    assert(!calls.includes("consume"));
+    assert(!calls.includes("sitePublish"));
+    assert.equal(source.originals.get("original.txt").toString(), "private content");
+  }
+});
+
+test("a new local file at the reviewed name survives a successful publication", async () => {
+  const { library, source, run, command } = await inboxFixture();
+  library.cmd = async (name, params) => {
+    const answer = await command(name, params);
+    if (name === "sitePublish") source.put("original.txt", "changed content");
+    return answer;
+  };
+  await assert.rejects(run(), /remaining originals/);
+  assert.equal(source.originals.get("original.txt").toString(), "changed content");
+  assert.equal((await source.open().scan()).changes[0].kind, "Modified");
+});
+
+test("a failed inbox cleanup is retryable and does not affect earlier persistent imports", async () => {
+  const { library, source, run, command } = await inboxFixture();
+  source.put("another.bin", "other file");
+  library.cmd = async (name, params) => {
+    if (name === "fileImport" && params.action === "consume" && params.name === "another.bin") {
+      throw new Error("Read-only disk");
+    }
+    return command(name, params);
+  };
+  await assert.rejects(run(), /remaining originals/);
+  assert.deepEqual([...source.originals.keys()], ["another.bin"]);
+  const [retry] = (await source.open().scan()).changes;
+  assert.equal(retry.kind, "Retry");
+  assert.equal(retry.name, "another.bin");
+  const previous = library.policy();
+  for (const rule of previous.files) delete rule.source.consume;
+  const { FolderImport } = require("../upload-queue.js");
+  const legacy = await new FolderImport(library, source.open().folder, true, previous).scan();
+  assert.deepEqual(legacy.changes.map(row => [row.kind, row.name]), [["Missing", "original.txt"]]);
+  library.cmd = command;
+  await run();
+  assert.equal(source.originals.size, 0);
+  assert.equal(library.catalog.files.length, 2);
 });

@@ -714,7 +714,11 @@ const Files = (() => {
         ? await this.cmd("manifestGetVerified", { inner_path: "content.json", max_bytes: CATALOG_LIMIT })
         : await this.cmd("fileGet", ["content.json", false]);
       const root = JSON.parse(manifest);
-      if (snapshot) snapshot.manifestBytes = encoder.encode(manifest).length;
+      if (snapshot) {
+        const bytes = encoder.encode(manifest);
+        snapshot.manifestBytes = bytes.length;
+        if (snapshot.captureRoot) snapshot.rootHash = cipher.sha512(bytes);
+      }
       const declared = root?.files?.[CATALOG];
       check(root?.address === this.address && Number.isSafeInteger(declared?.size) &&
         declared.size > 0 && declared.size <= CATALOG_LIMIT, "Missing signed catalog.");
@@ -1554,7 +1558,7 @@ const Files = (() => {
       return this.publish(report);
     }
 
-    async finishCleanup(report) {
+    async finishCleanup(report, publish = true) {
       check(this.raw === await this.readCatalog(), "This Lockr changed. Refresh before cleanup.");
       const { retired, ...clean } = this.catalog;
       // After a partial delete, optionalFileInfo can still describe the
@@ -1583,7 +1587,7 @@ const Files = (() => {
       await report({ phase: "signing" });
       await this.writeCatalog(clean);
       await this.sign(clean, false, edits);
-      return this.publish(report);
+      if (publish) return this.publish(report);
     }
 
     #preparePublicUpload(entry, details, options, catalog) {
@@ -1865,7 +1869,9 @@ const Files = (() => {
       check(this.store && folder.lockr === this && changes.length, "Reopen this folder.");
       await this.owner();
       await verify();
-      const selected = changes.filter(change => change.row || removeMissing);
+      const inbox = folder.encrypted ? changes.filter(change => change.row) : [];
+      const selected = changes.filter(change => change.kind !== "Retry" && (change.row || removeMissing));
+      if (!selected.length && inbox.length) return this.#publishInbox(folder, inbox, report);
       check(selected.length, "Select changes to publish.");
       const removing = new Set(selected.filter(change => change.entry).map(change => change.entry.id));
       const existing = this.catalog.files.filter(entry => !removing.has(entry.id));
@@ -1907,7 +1913,86 @@ const Files = (() => {
             "Check the missing file before signing.");
         }
       }
-      return this.sign(catalog, true, edits);
+      if (!inbox.length) return this.sign(catalog, true, edits);
+      await this.sign(catalog, false, edits);
+      if (this.catalog.retired) await this.finishCleanup(skipReport, false);
+      return this.#publishInbox(folder, inbox, report);
+    }
+
+    // Verify what the owner can actually recover from the signed, locally
+    // installed object. The upload key is already gone. Never fetch a remote
+    // copy or retain a whole decrypted file in memory for this check.
+    async #checkInboxCopy(entry, source, active, report) {
+      const key = this.fileKey(entry);
+      const digest = cipher.fileDigest();
+      const total = chunks(entry.size);
+      try {
+        check(this.metadata(entry, key).name === source.name, "The encrypted filename changed.");
+        for (let index = 0; index < total; index++) {
+          active();
+          const bytes = await this.readChunk(entry, index, undefined, active, null, true);
+          const plain = cipher.decrypt(entry.envelope, key, index, bytes);
+          try {
+            check(plain.length === Math.min(CHUNK, entry.size - index * CHUNK));
+            digest.update(plain);
+          } finally { plain.fill(0); }
+          await report(index + 1, total, "verifying", source.name);
+        }
+        return digest.finish();
+      } finally {
+        key?.fill(0);
+        digest.destroy();
+      }
+    }
+
+    async #publishInbox(folder, changes, report) {
+      const catalog = this.catalog;
+      const active = () => check(catalog === this.catalog && this.seed === folder.seed && this.own, changedIdentity);
+      active();
+      const entries = new Map(catalog.files.map(file => [file.id, file]));
+      const rules = new Map(this.policy().files.filter(rule => rule.folder === folder.folder && rule.source?.consume)
+        .map(rule => [rule.source.name, rule]));
+      const request = { inner_path: folder.path, source: "inbox" };
+      const verified = [];
+      for (const { source, row } of changes) {
+        const { name, revision, directory } = source;
+        const rule = rules.get(name);
+        const entry = entries.get(rule?.id);
+        check(rule && rule.source.directory === directory && rule.source.revision === revision &&
+          entry?.envelope && entry.layout === 4 && entry.size === row.size, "Check this import again.");
+        const sha512 = await this.#checkInboxCopy(entry, source, active, report);
+        const file = { ...request, name, revision };
+        const original = await this.cmd("fileImport", { ...file, action: "hash" });
+        check(sha512 === original?.sha512, "The decrypted copy differs from the original. The original was kept.");
+        verified.push({ ...file, action: "consume", directory_id: directory, sha512,
+          stored_path: objects.path(null, entry), stored_sha512: entry.sha512 });
+      }
+
+      await this.owner();
+      const snapshot = { captureRoot: true };
+      check(this.raw === await this.readCatalog(snapshot), "This Lockr changed. Review the folder again.");
+      active();
+      await report(0, 1, "publishing");
+      const receipt = await this.cmd("sitePublish", {
+        inner_path: "content.json", sign: false, publish_receipt: true
+      }).catch(() => null);
+      // Older nodes return "ok" even if no peer accepted the update.
+      if (receipt?.published !== true || !Number.isSafeInteger(receipt.peers) ||
+        receipt.peers < 1 || receipt.sha512 !== snapshot.rootHash) {
+        throw new Error("Publication unconfirmed. Originals kept. Choose Review changes to retry.");
+      }
+
+      let kept = 0;
+      for (const [i, file] of verified.entries()) {
+        await report(i, verified.length, "consuming", file.name);
+        active();
+        // The node checks its own publication receipt and rechecks both
+        // files. A new copy at the same name must survive this request.
+        const reply = await this.cmd("fileImport", file).catch(() => null);
+        if (reply?.consumed !== true) kept++;
+      }
+      if (kept) throw new Error("Published. Check the inbox for remaining originals and review them again.");
+      return "Published and verified. Plaintext originals removed from the inbox.";
     }
 
     async #importPublic(folder, incoming, catalog, report) {
@@ -2130,11 +2215,12 @@ const Files = (() => {
       });
     }
 
-    async publicRange(entry, offset, length, active, transfer) {
-      const inner_path = await this.openPublic(entry, transfer);
+    async publicRange(entry, offset, length, active, transfer, localOnly) {
+      const inner_path = localOnly ? objects.path(null, entry) : await this.openPublic(entry, transfer);
       await active();
       transfer?.begin(0, offset);
-      const raw = await this.cmd("fileReadRange", { inner_path, offset, length, sha512: entry.sha512, mirror: true });
+      const mode = localOnly ? { local_only: true } : { mirror: true };
+      const raw = await this.cmd("fileReadRange", { inner_path, offset, length, sha512: entry.sha512, ...mode });
       await active();
       check(typeof raw === "string", "File range unavailable.");
       const bytes = decode(raw);
@@ -2142,7 +2228,7 @@ const Files = (() => {
       return bytes;
     }
 
-    async readChunk(entry, index, declarations, active = () => Promise.resolve(), transfer = null) {
+    async readChunk(entry, index, declarations, active = () => Promise.resolve(), transfer = null, localOnly = false) {
       check(Number.isSafeInteger(index) && index >= 0 && index < chunks(entry.size));
       const length = Math.min(CHUNK, entry.size - index * CHUNK);
       if (isObject(entry)) {
@@ -2151,10 +2237,10 @@ const Files = (() => {
         const stored = length + overhead;
         // Keep each verified node request within its 1 MiB window, even
         // when a full encrypted record includes an extra nonce and tag.
-        if (stored <= CHUNK) return this.publicRange(entry, offset, stored, active, transfer);
+        if (stored <= CHUNK) return this.publicRange(entry, offset, stored, active, transfer, localOnly);
         const frame = new Uint8Array(stored);
-        frame.set(await this.publicRange(entry, offset, CHUNK, active, transfer));
-        frame.set(await this.publicRange(entry, offset + CHUNK, stored - CHUNK, active, transfer), CHUNK);
+        frame.set(await this.publicRange(entry, offset, CHUNK, active, transfer, localOnly));
+        frame.set(await this.publicRange(entry, offset + CHUNK, stored - CHUNK, active, transfer, localOnly), CHUNK);
         return frame;
       }
       const inner_path = chunkPath(entry.object ?? entry.id, index);

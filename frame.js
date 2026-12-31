@@ -89,7 +89,7 @@ function connectLockr(onOpen, onClose, frame = window, onIdentity = () => {}, on
       // Verifying an entire file on disk can take minutes. Do not race a
       // still-running commit with a retry. Disconnect still rejects it.
       const committing = command === "siteSign" || command === "fileJoin" ||
-        (command === "fileImport" && params.action === "hash") ||
+        (command === "fileImport" && ["hash", "consume"].includes(params.action)) ||
         (command === "fileUpload" && ["begin", "finish"].includes(params.action));
       const timer = committing ? null : setTimeout(() => {
         pending.delete(id);

@@ -156,10 +156,16 @@
     return (done, total, phase, caption = "") => {
       const prefix = caption ? caption + " · " : "";
       control.hidden = !stop || phase === "finishing";
-      if (phase === "encrypting") {
+      if (phase === "publishing") {
+        bar.removeAttribute("value");
+        text.textContent = "Waiting for a peer to confirm publication…";
+        return;
+      }
+      if (phase === "encrypting" || phase === "verifying" || phase === "consuming") {
         bar.max = total;
         bar.value = done;
-        text.textContent = prefix + "Encrypting · " + Math.floor(100 * done / total) + "%";
+        const action = { encrypting: "Encrypting", verifying: "Verifying decryption", consuming: "Removing originals" };
+        text.textContent = prefix + action[phase] + " · " + Math.floor(100 * done / total) + "%";
         return;
       }
       if (phase === "files") {
@@ -1261,7 +1267,8 @@
       const policy = library.policy();
       const readers = Access.resolve(policy).people(policy.folders.find(f => f.id === folder.folder));
       details.push(node("p", "New files inherit folder access. " + grantSummary(readers) +
-        ". Replacements keep their individual permissions. Originals stay on this device in plaintext."));
+        ". Replacements keep their individual permissions."));
+      details.push(node("p", "Lockr checks that it can decrypt these files and waits for a peer to confirm publication. Only then does it delete the plaintext originals from this inbox. If a check fails, review the files here to retry."));
     } else {
       details.push(node("p", "Anyone with the link can read these files. Each file downloads on demand."));
     }
@@ -1291,11 +1298,12 @@
     const path = await folder.prepare();
     const location = node("code", path, "explorer-path");
     const instructions = folder.encrypted
-      ? "This local folder is outside your Xite. Originals stay here in plaintext. Lockr encrypts them before publishing."
+      ? "This inbox is outside your Xite. Lockr removes the plaintext copies after checking decryption and receiving confirmation from a peer. Keep a backup elsewhere if needed."
       : "Only put public files here. Use Upload for other formats or for private files.";
     show("Explorer folder", node("p", "Open this path inside your EpixNet profile folder."), location,
       node("p", instructions, "note"),
-      node("p", "Copy files here, then return to this folder in Lockr to review changes. Removing a local file also requires confirmation."),
+      node("p", "Copy files here, then return to this folder in Lockr to review changes. " +
+        (folder.encrypted ? "Remove published files in Lockr." : "Removing a local file also requires confirmation.")),
       group("actions", button("Copy path", async () => {
         await navigator.clipboard.writeText(path);
         return "Path copied.";

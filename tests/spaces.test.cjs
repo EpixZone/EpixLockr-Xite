@@ -348,3 +348,17 @@ test("Explorer access stays inside the active personal Lockr and its own import 
   await assert.rejects(run("fileImport", { action: "read", source: "public", inner_path: "data/public/Albums" }));
   await assert.rejects(run("fileImport", { action: "list", source: "inbox", inner_path: inbox + "/../private" }));
 });
+
+test("consuming an original is restricted to a managed inbox and the local encrypted object tree", async () => {
+  const { manager, paramsFor } = fixture();
+  const run = manager.forOwner(legacy);
+  await run("siteInfo");
+  const args = { action: "consume", source: "inbox", inner_path: "imports/" + "a".repeat(32),
+    stored_path: "data/public/objects/cc/" + "c".repeat(32) + ".bin" };
+  await run("fileImport", args);
+  assert.deepEqual(paramsFor("fileImport")[0], { ...args, inner_path: "merged-EpixLockr/" + legacy + "/" + args.inner_path });
+  await assert.rejects(run("fileImport", { ...args, source: "public", inner_path: "data/public/Photos" }));
+  for (const stored_path of ["data/public/Photos/file.jpg", "../data/private", "merged-EpixLockr/" + hybrid + "/" + args.stored_path]) {
+    await assert.rejects(run("fileImport", { ...args, stored_path }));
+  }
+});

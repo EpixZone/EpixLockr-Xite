@@ -193,7 +193,7 @@ copies can retain earlier results.
    pending changes. Choose **Review changes**, check the names and select
    **Sign & Publish**. To check even files with preserved timestamps and
    sizes, choose **Explorer folder** and **Check now**.
-4. Confirm removals separately. An absent optional file might only have
+4. Confirm public removals separately. An absent optional file might only have
    been evicted from this device. A missing directory or a partial preview
    does not remove anything. A rename in the file manager appears as a
    removal and an addition. Use Lockr to move files and preserve links.
@@ -206,10 +206,21 @@ at the same path keeps its link.
 **Encrypted folders** use a local inbox outside every Xite. Unlock the
 folder with your linked identity first. New files inherit its readers
 and groups. Replacements keep their individual access rules and get new
-encrypted objects. **The originals remain on disk in plaintext** until
-you remove them. Removing an inbox original alone does not revoke access.
-If you only wanted to clear a local copy, leave its removal unchecked.
-Never put private originals in `data/public/` or any Xite directory.
+encrypted objects. Copy a file into the inbox only if you want that
+inbox copy deleted automatically after a successful import. Keep your
+own backup outside the inbox. Never put plaintext in a Xite directory.
+
+Lockr decrypts the installed file in chunks using the owner's key and
+compares the result with the inbox copy. It waits for at least one peer
+to confirm the exact signed manifest. The peer downloads the payload
+only on demand. A confirmed publication does not guarantee a remote backup.
+
+If no peer confirms, the plaintext stays local. Open **Review changes**
+and select **Sign & Publish** to retry. A **Retry** row reuses the existing
+encrypted object. If you replaced the original, review the new version
+instead. Cleanup never removes a changed file. Once an inbox copy is
+consumed, an empty inbox is normal. Remove the published file in Lockr.
+Older imports without automatic cleanup keep their existing behavior.
 
 ## Work with several files
 

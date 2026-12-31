@@ -243,8 +243,23 @@ encrypted owner rule. It contains the original `name`, an opaque local
 `directory` ID and a `revision` token. No absolute path or import record
 is added to a reader grant. An edit only replaces a file with a matching
 source in the same folder. It retains the rule's grants and exclusions,
-generates a fresh file key and retires the old object. Local originals
-remain unencrypted outside the Xite.
+generates a fresh file key and retires the old object.
+
+New inbox rules include `consume: true` inside the encrypted policy. A
+missing source for these rules is expected and never removes a listing.
+If the reviewed revision is still present, Lockr offers to retry the
+verification and publication without generating another object.
+
+Before requesting cleanup, the owner recovers the file key, authenticates
+the metadata and decrypts all records from verified local ranges. The
+streaming digest must match the original. The plaintext digest is used
+only for local verification. Lockr checks the returned peer count and
+signed root hash, then calls `fileImport` with `action: "consume"`.
+EpixNet independently checks the session receipt, current signed root,
+stored ciphertext, inbox directory and original bytes before removal.
+An unconfirmed publication leaves the plaintext outside the Xite. A
+peer confirms the manifest, while the payload remains optional. Removal
+is a normal filesystem deletion and does not guarantee secure erasure.
 
 Version 2 holds a page count and encrypted header. The header authenticates
 the ordered list of SHA-256 hashes of the pages’ base64 ciphertext strings.
