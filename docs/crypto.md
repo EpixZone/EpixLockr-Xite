@@ -232,7 +232,34 @@ still have the old key, file and metadata.
 
 ## Private folder and group policy
 
-The optional `data/permissions/owner.json` file stores the owner's policy as `access`, a JSON object with `v` equal to 1 and `data` containing base64 ciphertext. The policy can hold up to 512 KiB of UTF-8 JSON. Its encrypted size is visible. The encrypted file metadata can include the file's folder path for its readers.
+The optional `data/permissions/owner.json` uses version 1 for small policies.
+Its `access` field holds a single encrypted box. Each box contains at most
+512 KiB of UTF-8 JSON before encryption. Indexed Lockrs use version 2 for
+larger policies or more than 4,096 file rules. Only the owner loads these
+documents, from local storage. Readers receive file and folder grants separately.
+
+Version 2 holds a page count and encrypted header. The header authenticates
+the ordered list of SHA-256 hashes of the pages’ base64 ciphertext strings.
+The header scope is the JSON serialization of `["owner-policy-index",scope]`.
+Each page uses `["owner-policy-page",scope,i]` with its zero-based position.
+The owner checks the signed declaration, count, hashes, authenticated boxes,
+assembled rules and key pins. A missing or mismatched page stops the edit.
+
+The first section contains the policy excluding file rules. Following
+sections contain arrays of up to 2,048 rules. A page encrypts a `text`
+fragment of at most 131,072 UTF-16 code units and a boolean `end` marking
+the final fragment of its section. Up to 512 pages occupy reserved optional
+folder index paths. Their tokens are the first 32 hex characters of SHA-256
+of `lockr-owner-index-v2/` followed by the decimal page number. They are
+absent from the visitor folder list and file lookup tables. The page count,
+sizes and which pages change are visible. Unchanged ciphertext is reused.
+
+When a rotation retires over 512 entries, `cleanupPages` records the count
+of temporary signed optional indexes with 512 rows each except the last.
+These use the separate `lockr-cleanup-v1/` token prefix. They contain old
+object IDs, chunk counts and optional storage paths, never membership lists.
+A restarted owner can finish cleanup before publishing. Successful cleanup
+removes these indexes.
 
 The owner derives a separate 32-byte policy key using HKDF-SHA-256, the owner's X-Wing seed as input, the default zero salt and `["epix-files/1","access-key",scope]` as the information bytes. The policy uses XChaCha20-Poly1305 with a fresh nonce and `["epix-files/1","access",scope]` as associated data. Both arrays use the same UTF-8 JSON serialization and scope as the backup. A recipient's file key cannot open the owner policy.
 

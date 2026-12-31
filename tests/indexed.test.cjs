@@ -1452,3 +1452,57 @@ test("encrypting a source or the main video removes all newly private playback r
   }
   assert.equal((await library.findFile(caption.id)).name, caption.name);
 });
+
+test("large private policies stay optional across group edits, rollback, reopening and removal", async () => {
+  const { library, client, files, paths, calls } = await fixture();
+  const alice = (await client()).library;
+  await announceKeys(alice, library);
+  const team = Access.id();
+  const policy = library.policy();
+  policy.groups.push({ id: team, name: "Reviewers", members: [reader] });
+  for (let i = 0; i < 5100; i++) {
+    policy.folders.push({ ...folder("Confidential folder " + i), groups: i ? [] : [team], people: [] });
+  }
+  await library.applyAccess(library.previewAccess(policy));
+  const privatePaths = paths("fileWrite").filter(path => path.startsWith("data/folders/"));
+  assert.ok(privatePaths.length > 1);
+  const visible = policy.folders[0];
+  await library.upload(note, [], noop, { folder: visible.id });
+  const [entry] = library.catalog.files;
+  const visitor = await client();
+  visitor.library.seed = alice.seed;
+  visitor.library.activeAuthor = reader;
+  await visitor.library.refresh();
+  await visitor.library.loadGroups();
+  await visitor.library.loadFolder(visible.id, "encrypted");
+  assert.equal(visitor.library.details(visitor.library.catalog.files[0]).name, note.name);
+  for (const path of visitor.paths("fileGet")) {
+    assert.ok(path !== "data/permissions/owner.json" && !privatePaths.includes(path));
+  }
+  const before = new Map(files);
+  const proposed = library.policy();
+  proposed.groups[0].name = "Edited team";
+  const original = library.cmd;
+  library.cmd = async (cmd, params) => {
+    if (cmd === "fileWrite" && params[0] === catalogPath) return "error";
+    return original(cmd, params);
+  };
+  await assert.rejects(library.applyAccess(library.previewAccess(proposed)), /Catalog write failed/);
+  assert.deepEqual(files, before);
+  library.cmd = original;
+  calls.length = 0;
+  await library.applyAccess(library.previewAccess(proposed));
+  const reopened = (await client(owner)).library;
+  reopened.seed = library.seed;
+  reopened.activeAuthor = owner;
+  const revoke = reopened.policy();
+  assert.equal(revoke.groups[0].name, "Edited team");
+  assert.equal(revoke.files[0].folder, visible.id);
+  revoke.groups[0].members = [];
+  revoke.folders.length = 1;
+  await reopened.applyAccess(reopened.previewAccess(revoke));
+  assert.equal(reopened.catalog.access.v, 1);
+  assert.ok(privatePaths.every(path => !files.has(path)));
+  assert.equal(reopened.catalog.files[0].id, entry.id);
+  assert.throws(() => visitor.library.details(reopened.catalog.files[0]), /not shared/);
+});

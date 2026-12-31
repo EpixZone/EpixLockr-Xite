@@ -52,13 +52,14 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--bulk", action="store_true", help="Test the Lockr UI against the offline node in Chromium")
     mode.add_argument("--uploads", action="store_true", help="Exercise fresh and resumed public and encrypted uploads")
+    mode.add_argument("--private", action="store_true", help="Sign and reopen 100,000 encrypted files")
     args = parser.parse_args()
     if not (args.epixnet / "crates/epix-ui").is_dir():
         parser.error("Pass --epixnet /path/to/EpixNet")
     if not args.workspace.is_dir():
         parser.error("Pass an existing directory as --workspace")
     with tempfile.TemporaryDirectory(prefix="lockr-scale-build-") as build:
-        uploads = args.uploads or args.bulk
+        uploads = args.uploads or args.bulk or args.private
         name = "upload_native" if uploads else "scale_native"
         binary = Path(build).resolve() / (name + (".exe" if os.name == "nt" else ""))
         compile_test(args.epixnet.resolve(), binary, uploads)
@@ -66,6 +67,8 @@ def main():
             if uploads:
                 # Run the local driver beside its freshly compiled test binary.
                 driver = "bulk.native.cjs" if args.bulk else "upload.native.cjs"
+                if args.private:
+                    driver = "private.native.cjs"
                 subprocess.run(["node", HERE / driver], cwd=binary.parent,
                                env=dict(os.environ, LOCKR_TEST_PROFILE=str(Path(profile).resolve()),
                                         EPIX_TEST_PYTHON=sys.executable),

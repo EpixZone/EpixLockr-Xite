@@ -20,6 +20,164 @@ const FolderStore = (() => {
     if (!ok) throw new Error(message);
   }
 
+  // Personal Lockrs already sign every opaque folder index as optional.
+  // These reserved tokens are never listed in the visitor's directory.
+  const policyLimit = 512 * 1024;
+  const maxParts = 512;
+  const partWidth = 128 * 1024;
+  const maxCiphertext = 4 * Math.ceil((policyLimit + cipher.OVERHEAD) / 3);
+  const policyPage = i => page(cipher.digest("lockr-owner-index-v2/" + i).slice(0, 32));
+  const pageScope = (scope, i) => JSON.stringify(["owner-policy-page", scope, i]);
+  const headerScope = scope => JSON.stringify(["owner-policy-index", scope]);
+
+  function validBox(box) {
+    return box?.v === 1 && typeof box.data === "string" && box.data.length <= maxCiphertext;
+  }
+
+  function checkAccess(access, indexed) {
+    if (access?.v !== 2) return check(validBox(access));
+    check(indexed && validBox(access.header) && Array.isArray(access.pages) &&
+      access.pages.length > 0 && access.pages.length <= maxParts && access.pages.every(validBox));
+  }
+
+  // Keep file rows apart from the much smaller group and folder definitions.
+  // Changing a group or appending a file leaves unrelated pages byte-identical.
+  // Split unusually large rows or metadata on UTF-16 boundaries. JSON string
+  // encoding escapes a split surrogate and joining restores the original text.
+  function* slices(text) {
+    for (let i = 0; i < text.length; i += partWidth) {
+      yield { text: text.slice(i, i + partWidth), end: i + partWidth >= text.length };
+    }
+  }
+
+  function* policyParts(policy) {
+    const { files, ...metadata } = policy;
+    yield* slices(JSON.stringify(metadata));
+    for (let start = 0; start < files.length; start += 2048) {
+      const rows = files.slice(start, start + 2048);
+      yield* slices(JSON.stringify(rows));
+    }
+  }
+
+  function sealPolicy(seed, scope, policy, previous) {
+    if (policy.files.length <= 4096 && encoder.encode(JSON.stringify(policy)).length <= policyLimit) {
+      return cipher.sealAccess(seed, scope, policy);
+    }
+    const pages = [];
+    for (const part of policyParts(policy)) {
+      const i = pages.length;
+      check(i < maxParts, "The private access index is full.");
+      const key = pageScope(scope, i);
+      const old = previous?.v === 2 && previous.pages[i];
+      const prior = old && cipher.openAccess(seed, key, old);
+      pages.push(prior && prior.text === part.text && prior.end === part.end
+        ? old : cipher.sealAccess(seed, key, part));
+    }
+    const hashes = pages.map(box => cipher.digest(box.data));
+    const header = cipher.sealAccess(seed, headerScope(scope), hashes);
+    return { v: 2, header, pages };
+  }
+
+  function* openParts(seed, scope, access) {
+    const hashes = cipher.openAccess(seed, headerScope(scope), access.header);
+    check(Array.isArray(hashes) && hashes.length === access.pages.length);
+    let text = "";
+    for (const [i, box] of access.pages.entries()) {
+      check(hashes[i] === cipher.digest(box.data), "The private access index changed.");
+      const part = cipher.openAccess(seed, pageScope(scope, i), box);
+      check(typeof part.text === "string" && part.text.length > 0 &&
+        part.text.length <= partWidth && typeof part.end === "boolean");
+      text += part.text;
+      if (part.end) {
+        yield JSON.parse(text);
+        text = "";
+      }
+    }
+    check(!text);
+  }
+
+  function openPolicy(seed, scope, access) {
+    checkAccess(access, true);
+    if (access.v === 1) return cipher.openAccess(seed, scope, access);
+    const files = [];
+    let metadata;
+    for (const data of openParts(seed, scope, access)) {
+      if (!metadata) {
+        check(data?.v === 1 && !Object.hasOwn(data, "files"));
+        metadata = data;
+      } else {
+        check(Array.isArray(data) && data.length <= 2048 && files.length + data.length <= 100000);
+        files.push(...data);
+      }
+    }
+    check(metadata);
+    return { ...metadata, files };
+  }
+
+  function writePolicy(docs, access, slots) {
+    if (access.v === 1) return put(docs, owner, { version: 1, access, slots });
+    checkAccess(access, true);
+    for (const [i, box] of access.pages.entries()) {
+      const path = policyPage(i);
+      check(!docs.has(path));
+      put(docs, path, box);
+    }
+    put(docs, owner, { version: 2, header: access.header, count: access.pages.length, slots });
+  }
+
+  async function readPolicy(store, data) {
+    if (data.version === 1) {
+      check(validBox(data.access));
+      return data.access;
+    }
+    check(data.version === 2 && validBox(data.header) && Number.isInteger(data.count) &&
+      data.count > 0 && data.count <= maxParts);
+    const pages = [];
+    for (let i = 0; i < data.count; i++) {
+      const path = policyPage(i);
+      check(!store.docs.has(path) && store.declarations[path]?.size <= maxCiphertext + 64);
+      const box = JSON.parse(await store.read(path, true));
+      check(validBox(box));
+      pages.push(box);
+    }
+    return { v: 2, header: data.header, pages };
+  }
+
+  // A bulk rotation can retire both an object and its thumbnail per row.
+  // Never make every visitor download that temporary cleanup journal.
+  const cleanupPage = i => page(cipher.digest("lockr-cleanup-v1/" + i).slice(0, 32));
+  const cleanupRows = 512;
+
+  function writeCleanup(docs, directory) {
+    if (!directory.retired || directory.retired.length <= cleanupRows) return;
+    const { retired } = directory;
+    delete directory.retired;
+    directory.cleanupPages = Math.ceil(retired.length / cleanupRows);
+    for (let i = 0; i < directory.cleanupPages; i++) {
+      const path = cleanupPage(i);
+      check(!docs.has(path));
+      const start = i * cleanupRows;
+      put(docs, path, { retired: retired.slice(start, start + cleanupRows) });
+    }
+  }
+
+  async function readCleanup(store, catalog) {
+    const count = catalog.cleanupPages;
+    if (count === undefined) return;
+    check(!catalog.retired && Number.isInteger(count) && count > 0 &&
+      count <= Math.ceil(200000 / cleanupRows));
+    delete catalog.cleanupPages;
+    catalog.retired = [];
+    for (let i = 0; i < count; i++) {
+      const path = cleanupPage(i);
+      check(!store.docs.has(path));
+      const { retired } = JSON.parse(await store.read(path, true));
+      check(Array.isArray(retired) && retired.length > 0 && retired.length <= cleanupRows &&
+        (i === count - 1 || retired.length === cleanupRows));
+      catalog.retired.push(...retired);
+    }
+  }
+
   function tokenFor(folder, type) {
     if (folder == null) return root;
     check(id(folder) && ["public", "encrypted"].includes(type));
@@ -212,12 +370,12 @@ const FolderStore = (() => {
       for (const token of this.pages) catalog.files.push(...await this.load(token, true));
       if (this.directory.protected) {
         const data = JSON.parse(await this.read(owner, true));
-        check(data.version === 1 && data.access);
-        catalog.access = data.access;
+        catalog.access = await readPolicy(this, data);
         this.slots = data.slots;
         this.boxes = await this.notices("paths", true);
         catalog.memberships = await this.notices("groups", true);
       }
+      await readCleanup(this, catalog);
       // Links are derived from the verified folder indexes. Reject stale
       // routing data before it can become the basis for a new signature.
       const { routes } = partition(catalog.files, null, this.tokens);
@@ -240,10 +398,11 @@ const FolderStore = (() => {
       for (const [path, locations] of routes) put(docs, path, { version: 1, locations });
       const { boxes, slots } = distribution || this;
       if (access) {
-        put(docs, owner, { version: 1, access, slots });
+        writePolicy(docs, access, slots);
         if (memberships?.length) put(docs, groups, { version: 1, boxes: memberships });
         if (boxes?.length) put(docs, paths, { version: 1, boxes });
       }
+      writeCleanup(docs, directory);
       Object.assign(directory, { indexed: true, files: [], pages: [...pages.keys()],
         protected: !!access, revision: acl.id() });
       validate(directory);
@@ -279,7 +438,7 @@ const FolderStore = (() => {
     }
   }
 
-  return { Store, tokenFor, indexFile, read, rows, page, pack, unpack };
+  return { Store, tokenFor, indexFile, read, rows, page, pack, unpack, sealPolicy, openPolicy, checkAccess };
 })();
 
 if (typeof module !== "undefined") module.exports = FolderStore;

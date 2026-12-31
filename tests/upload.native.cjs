@@ -133,4 +133,5 @@ async function run() {
     await node.stop();
   }
 }
-run().catch(error => {console.error(error);process.exitCode=1;});
+module.exports = { start };
+if (require.main === module) run().catch(error => {console.error(error);process.exitCode=1;});

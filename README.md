@@ -679,8 +679,10 @@ install the named file on completion. Owners read their indexes from local
 storage when managing a Lockr.
 
 Each folder holds up to 4,096 direct files. Subfolders have their own
-limit. Each index and the directory must fit in 8 MiB, and the private
-policy in 512 KiB. Multiple reader keys per file can fill an index
+limit. The owner’s private access rules span up to 512 authenticated
+pages. Each page stays within 512 KiB before encryption. Opening a
+Lockr as a visitor does not fetch those pages. Each folder index and
+the directory must fit in 8 MiB. Multiple reader keys per file can fill an index
 before the file count limit. Split files into smaller folders when an
 index fills up. The catalog limit is 100,000 files. The native scale test
 uses 25 folders of 4,000 public files. Legacy numbered chunks still
@@ -693,12 +695,15 @@ seeks near the end of each file. Omit `LOCKR_LARGE_TEST=1` for smaller
 samples. The third checks batch uploads, playback options, pinning and
 ZIP downloads using Playwright and Chromium. Set `EPIX_BROWSER_TEST_TOOLS`
 to the directory containing the Playwright package if installed elsewhere.
-All three use a temporary profile and require a scratch directory.
+The fourth creates 100,000 owner-encrypted files in 50 folders, signs their
+indexes, reopens the full policy after a node restart and reads sample files.
+All four use a temporary profile and require a scratch directory.
 
 ```sh
 python3 tests/scale.native.py --epixnet /path/to/EpixNet --workspace /path/to/scratch
 LOCKR_LARGE_TEST=1 python3 tests/scale.native.py --uploads --epixnet /path/to/EpixNet --workspace /path/to/scratch
 python3 tests/scale.native.py --bulk --epixnet /path/to/EpixNet --workspace /path/to/scratch
+python3 tests/scale.native.py --private --epixnet /path/to/EpixNet --workspace /path/to/scratch
 ```
 
 Use one editing tab at a time. Lockr reads and appends bounded parts to

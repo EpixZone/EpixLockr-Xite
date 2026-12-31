@@ -23,7 +23,6 @@ const Files = (() => {
   const identities = typeof LockrIdentity !== "undefined" ? LockrIdentity : require("./identity.js");
   const { validLabel } = acl;
   const sealedLength = bytes => 4 * Math.ceil((bytes + cipher.OVERHEAD) / 3);
-  const ACCESS_LIMIT = sealedLength(512 * 1024);
   const METADATA_LIMIT = sealedLength(4096);
   const CATALOG = "data/catalog.json";
   // Keep protocol names stable so earlier keys, backups and signed posts still work.
@@ -241,7 +240,7 @@ const Files = (() => {
 
   function validateAccess(catalog) {
     if (Object.hasOwn(catalog, "access")) {
-      check(catalog.access?.v === 1 && typeof catalog.access.data === "string" && catalog.access.data.length <= ACCESS_LIMIT);
+      storage.checkAccess(catalog.access, catalog.indexed);
     }
     const access = catalog.access || (catalog.indexed && catalog.protected);
     if (Object.hasOwn(catalog, "memberships")) {
@@ -1091,7 +1090,7 @@ const Files = (() => {
       const scope = JSON.stringify(["folder-slots", this.scope]);
       const before = this.ownerAccess().policy;
       const prior = slots ? { policy: before, boxes, slots: cipher.openAccess(this.seed, scope, slots) } : null;
-      const { slots: ignored, ...policy } = cipher.openAccess(this.seed, this.scope, catalog.access);
+      const { slots: ignored, ...policy } = storage.openPolicy(this.seed, this.scope, catalog.access);
       acl.validate(policy, this.activeAuthor);
       const next = shares.seal(this.address, policy, await this.freshContacts(policy), prior);
       return {
@@ -1193,13 +1192,15 @@ const Files = (() => {
       check(this.own, "Lockr owner required.");
       check(this.seed && this.activeAuthor === this.profile?.author, "Unlock your key on this Lockr first.");
       if (!this.catalog.access) return { slots: [], policy: acl.empty() };
-      const { slots = [], ...policy } = cipher.openAccess(this.seed, this.scope, this.catalog.access);
+      const { slots = [], ...policy } = storage.openPolicy(this.seed, this.scope, this.catalog.access);
       check(Array.isArray(slots) && slots.length === (this.catalog.memberships?.length || 0), "Invalid membership index.");
       return { slots, policy: acl.validate(policy, this.activeAuthor) };
     }
 
     sealPolicy(policy, slots = this.ownerAccess().slots) {
-      return cipher.sealAccess(this.seed, this.scope, slots.length ? { ...policy, slots } : policy);
+      const data = slots.length ? { ...policy, slots } : policy;
+      if (!this.store) return cipher.sealAccess(this.seed, this.scope, data);
+      return storage.sealPolicy(this.seed, this.scope, data, this.catalog.access);
     }
 
     async groupNotices(policy, fresh, report) {
@@ -1239,14 +1240,18 @@ const Files = (() => {
       // The owner can take down a listing even if the file key is locked.
       // Reconcile such removals before using or saving the private policy.
       const files = this.catalog.files.filter(f => f.envelope?.kind === "file-v2");
-      const rules = new Map(policy.files.map(f => [f.id, f]));
+      // Keep the stored order when the catalog prepends a new upload.
+      // Reordering rules here would invalidate every encrypted page.
+      const entries = new Map(files.map(file => [file.id, file]));
       const view = acl.resolve(policy);
-      policy.files = files.map(entry => {
-        const rule = rules.get(entry.id);
-        check(rule && entry.envelope.author === this.activeAuthor &&
+      policy.files = policy.files.filter(rule => {
+        const entry = entries.get(rule.id);
+        if (!entry) return false;
+        check(entry.envelope.author === this.activeAuthor &&
           entry.envelope.boxes.length === view.people(rule).length + 1, "File access policy mismatch.");
-        return rule;
+        return true;
       });
+      check(policy.files.length === files.length, "File access policy mismatch.");
       return acl.pin(policy, []);
     }
 
@@ -1343,10 +1348,10 @@ const Files = (() => {
       check(before.files.every(old => rules.has(old.id)), "Missing file rule.");
       const entries = new Map(this.catalog.files.map(file => [file.id, file]));
       const count = memberships(policy).length;
-      const access = this.sealPolicy(policy, Array.from({ length: count }, (_, i) => i));
+      const access = this.store ? null : this.sealPolicy(policy, Array.from({ length: count }, (_, i) => i));
       // Preflight the expanded key boxes before a long batch. The exact
       // length of a changed encrypted path is only known after opening it.
-      let minimum = encoder.encode(JSON.stringify({ ...this.catalog, access, memberships: [] })).length;
+      let minimum = this.store ? 0 : encoder.encode(JSON.stringify({ ...this.catalog, access, memberships: [] })).length;
       minimum += count * (cipher.MEMBERSHIP_SIZE + 3);
       let bytes = 0, units = 0;
       const changes = acl.changes(before, policy).map(change => {
