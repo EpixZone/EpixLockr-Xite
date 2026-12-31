@@ -46,8 +46,15 @@ test("the owner opens every encrypted rule and group edits reuse unchanged file 
   const { directory, docs } = store.prepare({ ...template, access });
   assert.deepEqual(directory.pages, []);
   assert.equal(docs.size, access.pages.length + 1);
-  for (const raw of docs.values()) {
-    assert.ok(!raw.includes("Private") && !raw.includes("Team") && !raw.includes(data.files[0].id));
+  for (const [path, raw] of docs) {
+    // A short name can occur by chance in random base64. Check the wire
+    // schema and complete JSON values instead of arbitrary substrings.
+    const box = JSON.parse(raw);
+    const fields = path === ownerFile ? ["count", "header", "version"] : ["data", "v"];
+    assert.deepEqual(Object.keys(box).sort(), fields);
+    for (const value of [data.groups[0].name, data.folders[0].name, data.files[0].id]) {
+      assert.ok(!raw.includes(JSON.stringify(value)));
+    }
     assert.ok(Buffer.byteLength(raw) < 700 * 1024);
   }
   const restored = await disk(directory, docs).openOwner();
