@@ -23,7 +23,6 @@ const Files = (() => {
   const identities = typeof LockrIdentity !== "undefined" ? LockrIdentity : require("./identity.js");
   const { validLabel } = acl;
   const sealedLength = bytes => 4 * Math.ceil((bytes + cipher.OVERHEAD) / 3);
-  const ACCESS_LIMIT = sealedLength(512 * 1024);
   const METADATA_LIMIT = sealedLength(4096);
   const CATALOG = "data/catalog.json";
   // Keep protocol names stable so earlier keys, backups and signed posts still work.
@@ -241,7 +240,7 @@ const Files = (() => {
 
   function validateAccess(catalog) {
     if (Object.hasOwn(catalog, "access")) {
-      check(catalog.access?.v === 1 && typeof catalog.access.data === "string" && catalog.access.data.length <= ACCESS_LIMIT);
+      storage.checkAccess(catalog.access, catalog.indexed);
     }
     const access = catalog.access || (catalog.indexed && catalog.protected);
     if (Object.hasOwn(catalog, "memberships")) {
@@ -481,6 +480,7 @@ const Files = (() => {
     }
 
     #lookups = new Set();
+    #inboxPublication;
 
     #closeReaders() {
       this.#openedPages.clear();
@@ -715,7 +715,11 @@ const Files = (() => {
         ? await this.cmd("manifestGetVerified", { inner_path: "content.json", max_bytes: CATALOG_LIMIT })
         : await this.cmd("fileGet", ["content.json", false]);
       const root = JSON.parse(manifest);
-      if (snapshot) snapshot.manifestBytes = encoder.encode(manifest).length;
+      if (snapshot) {
+        const bytes = encoder.encode(manifest);
+        snapshot.manifestBytes = bytes.length;
+        if (snapshot.captureRoot) snapshot.rootHash = cipher.sha512(bytes);
+      }
       const declared = root?.files?.[CATALOG];
       check(root?.address === this.address && Number.isSafeInteger(declared?.size) &&
         declared.size > 0 && declared.size <= CATALOG_LIMIT, "Missing signed catalog.");
@@ -847,6 +851,7 @@ const Files = (() => {
     #unlockAttempt = 0;
 
     lock() {
+      this.#inboxPublication = null;
       this.#unlockAttempt++;
       this.#guestKey?.fill(0);
       this.#guestKey = null;
@@ -1055,8 +1060,13 @@ const Files = (() => {
       if (this.catalog.retired) return this.finishCleanup(report);
       await report({ phase: "publishing" });
       try {
-        check(await this.cmd("sitePublish", { inner_path: "content.json", sign: false }) === "ok");
-        return "Signed locally. Check the EpixNet notification for peer delivery.";
+        const receipt = await this.cmd("sitePublish", {
+          inner_path: "content.json", sign: false, publish_status: true
+        });
+        if (receipt?.queued === true) return "Signed locally. EpixNet will publish automatically when a peer is available.";
+        if (receipt === "ok") return "Signed locally. Check the EpixNet notification for peer delivery.";
+        check(receipt?.published === true && receipt.peers > 0);
+        return "Published to a peer.";
       } catch {
         return "Signed locally. Use Publish again to retry.";
       }
@@ -1091,7 +1101,7 @@ const Files = (() => {
       const scope = JSON.stringify(["folder-slots", this.scope]);
       const before = this.ownerAccess().policy;
       const prior = slots ? { policy: before, boxes, slots: cipher.openAccess(this.seed, scope, slots) } : null;
-      const { slots: ignored, ...policy } = cipher.openAccess(this.seed, this.scope, catalog.access);
+      const { slots: ignored, ...policy } = storage.openPolicy(this.seed, this.scope, catalog.access);
       acl.validate(policy, this.activeAuthor);
       const next = shares.seal(this.address, policy, await this.freshContacts(policy), prior);
       return {
@@ -1154,6 +1164,8 @@ const Files = (() => {
       const moves = this.catalog.files.filter(file => previous.has(file.id) && next.get(file.id) !== previous.get(file.id));
       const sources = moves.map(file => previous.get(file.id));
       const copies = moves.filter(file => next.has(file.id));
+      const affected = [...sources, ...copies.map(file => next.get(file.id))];
+      await objects.checkPublic(this.cmd, affected, this.catalog, this.publicFolders());
       check(moves.every(file => next.has(file.id) || file === remove), "Remove one file at a time.");
       const written = [];
       try {
@@ -1174,9 +1186,9 @@ const Files = (() => {
     }
 
     async sign(catalog, publish = true, edits = []) {
-      await objects.seal(this.cmd, this.address, edits);
+      if (edits.length) await objects.seal(this.cmd, this.address, edits, catalog, publicTree.index(catalog));
       await this.store?.removeObsolete();
-      await objects.sign(this.cmd, "content.json");
+      await objects.sign(this.cmd, "content.json", this.store && this.address);
       this.catalog = this.store ? { ...catalog, pages: this.store.directory.pages,
         protected: this.store.directory.protected, revision: this.store.directory.revision } : catalog;
       this.raw = this.pending || JSON.stringify(catalog);
@@ -1193,13 +1205,15 @@ const Files = (() => {
       check(this.own, "Lockr owner required.");
       check(this.seed && this.activeAuthor === this.profile?.author, "Unlock your key on this Lockr first.");
       if (!this.catalog.access) return { slots: [], policy: acl.empty() };
-      const { slots = [], ...policy } = cipher.openAccess(this.seed, this.scope, this.catalog.access);
+      const { slots = [], ...policy } = storage.openPolicy(this.seed, this.scope, this.catalog.access);
       check(Array.isArray(slots) && slots.length === (this.catalog.memberships?.length || 0), "Invalid membership index.");
       return { slots, policy: acl.validate(policy, this.activeAuthor) };
     }
 
     sealPolicy(policy, slots = this.ownerAccess().slots) {
-      return cipher.sealAccess(this.seed, this.scope, slots.length ? { ...policy, slots } : policy);
+      const data = slots.length ? { ...policy, slots } : policy;
+      if (!this.store) return cipher.sealAccess(this.seed, this.scope, data);
+      return storage.sealPolicy(this.seed, this.scope, data, this.catalog.access);
     }
 
     async groupNotices(policy, fresh, report) {
@@ -1239,14 +1253,18 @@ const Files = (() => {
       // The owner can take down a listing even if the file key is locked.
       // Reconcile such removals before using or saving the private policy.
       const files = this.catalog.files.filter(f => f.envelope?.kind === "file-v2");
-      const rules = new Map(policy.files.map(f => [f.id, f]));
+      // Keep the stored order when the catalog prepends a new upload.
+      // Reordering rules here would invalidate every encrypted page.
+      const entries = new Map(files.map(file => [file.id, file]));
       const view = acl.resolve(policy);
-      policy.files = files.map(entry => {
-        const rule = rules.get(entry.id);
-        check(rule && entry.envelope.author === this.activeAuthor &&
+      policy.files = policy.files.filter(rule => {
+        const entry = entries.get(rule.id);
+        if (!entry) return false;
+        check(entry.envelope.author === this.activeAuthor &&
           entry.envelope.boxes.length === view.people(rule).length + 1, "File access policy mismatch.");
-        return rule;
+        return true;
       });
+      check(policy.files.length === files.length, "File access policy mismatch.");
       return acl.pin(policy, []);
     }
 
@@ -1343,10 +1361,10 @@ const Files = (() => {
       check(before.files.every(old => rules.has(old.id)), "Missing file rule.");
       const entries = new Map(this.catalog.files.map(file => [file.id, file]));
       const count = memberships(policy).length;
-      const access = this.sealPolicy(policy, Array.from({ length: count }, (_, i) => i));
+      const access = this.store ? null : this.sealPolicy(policy, Array.from({ length: count }, (_, i) => i));
       // Preflight the expanded key boxes before a long batch. The exact
       // length of a changed encrypted path is only known after opening it.
-      let minimum = encoder.encode(JSON.stringify({ ...this.catalog, access, memberships: [] })).length;
+      let minimum = this.store ? 0 : encoder.encode(JSON.stringify({ ...this.catalog, access, memberships: [] })).length;
       minimum += count * (cipher.MEMBERSHIP_SIZE + 3);
       let bytes = 0, units = 0;
       const changes = acl.changes(before, policy).map(change => {
@@ -1547,7 +1565,7 @@ const Files = (() => {
       return this.publish(report);
     }
 
-    async finishCleanup(report) {
+    async finishCleanup(report, publish = true) {
       check(this.raw === await this.readCatalog(), "This Lockr changed. Refresh before cleanup.");
       const { retired, ...clean } = this.catalog;
       // After a partial delete, optionalFileInfo can still describe the
@@ -1576,7 +1594,7 @@ const Files = (() => {
       await report({ phase: "signing" });
       await this.writeCatalog(clean);
       await this.sign(clean, false, edits);
-      return this.publish(report);
+      if (publish) return this.publish(report);
     }
 
     #preparePublicUpload(entry, details, options, catalog) {
@@ -1610,6 +1628,7 @@ const Files = (() => {
       validateCatalog(catalog, this.address);
       entry.layout = 3;
       const target = objects.paths(catalog, this.publicFolders()).get(entry.id);
+      await objects.checkPublic(this.cmd, [target], this.catalog, this.publicFolders());
       await objects.prepare(this.cmd, this.address, [target]);
       const parts = [];
       try {
@@ -1807,6 +1826,7 @@ const Files = (() => {
       };
       active();
       const target = objects.paths(catalog, this.publicFolders()).get(entry.id);
+      await objects.checkPublic(this.cmd, [target], this.catalog, this.publicFolders(), target);
       await objects.prepare(this.cmd, this.address, [target]);
       const edits = [target];
       const transfer = new objects.Transfer(this.cmd, target, draft.upload, objects.storedSize(entry));
@@ -1847,6 +1867,258 @@ const Files = (() => {
       await transfer.cancel().catch(() => {});
       return result;
     }
+
+    #importDraft(selected) {
+      const removing = new Set(selected.filter(change => change.entry).map(change => change.entry.id));
+      const existing = this.catalog.files.filter(entry => !removing.has(entry.id));
+      const incoming = selected.filter(change => change.row);
+      check(existing.length + incoming.length <= MAX_FILES, capacityError);
+      const retired = [];
+      const catalog = { ...this.catalog, files: existing };
+      for (const { entry } of selected) {
+        if (!entry) continue;
+        const thumb = thumbnailOf(entry);
+        if (thumb) retired.push(pictures.retired(thumb));
+        if (entry.envelope) {
+          check(entry.layout === 4);
+          retired.push({ id: entry.object ?? entry.id, count: 1, publicFile: objects.path(null, entry) });
+        }
+      }
+      if (retired.length) catalog.retired = retired;
+      return { catalog, incoming, removing };
+    }
+
+    async #confirmMissing(folder, selected) {
+      for (const item of selected) {
+        if (item.row) continue;
+        const inner_path = folder.path + "/" + item.name;
+        check(await this.cmd("fileDelete", { inner_path, only_if_missing: true }) === "ok",
+          "Check the missing file before signing.");
+      }
+    }
+
+    // Explorer changes form a single reviewed folder update. Keep the public
+    // payloads in place. Private inputs never enter the Xite unencrypted.
+    async importFolder(plan, report, removeMissing = false) {
+      const { folder, changes, verify } = plan;
+      this.requireClean();
+      check(this.store && folder.lockr === this && changes.length, "Reopen this folder.");
+      await this.owner();
+      await verify();
+      const inbox = folder.encrypted ? changes.filter(change => change.row) : [];
+      const selected = changes.filter(change => change.kind !== "Retry" && (change.row || removeMissing));
+      if (!selected.length && inbox.length) return this.#publishInbox(folder, inbox, report);
+      check(selected.length, "Select changes to publish.");
+      const { catalog, incoming, removing } = this.#importDraft(selected);
+      const staged = [];
+      const edits = folder.encrypted ? [] : selected.map(change => folder.path + "/" + change.name);
+      try {
+        if (folder.encrypted) {
+          await this.#importPrivate({ folder, incoming, removing, catalog, edits, staged, report });
+        } else {
+          await this.#importPublic(folder, incoming, catalog, report);
+          await verify();
+          await objects.prepare(this.cmd, this.address, edits);
+        }
+        await report(incoming.length, incoming.length, "finishing");
+        await this.writeCatalog(catalog, verify);
+      } catch (error) {
+        // Roll back only new ciphertext objects. Never delete an Explorer input.
+        for (const path of staged) await this.cmd("fileDelete", [path]).catch(() => null);
+        throw error;
+      }
+      if (!folder.encrypted) await this.#confirmMissing(folder, selected);
+      if (!inbox.length) return this.sign(catalog, true, edits);
+      await this.sign(catalog, false, edits);
+      if (this.catalog.retired) await this.finishCleanup(skipReport, false);
+      return this.#publishInbox(folder, inbox, report);
+    }
+
+    // Verify what the owner can actually recover from the signed, locally
+    // installed object. The upload key is already gone. Never fetch a remote
+    // copy or retain a whole decrypted file in memory for this check.
+    async #checkInboxCopy(entry, source, active, report) {
+      const key = this.fileKey(entry);
+      const digest = cipher.fileDigest();
+      const total = chunks(entry.size);
+      try {
+        check(this.metadata(entry, key).name === source.name, "The encrypted filename changed.");
+        for (let index = 0; index < total; index++) {
+          active();
+          const bytes = await this.readChunk(entry, index, undefined, active, null, true);
+          const plain = cipher.decrypt(entry.envelope, key, index, bytes);
+          try {
+            check(plain.length === Math.min(CHUNK, entry.size - index * CHUNK));
+            digest.update(plain);
+          } finally { plain.fill(0); }
+          await report(index + 1, total, "verifying", source.name);
+        }
+        return digest.finish();
+      } finally {
+        key?.fill(0);
+        digest.destroy();
+      }
+    }
+
+    async #publishInbox(folder, changes, report) {
+      const catalog = this.catalog;
+      const active = () => check(catalog === this.catalog && this.seed === folder.seed && this.own, changedIdentity);
+      active();
+      const entries = new Map(catalog.files.map(file => [file.id, file]));
+      const rules = new Map(this.policy().files.filter(rule => rule.folder === folder.folder && rule.source?.consume)
+        .map(rule => [rule.source.name, rule]));
+      const request = { inner_path: folder.path, source: "inbox" };
+      const verified = [];
+      for (const { source, row } of changes) {
+        const { name, revision, directory } = source;
+        const rule = rules.get(name);
+        const entry = entries.get(rule?.id);
+        check(rule && rule.source.directory === directory && rule.source.revision === revision &&
+          entry?.envelope && entry.layout === 4 && entry.size === row.size, "Check this import again.");
+        const sha512 = await this.#checkInboxCopy(entry, source, active, report);
+        const file = { ...request, name, revision };
+        const original = await this.cmd("fileImport", { ...file, action: "hash" });
+        check(sha512 === original?.sha512, "The decrypted copy differs from the original. The original was kept.");
+        verified.push({ ...file, action: "consume", directory_id: directory, sha512,
+          stored_path: objects.path(null, entry), stored_sha512: entry.sha512 });
+      }
+
+      await this.owner();
+      const snapshot = { captureRoot: true };
+      check(this.raw === await this.readCatalog(snapshot), "This Lockr changed. Review the folder again.");
+      active();
+      await report(0, 1, "publishing");
+      this.#inboxPublication = null;
+      const receipt = await this.cmd("sitePublish", {
+        inner_path: "content.json", sign: false, publish_receipt: true
+      }).catch(() => null);
+      active();
+      const job = { active, verified, sha512: snapshot.rootHash, path: folder.path };
+      if (receipt?.queued === true && receipt.published === false &&
+          receipt.peers === 0 && receipt.sha512 === job.sha512) {
+        // The node owns the retry. Keep cleanup authority in this unlocked
+        // session only. No timers hold the upload key or plaintext bytes.
+        this.#inboxPublication = job;
+        return "Originals kept. EpixNet will publish automatically when a peer is available.";
+      }
+      return this.#consumeInbox(job, receipt, report);
+    }
+
+    get waitingInbox() { return this.#inboxPublication?.path; }
+
+    async checkInboxPublication() {
+      const job = this.#inboxPublication;
+      if (!job || job.checking) return;
+      job.checking = true;
+      try {
+        job.active();
+        const receipt = await this.cmd("sitePublishStatus", {
+          inner_path: "content.json", sha512: job.sha512
+        });
+        if (this.#inboxPublication !== job) return;
+        if (receipt?.queued === true && receipt.published === false && receipt.sha512 === job.sha512) return;
+        await this.owner();
+        job.active();
+        if (this.#inboxPublication !== job) return;
+        const message = await this.#consumeInbox(job, receipt, skipReport);
+        if (this.#inboxPublication === job) this.#inboxPublication = null;
+        return message;
+      } catch {
+        if (this.#inboxPublication === job) {
+          this.#inboxPublication = null;
+          throw new Error("Check the inbox for remaining originals and review them again.");
+        }
+      } finally {
+        job.checking = false;
+      }
+    }
+
+    async #consumeInbox(job, receipt, report) {
+      const { active, verified, sha512 } = job;
+      // Older nodes return "ok" even if no peer accepted the update.
+      if (receipt?.published !== true || !Number.isSafeInteger(receipt.peers) ||
+        receipt.peers < 1 || receipt.sha512 !== sha512) {
+        throw new Error("Publication unconfirmed. Originals kept. Choose Review changes to retry.");
+      }
+
+      let kept = 0;
+      for (const [i, file] of verified.entries()) {
+        await report(i, verified.length, "consuming", file.name);
+        active();
+        // The node checks its own publication receipt and rechecks both
+        // files. A new copy at the same name must survive this request.
+        const reply = await this.cmd("fileImport", file).catch(() => null);
+        if (reply?.consumed !== true) kept++;
+      }
+      if (kept) throw new Error("Published. Check the inbox for remaining originals and review them again.");
+      return "Published and verified. Plaintext originals removed from the inbox.";
+    }
+
+    async #importPublic(folder, incoming, catalog, report) {
+      const added = [];
+      for (const { entry, row } of incoming) {
+        await report(added.length, incoming.length, "files", row.name);
+        const sha512 = await folder.hash(row);
+        added.push({
+          id: entry?.id ?? acl.id(), created: Date.now(), ...metadata(row),
+          folder: folder.folder, size: row.size, layout: 3, sha512
+        });
+      }
+      catalog.files = [...added, ...catalog.files];
+      acl.checkFolderCounts(catalog.files.filter(file => !file.envelope));
+      validateCatalog(catalog, this.address);
+    }
+
+    async #importPrivate({ folder, incoming, removing, catalog, edits, staged, report }) {
+      const policy = this.policy();
+      const byId = new Map(policy.files.map(rule => [rule.id, rule]));
+      const rules = incoming.map(({ entry, source }) => {
+        const previous = entry ? byId.get(entry.id) : null;
+        // A replacement keeps its file-specific restrictions. New files
+        // inherit exactly the same folder grants as a normal private upload.
+        if (entry) check(previous?.folder === folder.folder && previous.source?.directory === source.directory);
+        const base = previous || { id: acl.id(), folder: folder.folder, groups: [], people: [] };
+        return { ...base, source };
+      });
+      policy.files = [...policy.files.filter(rule => !removing.has(rule.id)), ...rules];
+      const next = acl.validate(acl.pin(policy, []), this.activeAuthor);
+      catalog.access = this.sealPolicy(next);
+      const view = acl.resolve(next);
+      const fresh = await this.freshContacts(next);
+      const entries = rules.map((rule, index) => ({
+        id: rule.id, size: incoming[index].row.size, created: Date.now(), layout: 4, object: acl.id()
+      }));
+      for (const entry of entries) edits.push(objects.path(null, entry));
+      await objects.prepare(this.cmd, this.address, edits);
+      for (const [i, entry] of entries.entries()) {
+        const file = folder.file(incoming[i].row);
+        const rule = rules[i];
+        const readers = this.recipients(next, rule, fresh, view);
+        const details = { ...metadata(file), path: view.path(rule.folder) };
+        const caption = file.name + " · " + (i + 1) + " of " + entries.length;
+        const progress = (done, total) => report(done, total, "encrypting", caption);
+        const transfer = new objects.Transfer(this.cmd, edits[i], entry.object, file.size + chunks(file.size) * cipher.OVERHEAD);
+        const { key, envelope } = cipher.sealV2({
+          hub: this.address, id: entry.id, size: entry.size, author: this.activeAuthor
+        }, readers);
+        try {
+          entry.envelope = envelope;
+          entry.sealed = encode(cipher.encrypt(envelope, key, -1, encoder.encode(JSON.stringify(details))));
+          await transfer.begin("{}");
+          await this.#transferFile(transfer, file, progress, entry, key, () => folder.active());
+          entry.sha512 = await transfer.finish();
+          staged.push(edits[i]);
+        } finally {
+          key.fill(0);
+          transfer.close();
+          await transfer.cancel().catch(() => {});
+        }
+      }
+      catalog.files = [...entries, ...catalog.files];
+      const verified = await this.freshContacts(next);
+      for (const rule of rules) this.recipients(next, rule, verified, view);
+    }
+
 
     async #checkUpload(file, recipients, options) {
       this.requireClean();
@@ -2002,11 +2274,12 @@ const Files = (() => {
       });
     }
 
-    async publicRange(entry, offset, length, active, transfer) {
-      const inner_path = await this.openPublic(entry, transfer);
+    async publicRange(entry, offset, length, active, transfer, localOnly) {
+      const inner_path = localOnly ? objects.path(null, entry) : await this.openPublic(entry, transfer);
       await active();
       transfer?.begin(0, offset);
-      const raw = await this.cmd("fileReadRange", { inner_path, offset, length, sha512: entry.sha512, mirror: true });
+      const mode = localOnly ? { local_only: true } : { mirror: true };
+      const raw = await this.cmd("fileReadRange", { inner_path, offset, length, sha512: entry.sha512, ...mode });
       await active();
       check(typeof raw === "string", "File range unavailable.");
       const bytes = decode(raw);
@@ -2014,7 +2287,7 @@ const Files = (() => {
       return bytes;
     }
 
-    async readChunk(entry, index, declarations, active = () => Promise.resolve(), transfer = null) {
+    async readChunk(entry, index, declarations, active = () => Promise.resolve(), transfer = null, localOnly = false) {
       check(Number.isSafeInteger(index) && index >= 0 && index < chunks(entry.size));
       const length = Math.min(CHUNK, entry.size - index * CHUNK);
       if (isObject(entry)) {
@@ -2023,10 +2296,10 @@ const Files = (() => {
         const stored = length + overhead;
         // Keep each verified node request within its 1 MiB window, even
         // when a full encrypted record includes an extra nonce and tag.
-        if (stored <= CHUNK) return this.publicRange(entry, offset, stored, active, transfer);
+        if (stored <= CHUNK) return this.publicRange(entry, offset, stored, active, transfer, localOnly);
         const frame = new Uint8Array(stored);
-        frame.set(await this.publicRange(entry, offset, CHUNK, active, transfer));
-        frame.set(await this.publicRange(entry, offset + CHUNK, stored - CHUNK, active, transfer), CHUNK);
+        frame.set(await this.publicRange(entry, offset, CHUNK, active, transfer, localOnly));
+        frame.set(await this.publicRange(entry, offset + CHUNK, stored - CHUNK, active, transfer, localOnly), CHUNK);
         return frame;
       }
       const inner_path = chunkPath(entry.object ?? entry.id, index);

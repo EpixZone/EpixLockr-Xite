@@ -180,6 +180,52 @@ copies can retain earlier results.
   covers the exact text, author, display name, timestamp, Lockr address,
   room and message ID.
 
+## Add or remove files with a file manager
+
+1. In your own indexed Lockr, open a folder and choose **Explorer folder**.
+   Copy the displayed path, relative to your EpixNet profile. Use the same
+   manager and local profile for later edits. The folder picker needs a
+   local EpixNet node with `fileImport` support.
+2. Add, replace or remove individual files in that directory. Create
+   subfolders in Lockr. Use **Upload** for public formats that Lockr
+   stores under opaque names. Each folder holds up to 4,096 files.
+3. Return to **Folders** or the open folder. **Open folder** takes you to
+   pending changes. Choose **Review changes**, check the names and select
+   **Sign & Publish**. To check even files with preserved timestamps and
+   sizes, choose **Explorer folder** and **Check now**.
+4. Confirm public removals separately. An absent optional file might only have
+   been evicted from this device. A missing directory or a partial preview
+   does not remove anything. A rename in the file manager appears as a
+   removal and an addition. Use Lockr to move files and preserve links.
+
+**Public folders** use the real `data/public/<folder>` directory under
+your Lockr. Only put files intended for public access here. Lockr hashes
+the files in place and publishes optional declarations. Replacing a file
+at the same path keeps its link.
+
+**Encrypted folders** use a local inbox outside every Xite. Unlock the
+folder with your linked identity first. New files inherit its readers
+and groups. Replacements keep their individual access rules and get new
+encrypted objects. Copy a file into the inbox only if you want that
+inbox copy deleted automatically after a successful import. Keep your
+own backup outside the inbox. Never put plaintext in a Xite directory.
+
+Lockr decrypts the installed file in chunks using the owner's key and
+compares the result with the inbox copy. It waits for at least one peer
+to confirm the exact signed manifest. The peer downloads the payload
+only on demand. A confirmed publication does not guarantee a remote backup.
+
+When delivery is queued, EpixNet retries automatically, even across
+restarts. Leave Lockr open and unlocked to remove the reviewed inbox
+copy as soon as a peer confirms. If you close the tab or lock the
+session, publishing continues and the original stays in the inbox.
+Open **Review changes** and select **Sign & Publish** to check the
+stored file again. A **Retry** row reuses the existing encrypted
+object. If you replaced the original, review the new version instead.
+Cleanup never removes a changed file. Once an inbox copy is
+consumed, an empty inbox is normal. Remove the published file in Lockr.
+Older imports without automatic cleanup keep their existing behavior.
+
 ## Work with several files
 
 - Drop local files into an open folder or choose multiple files in **Upload**.
@@ -679,8 +725,10 @@ install the named file on completion. Owners read their indexes from local
 storage when managing a Lockr.
 
 Each folder holds up to 4,096 direct files. Subfolders have their own
-limit. Each index and the directory must fit in 8 MiB, and the private
-policy in 512 KiB. Multiple reader keys per file can fill an index
+limit. The owner’s private access rules span up to 512 authenticated
+pages. Each page stays within 512 KiB before encryption. Opening a
+Lockr as a visitor does not fetch those pages. Each folder index and
+the directory must fit in 8 MiB. Multiple reader keys per file can fill an index
 before the file count limit. Split files into smaller folders when an
 index fills up. The catalog limit is 100,000 files. The native scale test
 uses 25 folders of 4,000 public files. Legacy numbered chunks still
@@ -693,12 +741,15 @@ seeks near the end of each file. Omit `LOCKR_LARGE_TEST=1` for smaller
 samples. The third checks batch uploads, playback options, pinning and
 ZIP downloads using Playwright and Chromium. Set `EPIX_BROWSER_TEST_TOOLS`
 to the directory containing the Playwright package if installed elsewhere.
-All three use a temporary profile and require a scratch directory.
+The fourth creates 100,000 owner-encrypted files in 50 folders, signs their
+indexes, reopens the full policy after a node restart and reads sample files.
+All four use a temporary profile and require a scratch directory.
 
 ```sh
 python3 tests/scale.native.py --epixnet /path/to/EpixNet --workspace /path/to/scratch
 LOCKR_LARGE_TEST=1 python3 tests/scale.native.py --uploads --epixnet /path/to/EpixNet --workspace /path/to/scratch
 python3 tests/scale.native.py --bulk --epixnet /path/to/EpixNet --workspace /path/to/scratch
+python3 tests/scale.native.py --private --epixnet /path/to/EpixNet --workspace /path/to/scratch
 ```
 
 Use one editing tab at a time. Lockr reads and appends bounded parts to

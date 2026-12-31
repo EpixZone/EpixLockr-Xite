@@ -44,6 +44,19 @@ const Spaces = (() => {
       params.parts.every(path => objects.staging.test(path) || objects.validPath(path));
   }
 
+  function validImport(path, params) {
+    if (!objects.importFolder(path, params.source)) return false;
+    if (["list", "prepare", "hash"].includes(params.action)) return true;
+    if (params.source !== "inbox") return false;
+    return params.action === "read" || (params.action === "consume" &&
+      objects.validPath(params.stored_path) && params.stored_path.startsWith("data/public/objects/"));
+  }
+
+  function userScope(path, xid) {
+    const user = typeof path === "string" && USER_FILE.exec(path);
+    return { data: user?.[2] === "data", manifest: user?.[2] === "content", self: user && user[1] === xid };
+  }
+
   function scopedParams(address, command, params, xid) {
     const path = Array.isArray(params) ? params[0] : params?.inner_path;
     const chunk = typeof path === "string" && (CHUNK.test(path) || storage.indexFile.test(path));
@@ -52,16 +65,14 @@ const Spaces = (() => {
     const page = objects.validPath(path, true);
     const named = objects.validPath(path);
     const staged = objects.staging.test(path);
-    const user = typeof path === "string" && USER_FILE.exec(path);
-    const data = user?.[2] === "data";
-    const manifest = user?.[2] === "content";
-    const self = user && user[1] === xid;
+    const { data, manifest, self } = userScope(path, xid);
     const allowed = {
       dirList: path === "data/users" && params.stats === true,
       fileRules: manifest,
       fileGet: root || catalog || chunk || ((page || data || manifest) && params.required === false),
       fileNeed: chunk || page || named,
       fileReadRange: named,
+      fileImport: validImport(path, params),
       fileUpload: named && ["begin", "append", "read", "finish", "cancel"].includes(params.action),
       fileTransferStats: named || (typeof path === "string" && CHUNK.test(path)),
       fileJoin: validJoin(named, params),
@@ -72,6 +83,7 @@ const Spaces = (() => {
       siteSign: ((root || page) && params.privatekey === "stored" && params.keep_missing === true) ||
         (manifest && self && params.privatekey == null),
       sitePublish: (root || (manifest && self)) && params.sign === false,
+      sitePublishStatus: root && typeof params.sha512 === "string" && /^[0-9a-f]{64}$/u.test(params.sha512),
     };
     check(allowed[command] === true, "Unsupported Lockr command or path.");
     const inner_path = mergedPath(PERSONAL, address, path);

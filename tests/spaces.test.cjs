@@ -157,6 +157,9 @@ test("switching Lockrs keeps each file operation and signature bound to its orig
   await first("fileDelete", [chunk]);
   await first("siteSign", { inner_path: "content.json", privatekey: "stored", keep_missing: true });
   await first("sitePublish", { inner_path: "content.json", sign: false });
+  await first("sitePublishStatus", { inner_path: "content.json", sha512: "a".repeat(64) });
+  await assert.rejects(first("sitePublishStatus", { inner_path: "content.json", sha512: "wrong" }));
+  await assert.rejects(first("sitePublishStatus", { inner_path: chunk, sha512: "a".repeat(64) }));
   await assert.rejects(first("fileWrite", ["../data/catalog.json", "e30="]));
   await assert.rejects(first("sitePublish", { inner_path: "content.json", sign: true }));
   assert.deepEqual(calls.slice(start), [
@@ -164,7 +167,8 @@ test("switching Lockrs keeps each file operation and signature bound to its orig
     ["fileWrite", ["merged-EpixLockr/" + hybrid + "/" + chunk, "YQ=="]],
     ["fileDelete", [prefix + chunk]],
     ["siteSign", { inner_path: prefix + "content.json", privatekey: "stored", keep_missing: true }],
-    ["sitePublish", { inner_path: prefix + "content.json", sign: false }]
+    ["sitePublish", { inner_path: prefix + "content.json", sign: false }],
+    ["sitePublishStatus", { inner_path: prefix + "content.json", sha512: "a".repeat(64) }]
   ]);
 });
 
@@ -329,5 +333,36 @@ test("bulk pins target only payload paths in the managed personal Lockr", async 
       await assert.rejects(run(action, {address: legacy, inner_path}), /this Lockr/);
     }
     assert.deepEqual(paramsFor(action), [request]);
+  }
+});
+
+test("Explorer access stays inside the active personal Lockr and its own import folders", async () => {
+  const { manager, paramsFor } = fixture();
+  const run = manager.forOwner(legacy);
+  await run("siteInfo");
+  const prefix = "merged-EpixLockr/" + legacy + "/";
+  const inbox = "imports/" + "a".repeat(32);
+  for (const [source, inner_path] of [["inbox", inbox], ["public", "data/public/Albums"]]) {
+    await run("fileImport", { action: "list", source, inner_path });
+    assert.equal(paramsFor("fileImport").at(-1).inner_path, prefix + inner_path);
+  }
+  for (const inner_path of [inbox, "data/public/objects/aa", "data/users/keys", "data/public/../private", "../x", prefix + inbox]) {
+    await assert.rejects(run("fileImport", { action: "list", source: "public", inner_path }));
+  }
+  await assert.rejects(run("fileImport", { action: "read", source: "public", inner_path: "data/public/Albums" }));
+  await assert.rejects(run("fileImport", { action: "list", source: "inbox", inner_path: inbox + "/../private" }));
+});
+
+test("consuming an original is restricted to a managed inbox and the local encrypted object tree", async () => {
+  const { manager, paramsFor } = fixture();
+  const run = manager.forOwner(legacy);
+  await run("siteInfo");
+  const args = { action: "consume", source: "inbox", inner_path: "imports/" + "a".repeat(32),
+    stored_path: "data/public/objects/cc/" + "c".repeat(32) + ".bin" };
+  await run("fileImport", args);
+  assert.deepEqual(paramsFor("fileImport")[0], { ...args, inner_path: "merged-EpixLockr/" + legacy + "/" + args.inner_path });
+  await assert.rejects(run("fileImport", { ...args, source: "public", inner_path: "data/public/Photos" }));
+  for (const stored_path of ["data/public/Photos/file.jpg", "../data/private", "merged-EpixLockr/" + hybrid + "/" + args.stored_path]) {
+    await assert.rejects(run("fileImport", { ...args, stored_path }));
   }
 });

@@ -15,7 +15,9 @@ const ObjectStore = (() => {
     "pdf", "zip", "7z", "tar", "gz", "bz2", "xz", "rar", "txt", "md", "csv", "tsv", "bin"
   ]);
   const optional = "^[^/]+$";
-  const ignore = "^data/staging/.*$";
+  // Loose files in a new folder must never become required root files.
+  // Only its separately signed child manifest can publish public payloads.
+  const ignore = "^data/(?:staging|public)/.*$";
   const hash = /^[a-f0-9]{64}$/;
   const key = name => name.normalize("NFC").toLowerCase();
 
@@ -41,6 +43,12 @@ const ObjectStore = (() => {
     const name = parts.pop();
     return parts.length <= 8 && parts.every(validName) &&
       (page ? name === root : validName(name) && supportsName(name));
+  }
+
+  function importFolder(path, source) {
+    if (source === "inbox") return /^imports\/[0-9a-f]{32}$/.test(path);
+    return source === "public" && typeof path === "string" && path.startsWith(base) &&
+      !/^objects(?:\/|$)/i.test(path.slice(base.length)) && validPath(path + "/" + root, true);
   }
 
   function storedSize(entry) {
@@ -137,7 +145,13 @@ const ObjectStore = (() => {
     check(site.address === address && edit(site, additions, pins) === payload);
   }
 
-  async function sign(cmd, inner_path) {
+  async function sign(cmd, inner_path, address) {
+    // Upgrade existing clones on their next approved edit, even if no
+    // child page is touched. Loose files must never enter a root signature.
+    if (inner_path === root && address) {
+      const site = await readRoot(cmd, address);
+      if (!site.ignore?.includes(ignore)) check(await cmd("fileWrite", [root, edit(site, [], [])]) === "ok");
+    }
     const signed = await cmd("siteSign", { inner_path, privatekey: "stored", keep_missing: true });
     check(signed === "ok", "Signing failed. Check the drafts in your Lockr.");
   }
@@ -177,14 +191,61 @@ const ObjectStore = (() => {
     }
   }
 
-  async function seal(cmd, address, files) {
+  const review = "Review local changes in the public folder before publishing.";
+
+  // A page signature covers every direct file, including copies made while
+  // an upload was running. Never pin an unreviewed name or file version.
+  function approvedFiles(files, catalog, tree) {
+    const folders = new Set(files.map(file => file.slice(0, file.lastIndexOf("/")))
+      .filter(folder => importFolder(folder, "public")));
+    const entries = new Map();
+    if (folders.size) {
+      for (const entry of catalog.files) {
+        if (entry.layout === 3) entries.set(path(tree, entry), entry);
+      }
+    }
+    return { folders, entries };
+  }
+
+  async function checkPublic(cmd, files, catalog, tree, resuming) {
+    const { folders, entries } = approvedFiles(files, catalog, tree);
+    if (!folders.size || !(await cmd("serverInfo"))?.file_import) return;
+    for (const inner_path of folders) {
+      const args = { inner_path, source: "public" };
+      const snapshot = await cmd("fileImport", { ...args, action: "list" });
+      for (const { name, size, modified, partial, revision } of snapshot.files) {
+        // fileUpload itself refuses occupied targets unless it can
+        // verify a completed receipt and the caller replays the bytes.
+        const filename = inner_path + "/" + name;
+        if (partial || filename === resuming) continue;
+        const entry = entries.get(filename);
+        check(entry?.size === size, review);
+        if (modified >= snapshot.manifest_modified) {
+          const got = await cmd("fileImport", { ...args, action: "hash", name, revision });
+          check(got.sha512 === entry.sha512, review);
+        }
+      }
+    }
+  }
+
+  async function seal(cmd, address, files, catalog, tree) {
     const pages = new Set(files.map(pageFor));
     if (!pages.size) return;
+    const { folders, entries } = approvedFiles(files, catalog, tree);
     const pins = [];
     for (const name of pages) {
       await sign(cmd, name);
       const raw = await cmd("fileGet", { inner_path: name, required: false, max_bytes: limit });
       check(raw && encoder.encode(raw).length <= limit);
+      const folder = name.slice(0, name.lastIndexOf("/"));
+      if (folders.has(folder)) {
+        const manifest = JSON.parse(raw);
+        check(!Object.keys(manifest.files || {}).length, review);
+        for (const [file, info] of Object.entries(manifest.files_optional || {})) {
+          const entry = entries.get(folder + "/" + file);
+          check(entry && entry.size === info.size && entry.sha512 === info.sha512, review);
+        }
+      }
       pins.push([name, cipher.sha512(encoder.encode(raw))]);
     }
     const site = await readRoot(cmd, address);
@@ -282,8 +343,8 @@ const ObjectStore = (() => {
     }
   }
 
-  return { Transfer, storedSize, validName, supportsName, validPath, paths, path, pageFor,
-    prepare, seal, sign, join, open, staging, draft, checkEdit };
+  return { Transfer, importFolder, storedSize, validName, supportsName, validPath, paths, path, pageFor,
+    prepare, checkPublic, seal, sign, join, open, staging, draft, checkEdit };
 })();
 
 if (typeof module !== "undefined") module.exports = ObjectStore;

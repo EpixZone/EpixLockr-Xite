@@ -11,7 +11,7 @@
   "includes": {
     "data/users/content.json": { "signers_required": 1, "hybrid_owner": true }
   },
-  "ignore": "^(data/users/.*|tests/.*|scripts/.*|docs/.*|src/.*|node_modules/.*|dist/.*|package.*\\.json|README\\.md)$",
+  "ignore": "^data/(?:staging|public)/.*$|(?:^(data/users/.*|tests/.*|scripts/.*|docs/.*|src/.*|node_modules/.*|dist/.*|package.*\\.json|README\\.md)$)",
   "optional": "^data/(objects/(version\\.bin|[0-9a-f]{32}/[0-9]+\\.bin)|folders/[0-9a-f]{32}\\.json|lookup/[0-9a-f]{2}\\.json|permissions/(owner|groups|paths)\\.json)$",
   "distribution": {
     "paths": { "data/objects/": { "unit": "file-refs", "retention": "partial" } }

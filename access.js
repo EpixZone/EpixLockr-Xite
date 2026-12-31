@@ -14,9 +14,9 @@ const Access = (() => {
     if (!ok) throw new Error(message);
   }
 
-  function fields(value, keys, optional) {
+  function fields(value, keys, ...optional) {
     check(record(value));
-    const extra = optional && Object.hasOwn(value, optional) ? 1 : 0;
+    const extra = optional.filter(key => Object.hasOwn(value, key)).length;
     check(Object.keys(value).length === keys.length + extra &&
       keys.every(key => Object.hasOwn(value, key)));
   }
@@ -89,11 +89,11 @@ const Access = (() => {
     checkFolderCounts(policy.files);
     const ids = new Set();
     const authors = new Set();
-    function collect(items, keys, optional) {
+    function collect(items, keys, ...optional) {
       check(Array.isArray(items));
       const byId = new Map();
       for (const item of items) {
-        fields(item, keys, optional);
+        fields(item, keys, ...optional);
         check(matches(hex, item.id) && !ids.has(item.id), "Invalid or duplicate access ID.");
         ids.add(item.id);
         byId.set(item.id, item);
@@ -108,7 +108,17 @@ const Access = (() => {
     }
     const groups = collect(policy.groups, ["id", "name", "members"]);
     const folders = collect(policy.folders, ["id", "name", "parent", "people", "groups"]);
-    const files = collect(policy.files, ["id", "folder", "people", "groups"], "exclude");
+    const files = collect(policy.files, ["id", "folder", "people", "groups"], "exclude", "source");
+    // These receipts belong only to the owner's encrypted policy. They let
+    // a device distinguish its own imports from files created elsewhere.
+    for (const file of files.values()) {
+      if (!Object.hasOwn(file, "source")) continue;
+      const { source } = file;
+      fields(source, ["directory", "name", "revision"], "consume");
+      check(!Object.hasOwn(source, "consume") || source.consume === true, "Invalid inbox cleanup rule.");
+      check(matches(/^[0-9a-f]{64}$/, source.directory) && matches(/^[0-9a-f]{64}$/, source.revision) &&
+        validLabel(source.name, 255) && !source.name.includes("/"), "Invalid local import record.");
+    }
     return { authors, groups, folders, files };
   }
 
