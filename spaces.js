@@ -91,6 +91,26 @@ const Spaces = (() => {
     return Array.isArray(params) ? [inner_path, ...params.slice(1)] : { ...params, inner_path };
   }
 
+  function creatorParams(site, address, command, params) {
+    const { subject, kind, xid, author } = params;
+    check(subject?.source === address && subject.scope === identities.creatorScope &&
+      Object.keys(subject).length === 4 && typeof subject.id === "string" && /^[a-f0-9]{32}$/.test(subject.id) &&
+      typeof subject.revision === "string" && /^[a-f0-9]{64}$/.test(subject.revision), "Choose a file in this Lockr.");
+    const count = Object.keys(params).length;
+    if (command === "creatorVerify") {
+      check(count === 2 && Object.hasOwn(params, "proof"));
+      return { subject, proof: params.proof };
+    }
+    if (kind === "wallet") {
+      check(count === 2);
+      return { kind, subject };
+    }
+    check(count === 4 && kind === "xid" && identities.isName(xid) && xid === site.xid_directory &&
+      cipher.isLockrAddress(author) && author.length === 43 && author === site.auth_address,
+      "Choose the matching linked identity first.");
+    return { kind, subject, xid, author };
+  }
+
   function identityParams(site, address, params) {
     const signer = site.auth_address;
     check(site.keyAccess && site.xid_directory && cipher.isLockrAddress(signer) && signer.length === 43,
@@ -238,6 +258,9 @@ const Spaces = (() => {
               current.auth_address === params.signer, "Choose the matching linked identity first.");
             return this.call(command, params);
           case "xidBoxLock": return this.call(command, {});
+          case "wrapperCreatorSign":
+          case "creatorVerify":
+            return this.call(command, creatorParams(current, address, command, params));
           case "serverInfo":
           case "xidKeyLookup":
           case "xidResolveName":
@@ -366,9 +389,9 @@ const Spaces = (() => {
     async fileCreator(file) {
       const claim = this.#fileSources.get(file)?.claim;
       if (!claim) return null;
-      const xid = await identities.verifyCreator(this.call, file.address, claim);
+      const creator = await identities.verifyCreator(this.call, file.address, claim);
       await this.checkFile(file);
-      return xid;
+      return creator;
     }
 
     canPreview(file) {

@@ -11,6 +11,7 @@ const Access = require("../access.js");
 const template = require("../data-default/catalog.json");
 const { legacy: address } = require("./lockrs.cjs");
 
+const account = "0x" + "bc".repeat(20);
 const owner = "epix1qyqszqgpqyqszqgpqyqszqgpqyqszqgp8c0t28";
 const reader = "epix1qgpqyqszqgpqyqszqgpqyqszqgpqyqszkufwp3";
 const secondReader = "epix1qvpsxqcrqvpsxqcrqvpsxqcrqvpsxqcrhvg0ts";
@@ -122,13 +123,25 @@ async function fixture(resumable = false) {
   }
   sign();
 
-  async function client(author = reader) {
+  function approve({ subject, kind, xid, author }) {
+    const bytes = Buffer.alloc(65, signatures.size + 1);
+    const proof = kind === "wallet" ? { v: 2, kind, account, signature: "0x" + bytes.toString("hex") }
+      : { v: 2, kind, xid, author, signature: bytes.toString("base64") };
+    signatures.set(proof.signature, JSON.stringify({ subject, proof }));
+    return proof;
+  }
+
+  async function client(author = reader, linked = true) {
     const own = author === owner;
     const site = {
       address, content: { address }, settings: { own, permissions: [] }, privatekey: own,
       auth_address: author, xid_directory: names.get(author),
       cert_user_id: names.get(author).replace(".epix", "@xid.epix")
     };
+    if (!linked) {
+      delete site.xid_directory;
+      delete site.cert_user_id;
+    }
     const calls = [];
     async function command(cmd, args) {
       const path = args?.inner_path ?? args?.[0];
@@ -138,15 +151,11 @@ async function fixture(resumable = false) {
         case "xidResolveName":
           return { name: "owner", tld: "epix", identities: [
             { address: owner, active: true, revoked_at: 0, revoked_at_time: 0 }] };
-        case "ecdsaSign": {
+        case "wrapperCreatorSign":
           assert.ok(own);
-          const signature = Buffer.alloc(65, signatures.size).toString("base64");
-          signatures.set(signature, args[0]);
-          return signature;
-        }
-        case "ecdsaVerify":
-          assert.equal(args[1], owner);
-          return signatures.get(args[2]) === args[0];
+          calls.at(-1).subject = args.subject;
+          return approve(args);
+        case "creatorVerify": return signatures.get(args.proof.signature) === JSON.stringify(args);
         case "fileUpload": {
           assert.ok(resumable && own && published.has(disk.pageFor(path)));
           return uploads.request(args);
@@ -204,48 +213,76 @@ test("creator signatures persist across owner and visitor sessions without fetch
   await library.upload(note, null, noop, { folder: photos });
   const [original] = library.catalog.files;
   uploads.events.length = 0;
-  await library.setCreator(original, true);
+  await library.setCreator(original, "xid");
   assert.deepEqual(uploads.events, []);
-  await assert.rejects(library.setCreator(original, true), /changed/);
+  await assert.rejects(library.setCreator(original, "xid"), /changed/);
   const visitor = await client();
   const file = await visitor.library.findFile(original.id);
   assert.equal(await visitor.library.verifyCreator(file), "owner.epix");
   assert.deepEqual(visitor.paths("fileReadRange"), []);
-  await assert.rejects(visitor.library.setCreator(file, false), /owner/);
+  await assert.rejects(visitor.library.setCreator(file, null), /owner/);
   const reopened = (await client(owner)).library;
   const entry = await reopened.findFile(file.id);
   assert.equal(await reopened.verifyCreator(entry), "owner.epix");
-  await reopened.setCreator(entry, false);
+  await reopened.setCreator(entry, null);
   assert.equal(reopened.catalog.files[0].creator, undefined);
   await assert.rejects(visitor.library.verifyCreator(file), /current version/);
 });
 
-test("private creator signatures stay encrypted and expire with the ciphertext", async () => {
+test("an owner without an xID can publish and withdraw a wallet creator signature", async () => {
+  const { client, photos } = await fixture(true);
+  const { library, paths } = await client(owner, false);
+  assert.equal(library.usingXid, false);
+  await library.upload(note, null, noop, { folder: photos });
+  const [entry] = library.catalog.files;
+  await assert.rejects(library.setCreator(entry, "xid"), /linked/);
+  assert.deepEqual(paths("wrapperCreatorSign"), []);
+  await library.setCreator(entry, "wallet");
+  const [signed] = library.catalog.files;
+  await assert.rejects(library.setCreator(signed, "wallet"), /current version/);
+  assert.equal(await library.verifyCreator(signed), account);
+  const visitor = await client(reader, false);
+  const shared = await visitor.library.findFile(entry.id);
+  assert.equal(await visitor.library.verifyCreator(shared), account);
+  assert.deepEqual(visitor.paths("fileReadRange"), []);
+  await library.setCreator(signed, null);
+  assert.equal(library.catalog.files[0].creator, undefined);
+  await assert.rejects(visitor.library.verifyCreator(shared), /current version/);
+  assert.deepEqual(paths("xidResolveName"), []);
+});
+
+async function privateCreator(kind, expected) {
   const { library, client, files, calls } = await fixture(true);
   const visitor = await client();
   await announceKeys(visitor.library, library);
   const secret = await privateFolder(library, [reader]);
   await library.upload(note, [], noop, { folder: secret });
   const [entry] = library.catalog.files;
-  await library.setCreator(entry, true);
+  await library.setCreator(entry, kind);
   const [signed] = library.catalog.files;
   assert.equal(signed.sha512, entry.sha512);
   const proof = library.details(signed).creator;
-  assert.equal(proof.xid, "owner.epix");
+  assert.equal(proof.kind, kind);
+  assert.equal(proof.xid ?? proof.account, expected);
   for (const bytes of files.values()) {
-    assert.ok(!bytes.includes(proof.xid) && !bytes.includes(proof.signature));
+    assert.ok(!bytes.includes(expected) && !bytes.includes(proof.signature));
   }
-  const payload = calls.find(call => call.cmd === "ecdsaSign").path;
+  const payload = JSON.stringify(calls.find(call => call.cmd === "wrapperCreatorSign").subject);
   assert.ok(!payload.includes(note.name) && !payload.includes(note.type));
   await visitor.library.refresh();
   const shared = await visitor.library.findFile(entry.id);
-  assert.equal(await visitor.library.verifyCreator(shared), proof.xid);
+  assert.equal(await visitor.library.verifyCreator(shared), expected);
   const policy = library.policy();
   policy.folders[0].people = [];
   await library.applyAccess(library.previewAccess(policy));
   const [rotated] = library.catalog.files;
   assert.notEqual(rotated.sha512, entry.sha512);
   assert.equal(library.details(rotated).creator, undefined);
+}
+
+test("private creator signatures stay encrypted and expire with the ciphertext", async () => {
+  await privateCreator("xid", "owner.epix");
+  await privateCreator("wallet", account);
 });
 
 test("opening a Lockr, browsing a folder and following a link read only their own indexes", async () => {
@@ -1927,4 +1964,23 @@ test("a failed inbox cleanup is retryable and does not affect earlier persistent
   await run();
   assert.equal(source.originals.size, 0);
   assert.equal(library.catalog.files.length, 2);
+});
+
+test("a changed file during creator approval cancels the catalog write", async () => {
+  const { library, photos, calls } = await fixture(true);
+  await library.upload(note, null, noop, { folder: photos });
+  const [entry] = library.catalog.files;
+  const host = library.cmd;
+  let signed = false;
+  library.cmd = async (command, params) => {
+    const result = await host(command, params);
+    if (command === "wrapperCreatorSign") signed = true;
+    if (signed && command === "optionalFileInfo") return { ...result, sha512: "ff".repeat(32) };
+    return result;
+  };
+  calls.length = 0;
+  await assert.rejects(library.setCreator(entry, "wallet"), /file changed/);
+  assert.equal(signed, true);
+  assert.ok(!calls.some(({ cmd }) => ["siteSign", "sitePublish", "fileWrite"].includes(cmd)));
+  assert.equal(entry.creator, undefined);
 });

@@ -1775,14 +1775,13 @@ const Files = (() => {
 
     async verifyCreator(entry) {
       const active = this.#entrySession(entry);
-      const xid = await identities.verifyCreator(this.cmd, this.address, this.#creatorFile(entry));
+      const creator = await identities.verifyCreator(this.cmd, this.address, this.#creatorFile(entry));
       await objects.open(this.cmd, objects.path(this.publicFolders(), entry), entry);
-      if (!this.own) {
-        const current = await this.#currentFile(entry.id);
-        check(JSON.stringify(current) === JSON.stringify(entry), "Reopen the current version of this file.");
-      }
+      const current = this.own ? await this.readCatalog() === this.raw :
+        JSON.stringify(await this.#currentFile(entry.id)) === JSON.stringify(entry);
+      check(current, "Reopen the current version of this file.");
       active();
-      return xid;
+      return creator;
     }
 
     #withCreator(entry, creator) {
@@ -1795,7 +1794,7 @@ const Files = (() => {
       } finally { key?.fill(0); }
     }
 
-    async setCreator(entry, publishClaim) {
+    async setCreator(entry, kind) {
       this.requireClean();
       const active = this.#entrySession(entry);
       const site = this.site;
@@ -1806,12 +1805,15 @@ const Files = (() => {
       };
       await guard();
       const file = this.#creatorFile(entry);
-      check(publishClaim === true || (publishClaim === false && file.creator !== undefined));
+      check(kind === null ? file.creator !== undefined : file.creator === undefined,
+        "Reopen the current version of this file.");
       let proof;
-      if (publishClaim) {
-        await objects.open(this.cmd, objects.path(this.publicFolders(), entry), entry);
+      if (kind !== null) {
+        const path = objects.path(this.publicFolders(), entry);
+        await objects.open(this.cmd, path, entry);
         await guard();
-        proof = await identities.signCreator(this.cmd, this.address, site, file);
+        proof = await identities.signCreator(this.cmd, this.address, site, file, kind);
+        await objects.open(this.cmd, path, entry);
       }
       active();
       const catalog = { ...this.catalog, files: [...this.catalog.files] };

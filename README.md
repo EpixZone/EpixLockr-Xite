@@ -422,18 +422,22 @@ again later. The public Lockr index stays optional.
 
 ## Verify a file creator
 
-Open a file in your Lockr and choose **Sign as creator**. Check the name,
-digest and selected xID before signing. Lockr publishes the signature with
-the file listing. No wallet transaction or new copy of the file is required.
-Choose **Remove signature** to withdraw the attribution from the current
-listing. People can keep earlier versions.
+Open a file in your Lockr and choose **Sign as creator**. Check the file
+name and digest, then choose your linked xID or **Sign with wallet**.
+Confirm the signer and file in EpixNet. Signing a message costs no gas
+and leaves the file bytes unchanged. A wallet can sign a public file
+without a linked xID. Lockr does not accept a typed address as proof.
 
-On public files, anyone can see the signature. In the file dialog, Lockr
-checks the signature and confirms the signing address is still actively
-linked to that xID. Explore and Epix Discover check the creator separately
-from the person who submitted a listing. The badge verifies which xID
-signed this revision. It establishes neither copyright ownership nor
-authorization to receive payments.
+On a public file, anyone can see the selected xID or full hex wallet
+address and signature. Choose **Remove signature** to withdraw them from
+the current listing. Earlier copies may still show them. To change
+signers, remove the signature first and sign again.
+
+Lockr, Explore and Epix Discover verify who signed this revision
+independently of who submitted a listing. EpixNet checks that the signing
+key is still actively linked for xIDs, or recovers the wallet address
+from the signed message and checks that it matches. The badge establishes
+neither copyright ownership nor authorization to receive payments.
 
 For encrypted files, unlock the file first. The signature stays inside
 the encrypted metadata. Lockr checks it for signed-in readers who can
@@ -442,6 +446,14 @@ Changing access without changing the bytes keeps the signature. Replacing
 the file, renaming it or rotating its encryption clears the signature.
 Older chunk-only files need to be uploaded in the current storage format
 before signing.
+
+New signatures use the generic EpixNet `wrapperCreatorSign` and
+`creatorVerify` commands. The subject uses the Lockr address as `source`,
+the scope `epix-lockr-file-v1` and the file ID. The revision is the SHA-256
+digest of a UTF-8 JSON array containing the visibility (`public` or
+`private`), the manifest's `sha512` field (first 32 bytes in hex), size,
+name and media type (empty if absent). Only the digest of that array goes
+into the subject. Existing version 1 xID proofs remain readable.
 
 ## Send a password link
 

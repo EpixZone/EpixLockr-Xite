@@ -260,12 +260,27 @@ const LockrIdentity = (() => {
 
   // A creator signs one revision, independently of anyone listing the file.
   // Never pass private names or types to the signing or verification command.
-  function creatorPayload(address, file, { xid, author }) {
+  const creatorScope = "epix-lockr-file-v1";
+  const invalidProof = "The file signature did not match.";
+
+  function validateRevision(address, file) {
     check(cipher.isLockrAddress(address) && [3, 4].includes(file.layout));
     check(typeof file.id === "string" && /^[a-f0-9]{32}$/.test(file.id));
     check(typeof file.sha512 === "string" && /^[a-f0-9]{64}$/.test(file.sha512));
     check(Number.isSafeInteger(file.size) && file.size > 0 && acl.validLabel(file.name, 255));
     check(file.type === undefined || (typeof file.type === "string" && file.type.length <= 160));
+  }
+
+  function creatorSubject(address, file) {
+    validateRevision(address, file);
+    const revision = cipher.digest(JSON.stringify([file.envelope ? "private" : "public",
+      file.sha512, file.size, file.name, file.type || ""]));
+    return { source: address, scope: creatorScope, id: file.id, revision };
+  }
+
+  // Only existing v1 xID proofs use this format. Never retry an invalid v2 proof as v1.
+  function legacyPayload(address, file, { xid, author }) {
+    validateRevision(address, file);
     const revision = [1, address, file.id, file.sha512, file.size];
     const labels = [file.name, file.type || ""];
     if (file.envelope) {
@@ -275,31 +290,68 @@ const LockrIdentity = (() => {
     return JSON.stringify(["Epix Lockr file creator", ...revision, ...labels, xid, author]);
   }
 
-  async function verifyCreator(cmd, address, file) {
-    const proof = file.creator;
-    check(fields(proof, ["v", "xid", "author", "signature"]) && proof.v === 1);
+  function checkXidProof({ xid, author, signature }) {
+    check(isName(xid) && isSigner(author) && typeof signature === "string" &&
+      /^[A-Za-z0-9+/]{87}=$/.test(signature) && btoa(atob(signature)) === signature, invalidProof);
+  }
+
+  async function verifyLegacyCreator(cmd, address, file, proof) {
+    check(fields(proof, ["v", "xid", "author", "signature"]), invalidProof);
+    checkXidProof(proof);
     const { xid, author, signature } = proof;
-    check(isName(xid) && isSigner(author) && typeof signature === "string" && /^[A-Za-z0-9+/]{87}=$/.test(signature));
-    const data = creatorPayload(address, file, proof);
-    check(await cmd("ecdsaVerify", [data, author, signature]) === true, "The file signature did not match.");
+    const data = legacyPayload(address, file, proof);
+    check(await cmd("ecdsaVerify", [data, author, signature]) === true, invalidProof);
     check((await linkedKeys(cmd, xid)).get(author), "The creator needs an active linked identity.");
     return xid;
   }
 
-  async function signCreator(cmd, address, site, file) {
-    const selectedKey = selected(site, address);
-    check(selectedKey, "Select a linked xID first.");
-    const { name: xid, author } = selectedKey;
-    check((await linkedKeys(cmd, xid)).get(author), "Select an active xID signer.");
-    const proof = { v: 1, xid, author };
-    const current = selected(await cmd("siteInfo"), address);
-    check(current?.name === xid && current.author === author, changed);
-    proof.signature = await cmd("ecdsaSign", [creatorPayload(address, file, proof)]);
+  function creatorLabel(proof) {
+    check(proof?.v === 2, invalidProof);
+    if (proof.kind === "wallet") {
+      check(fields(proof, ["v", "kind", "account", "signature"]), invalidProof);
+      const { account, signature } = proof;
+      check(typeof account === "string" && /^0x[0-9a-f]{40}$/.test(account) && account !== "0x" + "0".repeat(40),
+        invalidProof);
+      check(typeof signature === "string" && /^0x[0-9a-f]{130}$/.test(signature), invalidProof);
+      return account;
+    }
+    check(proof.kind === "xid" && fields(proof, ["v", "kind", "xid", "author", "signature"]), invalidProof);
+    checkXidProof(proof);
+    return proof.xid;
+  }
+
+  async function verifyCreator(cmd, address, file) {
+    const proof = file.creator;
+    if (proof?.v === 1) return verifyLegacyCreator(cmd, address, file, proof);
+    const label = creatorLabel(proof);
+    const subject = creatorSubject(address, file);
+    check(await cmd("creatorVerify", { subject, proof }) === true, invalidProof);
+    return label;
+  }
+
+  async function signCreator(cmd, address, site, file, kind) {
+    check(kind === "xid" || kind === "wallet", "Choose a signing method.");
+    const request = { kind, subject: creatorSubject(address, file) };
+    const own = selected(site, address);
+    if (kind === "xid") {
+      check(own, "Select a linked xID first.");
+      request.xid = own.name;
+      request.author = own.author;
+    }
+    async function current() {
+      const now = selected(await cmd("siteInfo"), address);
+      check(now?.name === own?.name && now?.author === own?.author, changed);
+    }
+    await current();
+    const proof = await cmd("wrapperCreatorSign", request);
+    check(proof?.kind === kind && proof.v === 2, "Signing cancelled or unavailable.");
+    if (kind === "xid") check(proof.xid === own.name && proof.author === own.author, changed);
     await verifyCreator(cmd, address, { ...file, creator: proof });
+    await current();
     return proof;
   }
 
-  return { read, post, isName, lookup, directory, verifyCreator, signCreator };
+  return { read, post, isName, lookup, directory, creatorScope, verifyCreator, signCreator };
 })();
 
 if (typeof module !== "undefined") module.exports = LockrIdentity;

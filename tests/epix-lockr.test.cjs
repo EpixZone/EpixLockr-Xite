@@ -2301,3 +2301,38 @@ test("a video owner can link and unlink existing public subtitles and quality op
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(saved[1], { captions:[], sources:[] });
 });
+
+test("the creator dialog requires a choice and only shows the verified signer", async () => {
+  for (const linked of [false, true]) {
+    const { entry, lib } = thumbnailLibrary();
+    Object.assign(entry, { layout: 3, sha512: "c".repeat(64) });
+    const account = "0x" + "ab".repeat(20);
+    const xid = "author.epix";
+    if (linked) Object.assign(lib, { usingXid: true, xid, signer: owner });
+    const approvals = [];
+    lib.setCreator = async (file, kind) => {
+      assert.equal(file, entry);
+      approvals.push(kind);
+      if (kind) entry.creator = { kind, xid: "forged.epix" };
+      else delete entry.creator;
+    };
+    lib.verifyCreator = async () => linked ? xid : account;
+    const { buttons, elements } = await libraryView(lib, null, true);
+    const click = label => buttons.get(label).onclick();
+    const shows = text => controls(elements["panel-body"]).some(item => item.textContent === text);
+    await click(entry.name);
+    await click("Sign as creator");
+    assert.equal(shows("Sign as " + xid), linked);
+    assert.ok(shows("Sign with wallet"));
+    await click("Cancel");
+    assert.deepEqual(approvals, []);
+    await click("Sign as creator");
+    await click(linked ? "Sign as " + xid : "Sign with wallet");
+    await click(entry.name);
+    assert.ok(shows("Verified creator · " + (linked ? xid : account)));
+    assert.ok(!shows("Verified creator · forged.epix"));
+    await click("Remove signature");
+    await click("Remove signature");
+    assert.deepEqual(approvals, [linked ? "xid" : "wallet", null]);
+  }
+});

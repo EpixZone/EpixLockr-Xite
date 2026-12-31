@@ -2352,36 +2352,46 @@
   function creatorStatus(verify) {
     const status = node("small", "Checking creator signature…", "creator-status");
     status.setAttribute("role", "status");
-    verify().then(xid => {
-      if (!xid) {
+    verify().then(creator => {
+      if (!creator) {
         status.textContent = "No creator signature";
         return;
       }
-      status.replaceChildren(icon("moderation"), node("strong", "Verified creator · " + xid));
-      status.title = "This xID signed this file revision. Check usage rights separately.";
+      status.replaceChildren(icon("moderation"), node("strong", "Verified creator · " + creator));
+      const signer = creator.includes(".") ? "xID" : "wallet";
+      status.title = "This " + signer + " signed this file revision. Check usage rights separately.";
     }).catch(() => { status.textContent = "Creator unverified. Reopen the file to check again."; });
     return status;
   }
 
   function confirmCreator(lockr, entry, details, sign) {
     const audience = entry.envelope
-      ? "The signature stays encrypted with the file details. Readers can see your xID."
-      : "Your xID and signature will be public. Anyone can check them against this revision.";
+      ? "Your xID or wallet address and signature stay encrypted with the file details. Readers can see them."
+      : "Your xID or wallet address and signature will be public. Anyone can check them against this revision.";
     const description = sign ? audience : "This removes the signature from the current listing. Earlier copies may still show it.";
-    const submit = async () => {
-      if (library !== lockr) throw new Error("Reopen the file in your Lockr.");
-      const result = await lockr.setCreator(entry, sign);
+    const { xid, signer } = lockr;
+    const submit = async kind => {
+      if (library !== lockr || xid !== lockr.xid || signer !== lockr.signer) {
+        throw new Error("Reopen the file in your Lockr.");
+      }
+      const result = await lockr.setCreator(entry, kind);
       if (library === lockr) {
         close();
         render();
       }
       return result;
     };
+    const actions = group("actions");
+    if (sign) {
+      actions.append(lockr.usingXid ? button("Sign as " + xid, () => submit("xid"), "primary")
+        : button("Select xID to sign", profile));
+      actions.append(button("Sign with wallet", () => submit("wallet")));
+    } else actions.append(button("Remove signature", () => submit(null), "danger"));
+    actions.append(button("Cancel", () => filePanel(lockr, entry)));
     show(sign ? "Sign as creator?" : "Remove creator signature?", node("strong", details.name),
       node("small", size(entry.size) + " · File digest"), node("code", entry.sha512),
-      node("p", description), group("actions",
-        button(sign ? "Sign as " + lockr.xid : "Remove signature", submit, sign ? "primary" : "danger"),
-        button("Cancel", () => filePanel(lockr, entry))));
+      node("p", description), ...(sign ? [node("small", "Signing a message costs no gas. Check the signer in EpixNet.")] : []),
+      actions);
   }
 
   function creatorPanel(lockr, entry, details) {
@@ -2392,8 +2402,7 @@
     if (lockr.own && present) {
       row.append(button("Remove signature", () => confirmCreator(lockr, entry, details, false), "plain"));
     } else if (lockr.own) {
-      row.append(lockr.usingXid ? button("Sign as creator", () => confirmCreator(lockr, entry, details, true), "plain")
-        : button("Select xID to sign", profile, "plain"));
+      row.append(button("Sign as creator", () => confirmCreator(lockr, entry, details, true), "plain"));
     }
     return [row];
   }
