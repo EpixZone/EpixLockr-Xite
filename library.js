@@ -1868,6 +1868,35 @@ const Files = (() => {
       return result;
     }
 
+    #importDraft(selected) {
+      const removing = new Set(selected.filter(change => change.entry).map(change => change.entry.id));
+      const existing = this.catalog.files.filter(entry => !removing.has(entry.id));
+      const incoming = selected.filter(change => change.row);
+      check(existing.length + incoming.length <= MAX_FILES, capacityError);
+      const retired = [];
+      const catalog = { ...this.catalog, files: existing };
+      for (const { entry } of selected) {
+        if (!entry) continue;
+        const thumb = thumbnailOf(entry);
+        if (thumb) retired.push(pictures.retired(thumb));
+        if (entry.envelope) {
+          check(entry.layout === 4);
+          retired.push({ id: entry.object ?? entry.id, count: 1, publicFile: objects.path(null, entry) });
+        }
+      }
+      if (retired.length) catalog.retired = retired;
+      return { catalog, incoming, removing };
+    }
+
+    async #confirmMissing(folder, selected) {
+      for (const item of selected) {
+        if (item.row) continue;
+        const inner_path = folder.path + "/" + item.name;
+        check(await this.cmd("fileDelete", { inner_path, only_if_missing: true }) === "ok",
+          "Check the missing file before signing.");
+      }
+    }
+
     // Explorer changes form a single reviewed folder update. Keep the public
     // payloads in place. Private inputs never enter the Xite unencrypted.
     async importFolder(plan, report, removeMissing = false) {
@@ -1880,27 +1909,13 @@ const Files = (() => {
       const selected = changes.filter(change => change.kind !== "Retry" && (change.row || removeMissing));
       if (!selected.length && inbox.length) return this.#publishInbox(folder, inbox, report);
       check(selected.length, "Select changes to publish.");
-      const removing = new Set(selected.filter(change => change.entry).map(change => change.entry.id));
-      const existing = this.catalog.files.filter(entry => !removing.has(entry.id));
-      const incoming = selected.filter(change => change.row);
-      check(existing.length + incoming.length <= MAX_FILES, capacityError);
-      const retired = [], edits = [], staged = [];
-      const catalog = { ...this.catalog, files: existing };
-      for (const { entry } of selected) {
-        if (!entry) continue;
-        const thumb = thumbnailOf(entry);
-        if (thumb) retired.push(pictures.retired(thumb));
-        if (entry.envelope) {
-          check(entry.layout === 4);
-          retired.push({ id: entry.object ?? entry.id, count: 1, publicFile: objects.path(null, entry) });
-        }
-      }
-      if (retired.length) catalog.retired = retired;
+      const { catalog, incoming, removing } = this.#importDraft(selected);
+      const staged = [];
+      const edits = folder.encrypted ? [] : selected.map(change => folder.path + "/" + change.name);
       try {
         if (folder.encrypted) {
           await this.#importPrivate({ folder, incoming, removing, catalog, edits, staged, report });
         } else {
-          for (const change of selected) edits.push(folder.path + "/" + change.name);
           await this.#importPublic(folder, incoming, catalog, report);
           await verify();
           await objects.prepare(this.cmd, this.address, edits);
@@ -1912,14 +1927,7 @@ const Files = (() => {
         for (const path of staged) await this.cmd("fileDelete", [path]).catch(() => null);
         throw error;
       }
-      if (!folder.encrypted) {
-        for (const item of selected) {
-          if (item.row) continue;
-          const inner_path = folder.path + "/" + item.name;
-          check(await this.cmd("fileDelete", { inner_path, only_if_missing: true }) === "ok",
-            "Check the missing file before signing.");
-        }
-      }
+      if (!folder.encrypted) await this.#confirmMissing(folder, selected);
       if (!inbox.length) return this.sign(catalog, true, edits);
       await this.sign(catalog, false, edits);
       if (this.catalog.retired) await this.finishCleanup(skipReport, false);

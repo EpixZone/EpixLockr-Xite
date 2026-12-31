@@ -1287,8 +1287,8 @@
       const policy = library.policy();
       const readers = Access.resolve(policy).people(policy.folders.find(f => f.id === folder.folder));
       details.push(node("p", "New files inherit folder access. " + grantSummary(readers) +
-        ". Replacements keep their individual permissions."));
-      details.push(node("p", "Lockr checks that it can decrypt these files and waits for a peer to confirm publication. Only then does it delete the plaintext originals from this inbox. If a check fails, review the files here to retry."));
+        ". Replacements keep their individual permissions."),
+        node("p", "Lockr checks that it can decrypt these files and waits for a peer to confirm publication. Only then does it delete the plaintext originals from this inbox. If a check fails, review the files here to retry."));
     } else {
       details.push(node("p", "Anyone with the link can read these files. Each file downloads on demand."));
     }
@@ -1337,6 +1337,20 @@
     catch { return false; }
   }
 
+  function localChangeLabel(count) {
+    return countText(count) + " local change" + (count === 1 ? "" : "s");
+  }
+
+  function updateExplorerBanner(banner, review, plan, pending, last) {
+    const count = plan?.changes.filter(item => !pending || item.kind !== "Retry").length || 0;
+    const state = count + "/" + pending;
+    if (state === last) return last;
+    banner.replaceChildren();
+    if (pending) banner.append(node("small", "Waiting for a peer. EpixNet will retry automatically."));
+    if (count) banner.append(node("strong", localChangeLabel(count)), review);
+    return state;
+  }
+
   // Tie polling to the current view. A detached panel or an identity
   // change cannot display results belonging to the previous owner.
   async function watchExplorer(body, policy) {
@@ -1360,14 +1374,7 @@
         try {
           const plan = await folder.scan();
           const pending = lockr.waitingInbox === folder.path;
-          const count = plan?.changes.filter(item => !pending || item.kind !== "Retry").length || 0;
-          const state = count + "/" + pending;
-          if (state !== last) {
-            banner.replaceChildren();
-            if (pending) banner.append(node("small", "Waiting for a peer. EpixNet will retry automatically."));
-            if (count) banner.append(node("strong", countText(count) + " local change" + (count === 1 ? "" : "s")), review);
-            last = state;
-          }
+          last = updateExplorerBanner(banner, review, plan, pending, last);
         } catch (error) {
           last = null;
           banner.replaceChildren(node("small", error.message));
@@ -1378,6 +1385,20 @@
     setTimeout(scan, 200);
   }
 
+  function updateOverviewNotice(area, notices, { name, watch }, count) {
+    const previous = notices.get(watch);
+    if (count === (previous?.count || 0)) return;
+    previous?.row.remove();
+    notices.delete(watch);
+    if (count) {
+      const open = () => select("folder", watch.folder, watch.encrypted ? "encrypted" : "public");
+      const label = name + " · " + localChangeLabel(count);
+      const row = group("explorer", node("strong", label), button("Open folder", open, "plain", "folder"));
+      notices.set(watch, { count, row });
+      area.append(row);
+    }
+    area.hidden = !notices.size;
+  }
 
   // Walk the overview one folder at a time. Never poll in the
   // background or when the owner is already reviewing an operation.
@@ -1395,24 +1416,12 @@
     async function scan() {
       if (!area.isConnected || library !== lockr) return;
       if (!busy && !panel.open && !document.hidden) {
-        const { name, watch } = folders[i];
+        const current = folders[i];
         i = (i + 1) % folders.length;
         // A failed scan cannot establish that a file went missing.
-        const plan = await watch.scan().catch(() => null);
+        const plan = await current.watch.scan().catch(() => null);
         if (!area.isConnected || library !== lockr) return;
-        const count = plan?.changes.length || 0;
-        if (count !== (notices.get(watch)?.count || 0)) {
-          notices.get(watch)?.row.remove();
-          notices.delete(watch);
-          if (count) {
-            const open = () => select("folder", watch.folder, watch.encrypted ? "encrypted" : "public");
-            const label = name + " · " + countText(count) + " local change" + (count === 1 ? "" : "s");
-            const row = group("explorer", node("strong", label), button("Open folder", open, "plain", "folder"));
-            notices.set(watch, { count, row });
-            area.append(row);
-          }
-          area.hidden = !notices.size;
-        }
+        updateOverviewNotice(area, notices, current, plan?.changes.length || 0);
       }
       if (area.isConnected) setTimeout(scan, i ? 200 : 4500);
     }

@@ -238,18 +238,28 @@ const UploadQueue = (() => {
           const data = atob(await this.request("read", { name, revision, offset, length }));
           if (data.length !== length) throw new Error("Incomplete local file.");
           const bytes = new Uint8Array(length);
-          for (let i = 0; i < length; i++) bytes[i] = data.charCodeAt(i);
+          for (let i = 0; i < length; i++) bytes[i] = data.codePointAt(i);
           return bytes.buffer;
         }
       });
       return { name, size, slice };
     }
 
+    async #publicChanged(row, entry, manifestModified, verifyAll) {
+      const { name, revision } = row;
+      const prior = this.seen.get(name);
+      const inspect = verifyAll || (prior ? prior.revision !== revision : row.modified >= manifestModified);
+      let different = row.size !== entry.size;
+      if (!different) different = inspect ? await this.hash(row) !== entry.sha512 : prior?.different;
+      this.seen.set(name, { revision, different });
+      return different;
+    }
+
     async publicChanges(list, verifyAll) {
       const existing = new Map(this.files.map(entry => [entry.name, entry]));
       const changes = [];
       for (const row of list.files) {
-        const { name, revision, partial } = row;
+        const { name, partial } = row;
         const entry = existing.get(name);
         existing.delete(name);
         if (partial) continue;
@@ -258,20 +268,22 @@ const UploadQueue = (() => {
           changes.push({ kind: "New", name, row });
           continue;
         }
-        const prior = this.seen.get(name);
-        const inspect = verifyAll || (prior ? prior.revision !== revision : row.modified >= list.manifest_modified);
-        let different = row.size !== entry.size;
-        if (!different) {
-          different = inspect ? await this.hash(row) !== entry.sha512 : prior?.different;
+        if (await this.#publicChanged(row, entry, list.manifest_modified, verifyAll)) {
+          changes.push({ kind: "Modified", name, row, entry });
         }
-        this.seen.set(name, { revision, different });
-        if (different) changes.push({ kind: "Modified", name, row, entry });
       }
       // Optional files can also be missing after eviction.
       if (list.manifest_modified != null) {
         for (const [name, entry] of existing) changes.push({ kind: "Missing", name, entry });
       }
       return changes;
+    }
+
+    static #privateChangeKind(rule, revision) {
+      if (rule?.source.revision !== revision) return rule ? "Modified" : "New";
+      // A previous import may have signed locally without reaching a peer.
+      // A retry verifies the existing object and never creates a duplicate.
+      return rule.source.consume ? "Retry" : null;
     }
 
     privateChanges(list) {
@@ -286,12 +298,9 @@ const UploadQueue = (() => {
         const rule = existing.get(name);
         existing.delete(name);
         if (row.partial) continue;
-        const same = rule?.source.revision === revision;
-        // A previous import may have signed locally without reaching a peer.
-        // A retry verifies the existing object and never creates a duplicate.
-        if (same && !rule.source.consume) continue;
+        const kind = FolderImport.#privateChangeKind(rule, revision);
+        if (!kind) continue;
         const source = { name, revision, directory: list.directory_id, consume: true };
-        const kind = same ? "Retry" : rule ? "Modified" : "New";
         changes.push({ kind, name, row, source, entry: entries.get(rule?.id) });
       }
       // A consumed inbox is expected to be empty. Only older, persistent
