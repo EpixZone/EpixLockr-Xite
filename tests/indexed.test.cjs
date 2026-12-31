@@ -4,7 +4,7 @@ const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const { createHash } = require("node:crypto");
 const { File } = require("node:buffer");
-const { Library, COMMENT_ROOM, commentsFor, dismiss } = require("../library.js");
+const { Library, KEY_ROOM, COMMENT_ROOM, commentsFor, dismiss } = require("../library.js");
 const { tokenFor, page } = require("../folder-store.js");
 const cipher = require("../vendor/crypto.js");
 const Access = require("../access.js");
@@ -26,12 +26,25 @@ function declaration(bytes) {
 }
 const folder = name => ({ id: Access.id(), name, parent: null });
 
-function identities() {
-  const messages = [];
+function audience(count) {
+  const { bech32 } = require("@scure/base");
+  return Array.from({ length: count }, (_, index) => {
+    const bytes = Buffer.alloc(20);
+    bytes.writeUInt32BE(index + 1);
+    const author = bech32.encodeFromBytes("epix", bytes);
+    const seed = cipher.newSeed();
+    return { author, seed, key: cipher.publicKey(seed) };
+  });
+}
+
+function identities(members) {
+  const messages = members.map(({ author, key }) => ({ author, room: KEY_ROOM, text: key }));
+  const accounts = new Map(names);
+  members.forEach(({ author }, i) => accounts.set(author, "member" + i + ".epix"));
   return {
     async read(cmd, target, site) {
       assert.equal(target, address);
-      const profiles = Array.from(names, ([author, name]) => ({
+      const profiles = Array.from(accounts, ([author, name]) => ({
         author, display_name: name, own: author === site.auth_address, xid: { name, status: "verified" }
       }));
       return { profiles, public_messages: messages, truncated: false };
@@ -58,6 +71,7 @@ function uploadNode(files) {
       sessions.delete(token);
       return "ok";
     }
+    if (action === "begin") assert.ok(Buffer.byteLength(metadata) <= 512 * 1024);
     if (action === "begin" && !sessions.has(token)) {
       assert.ok(!files.has(path));
       sessions.set(token, { body: Buffer.alloc(size), offset: 0, metadata });
@@ -88,14 +102,14 @@ function uploadNode(files) {
 
 // The manifest represents a signed snapshot. Mutating stored bytes alone
 // must never change the declarations used by a visitor or a reopening owner.
-async function fixture(resumable = false) {
+async function fixture(resumable = false, members = []) {
   const photos = folder("Photos"), archives = folder("Archives");
   const directory = { ...template, indexed: true, pages: [], folders: [photos, archives] };
   const files = new Map([[catalogPath, Buffer.from(JSON.stringify(directory))]]);
   const root = { address, files: {}, files_optional: {}, includes: {} };
   const uploads = uploadNode(files);
   const published = new Map();
-  const identity = identities();
+  const identity = identities(members);
   function sign(name = "content.json") {
     if (name !== "content.json") {
       assert.ok(root.includes[name]);
@@ -528,6 +542,73 @@ test("uploads inherit parent groups and folder readers except for unchecked gran
   await reopened.applyAccess(rotation);
   assert.throws(() => bob.details(current(privateFile)), /not shared/);
   assert.equal(await (await reopened.download(current(privateFile), noop)).text(), await note.text());
+});
+
+test("restarting a large direct grant keeps a small checkpoint and restores every reader", async () => {
+  const members = audience(256);
+  const { library, client, uploads } = await fixture(true, members);
+  await announceKeys(library);
+  const selected = await privateFolder(library);
+  const stop = new AbortController();
+  await assert.rejects(library.upload(note, library.contacts, () => stop.abort(), {
+    folder: selected, signal: stop.signal
+  }), { name: "AbortError" });
+  const [state] = uploads.sessions.values();
+  assert.ok(state.metadata.length < 4096);
+  assert.ok(!state.metadata.includes(members[0].author));
+  const restarted = (await client(owner)).library;
+  restarted.seed = library.seed;
+  restarted.activeAuthor = owner;
+  await restarted.upload(note, restarted.contacts, noop, { folder: selected });
+  assert.equal(uploads.events.filter(event => event.action === "append").length, 1);
+  assert.equal(uploads.sessions.size, 0);
+  const [entry] = restarted.catalog.files;
+  assert.equal(entry.envelope.boxes.length, members.length + 1);
+  assert.equal(restarted.policy().files[0].people.length, members.length);
+  const key = restarted.fileKey(entry);
+  for (const { author, seed } of [members[0], members.at(-1)]) {
+    assert.deepEqual(cipher.recover(entry.envelope, author, seed), key);
+  }
+});
+
+test("an inherited group above seven grants access without rewriting bytes and rotates on removal", async () => {
+  const members = audience(10);
+  const { library, client, files } = await fixture(true, members);
+  const alice = (await client(reader)).library;
+  await announceKeys(alice, library);
+  const policy = library.policy();
+  const group = { id: Access.id(), name: "Crew", members: members.map(member => member.author) };
+  const shared = { ...folder("Drafts"), groups: [group.id], people: [] };
+  policy.groups.push(group);
+  policy.folders.push(shared);
+  await library.applyAccess(library.previewAccess(policy));
+  await library.upload(note, [], noop, { folder: shared.id });
+  const [initial] = library.catalog.files;
+  assert.equal(initial.envelope.boxes.length, members.length + 1);
+  assert.throws(() => alice.details(initial), /not shared/);
+
+  const add = library.policy();
+  add.groups[0].members.push(reader);
+  await library.applyAccess(library.previewAccess(add));
+  const [granted] = library.catalog.files;
+  assert.equal(granted.sha512, initial.sha512);
+  assert.equal(granted.object, initial.object);
+  await alice.refresh();
+  await alice.loadGroups();
+  assert.deepEqual(alice.catalog.memberships.map(box => alice.membershipName(box)).filter(Boolean), [group.name]);
+  assert.deepEqual(alice.sharedFolders(), [{ id: shared.id, name: shared.name, parent: null }]);
+  assert.equal(await (await alice.download(await alice.findFile(granted.id), noop)).text(), await note.text());
+  const remove = library.policy();
+  remove.groups[0].members = group.members;
+  await library.applyAccess(library.previewAccess(remove));
+  const [rotated] = library.catalog.files;
+  assert.notEqual(rotated.sha512, granted.sha512);
+  assert.ok(!files.has(disk.path(null, granted)));
+  await alice.refresh();
+  assert.deepEqual(alice.sharedFolders(), []);
+  assert.throws(() => alice.details(rotated), /not shared/);
+  const last = members.at(-1);
+  assert.deepEqual(cipher.recover(rotated.envelope, last.author, last.seed), library.fileKey(rotated));
 });
 
 test("public uploads with exceptions and malformed encrypted exceptions fail before any write", async () => {

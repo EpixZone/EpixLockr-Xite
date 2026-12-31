@@ -124,6 +124,25 @@ test("mixed directory and local recipients can open the same file, including str
   assert.throws(() => lib.fileKey(entry), /Unlock/);
 });
 
+test("one file can span native xID batches and retain all slots when granting access", async () => {
+  const { bech32 } = require("@scure/base");
+  const extras = Array.from({ length: 32 }, (_, i) =>
+    person(bech32.encodeFromBytes("epix", Buffer.alloc(20, i + 10)), "member" + i + ".epix", true));
+  const initial = [owner.contact, ...extras.map(extra => extra.contact)];
+  const { entry, key } = file(initial);
+  const { lib, calls } = session();
+  await lib.prepareKeys([entry]);
+  assert.throws(() => lib.details(entry), /not shared/);
+  const updated = { ...entry, envelope: cipher.rewrap(entry.envelope, key, [...initial, alice.contact]) };
+  await lib.prepareKeys([updated]);
+  assert.deepEqual(calls.map(batch => batch.length), [32, 1, 32, 2]);
+  assert.equal(lib.details(updated).name, "Private.mp3");
+  const first = session(extras[0]).lib;
+  await first.prepareKeys([updated]);
+  assert.deepEqual(first.fileKey(updated), key);
+  assert.throws(() => session(bob).lib.details(updated), /not shared/);
+});
+
 test("batched reads include v1, cache negative results and discard keys on removal or identity changes", async () => {
   const entries = Array.from({ length: 11 }, () => file().entry);
   const first = entries[0];

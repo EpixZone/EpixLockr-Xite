@@ -80,7 +80,7 @@ public user documents requires no access to those settings.
 
 ## What is protected
 
-A file has a random 32-byte content key. The author gets a copy and may include up to seven other signers. The xite uses the [X-Wing hybrid KEM](https://datatracker.ietf.org/doc/draft-connolly-cfrg-xwing-kem/) from [noble-post-quantum](https://github.com/paulmillr/noble-post-quantum) to wrap each copy independently. It combines ML-KEM-768 with X25519. An invalid public key aborts sharing.
+A file has a random 32-byte content key. The author and each distinct authorized signer get one copy. The xite uses the [X-Wing hybrid KEM](https://datatracker.ietf.org/doc/draft-connolly-cfrg-xwing-kem/) from [noble-post-quantum](https://github.com/paulmillr/noble-post-quantum) to wrap each copy independently. It combines ML-KEM-768 with X25519. An invalid public key aborts sharing.
 
 The file name, media type and file bytes are encrypted. The Lockr address, author, file ID, byte length, number of key copies and publication timing remain visible. The encrypted metadata is not padded, so the combined length of the name, media type and folder path is visible too. A key announcement itself is public. The envelope omits recipient names and addresses.
 
@@ -129,7 +129,12 @@ The envelope has exactly six fields.
 | `id` | File ID as 32 lowercase hex digits |
 | `size` | Positive plaintext byte count. Both plaintext and stored sizes must be safe integers in JavaScript. |
 | `author` | Author's 43-character linked signer address |
-| `boxes` | Ordered array of one to eight base64 strings, author first |
+| `boxes` | Ordered array of base64 strings, author first and one per distinct reader |
+
+Each 1,192-byte box takes 1,592 base64 characters. The enclosing 8 MiB
+index bounds the number of boxes. For directory readers, Lockr sends up
+to 32 boxes per request to EpixNet. It preserves the original slot number
+and total count across requests and rejects multiple matching keys.
 
 Base64 uses the standard alphabet and padding. The header is the array `[kind,hub,id,size,author]`. Associated data uses UTF-8 bytes of the indicated arrays serialized with `JSON.stringify` and no whitespace. Field order in the envelope object is immaterial.
 
@@ -168,10 +173,15 @@ Lockr uses EpixNet's `fileUpload` checkpoint on the owner's node. The
 draft ID depends on the Lockr, signer, catalog revision, file name,
 media type, size, folder and access choices, including reader keys.
 For encrypted uploads, Lockr derives that ID with HKDF-SHA-256 using
-the owner's seed. The checkpoint holds ciphertext and a copy of the
-file envelope sealed with the owner policy routine under the scope
-`JSON.stringify(["upload-envelope", uploadId])`. Lockr never stores a
-raw key or password in the checkpoint. Public drafts contain plaintext.
+the owner's seed. The checkpoint holds ciphertext and a v2 envelope
+containing only the owner box, sealed with the owner policy routine under
+the scope `JSON.stringify(["upload-envelope", uploadId])`. The checkpoint
+metadata stays below the node's 512 KiB limit regardless of the reader
+count. The upload ID commits to the full set of reader keys. Lockr
+rewraps the v2 file key for those readers before transferring data and
+checks the pins again before installation. Existing checkpoints containing
+all the boxes remain valid. Lockr never stores a raw key or password in
+the checkpoint. Public drafts contain plaintext.
 
 When resuming, Lockr recovers the file key from the sealed envelope,
 authenticates each saved record and compares its plaintext to the
