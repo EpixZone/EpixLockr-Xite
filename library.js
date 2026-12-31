@@ -1707,7 +1707,7 @@ const Files = (() => {
       }
     }
 
-    async #transferFile(transfer, file, progress, entry, key, active, phase = "finishing") {
+    async #transferFile(transfer, file, progress, entry, key, active) {
       const total = chunks(file.size);
       await forEachInOrder(fileChunks(file), async (buffer, index) => {
         active();
@@ -1730,8 +1730,6 @@ const Files = (() => {
         await progress(index + 1, total, resume ? "checking" : "uploading");
         active();
       });
-      await progress(total, total, phase);
-      active();
     }
 
     async #discardThumbnail(path) {
@@ -1929,13 +1927,17 @@ const Files = (() => {
         active();
         if (access) key = saved === draft.metadata ? access.key : this.#resumeKey(draft, saved, entry, catalog, access);
         else check(saved === draft.metadata, "Invalid public upload session.");
-        await this.#transferFile(transfer, file, progress, entry, key, active, creator ? "signing" : "finishing");
+        await this.#transferFile(transfer, file, progress, entry, key, active);
+        const total = chunks(file.size);
         entry.sha512 = await transfer.finish(async digest => {
           if (creator) {
+            await progress(total, total, "signing");
+            active();
             await this.#signUpload(creator, entry, digest, access, key);
             active();
-            await progress(chunks(file.size), chunks(file.size), "finishing");
           }
+          await progress(total, total, "finishing");
+          active();
           await this.#checkUploadOwner(creator);
           if (access) {
             const { policy, rule } = access;
