@@ -1707,7 +1707,7 @@ const Files = (() => {
       }
     }
 
-    async #transferFile(transfer, file, progress, entry, key, active) {
+    async #transferFile(transfer, file, progress, entry, key, active, phase = "finishing") {
       const total = chunks(file.size);
       await forEachInOrder(fileChunks(file), async (buffer, index) => {
         active();
@@ -1730,7 +1730,7 @@ const Files = (() => {
         await progress(index + 1, total, resume ? "checking" : "uploading");
         active();
       });
-      await progress(total, total, "finishing");
+      await progress(total, total, phase);
       active();
     }
 
@@ -1874,7 +1874,40 @@ const Files = (() => {
       return this.sign(catalog, true, item ? [pictures.path(item)] : []);
     }
 
-    async #uploadObject(catalog, entry, file, progress, options, access) {
+    #uploadSigner(kind) {
+      if (kind === undefined) return null;
+      check(kind === "wallet" || kind === "xid", "Choose a signing method.");
+      if (kind === "xid") check(this.usingXid, "Select a linked xID first.");
+      return { kind, site: this.site };
+    }
+
+    async #checkUploadOwner(creator) {
+      const current = await this.owner();
+      if (!creator) return;
+      const { site } = creator;
+      check(current.auth_address === site.auth_address && selectedXid(current) === selectedXid(site),
+        changedIdentity);
+    }
+
+    async #signUpload(creator, entry, sha512, access, key) {
+      const details = access?.details || entry;
+      const file = { ...entry, sha512, name: details.name, type: details.type };
+      let proof;
+      try {
+        proof = await identities.signCreator(this.cmd, this.address, creator.site, file, creator.kind);
+      } catch (error) {
+        const timedOut = error.message?.startsWith("Signing timed out");
+        if (!timedOut && error.message !== "cancelled") throw error;
+        const reason = timedOut ? "Signing timed out." : "Signing cancelled.";
+        throw new Error(reason + " This file wasn't published. Retry the upload or choose another signing option.");
+      }
+      // The thumbnail step also uses these details. Keep the proof inside
+      // the encrypted metadata whether thumbnail creation succeeds or fails.
+      details.creator = proof;
+      if (access) entry.sealed = thumbnailFields(entry, details, key).sealed;
+    }
+
+    async #uploadObject(catalog, entry, file, progress, options, access, creator) {
       check(catalog.files.length <= MAX_FILES, capacityError);
       if (!access) acl.checkFolderCounts(catalog.files.filter(file => !file.envelope));
       const draft = this.#uploadDraft(entry, file, options, access);
@@ -1896,15 +1929,21 @@ const Files = (() => {
         active();
         if (access) key = saved === draft.metadata ? access.key : this.#resumeKey(draft, saved, entry, catalog, access);
         else check(saved === draft.metadata, "Invalid public upload session.");
-        await this.#transferFile(transfer, file, progress, entry, key, active);
-        await this.owner();
-        if (access) {
-          const { policy, rule } = access;
-          this.recipients(policy, rule, await this.freshContacts(policy));
-        }
-        check(await this.readCatalog() === draft.raw, "This Lockr changed. Refresh before retrying.");
-        active();
-        entry.sha512 = await transfer.finish();
+        await this.#transferFile(transfer, file, progress, entry, key, active, creator ? "signing" : "finishing");
+        entry.sha512 = await transfer.finish(async digest => {
+          if (creator) {
+            await this.#signUpload(creator, entry, digest, access, key);
+            active();
+            await progress(chunks(file.size), chunks(file.size), "finishing");
+          }
+          await this.#checkUploadOwner(creator);
+          if (access) {
+            const { policy, rule } = access;
+            this.recipients(policy, rule, await this.freshContacts(policy));
+          }
+          check(await this.readCatalog() === draft.raw, "This Lockr changed. Refresh before retrying.");
+          active();
+        });
         if (options.thumbnail) {
           active();
           await this.#uploadThumbnail(entry, access?.details || entry, key, options.thumbnail, edits);
@@ -1917,7 +1956,10 @@ const Files = (() => {
       // final reply can be retried without sending any payload again.
       try {
         active();
-        await this.writeCatalog(catalog, active);
+        await this.writeCatalog(catalog, async () => {
+          if (creator) await this.#checkUploadOwner(creator);
+          active();
+        });
       } catch (error) {
         await this.#discardThumbnail(edits[1]);
         throw error;
@@ -2181,12 +2223,13 @@ const Files = (() => {
 
     async #checkUpload(file, recipients, options) {
       this.requireClean();
-      await this.owner();
+      const creator = this.#uploadSigner(options.creator);
+      await this.#checkUploadOwner(creator);
       check(!this.store || options.folder, "Choose a folder before uploading.");
       check(Number.isSafeInteger(file?.size) && file.size > 0, "Choose a nonempty file.");
       options.signal?.throwIfAborted();
       const resumable = await this.#supportsUpload();
-      if (!resumable) check(chunks(file.size) <= LEGACY_PARTS, upgrade);
+      if (!resumable) check(!creator && chunks(file.size) <= LEGACY_PARTS, upgrade);
       const snapshot = {};
       check(await this.readCatalog(snapshot) === this.raw, "This Lockr changed. Refresh before uploading.");
       // The older uploader exposes only passive formats under their real names.
@@ -2194,11 +2237,11 @@ const Files = (() => {
       const named = this.indexed && recipients === null && objects.supportsName(file.name);
       if (this.indexed && recipients === null) check(objects.validName(file.name), "Choose a portable file name.");
       if (!named && !resumable) this.checkManifest(snapshot, chunks(file.size));
-      return { resumable, named };
+      return { resumable, named, creator };
     }
 
     async upload(file, recipients, progress, options = {}) {
-      const { resumable, named } = await this.#checkUpload(file, recipients, options);
+      const { resumable, named, creator } = await this.#checkUpload(file, recipients, options);
       const id = acl.id();
       const entry = { id, created: Date.now(), size: file.size };
       const details = metadata(file);
@@ -2220,7 +2263,7 @@ const Files = (() => {
           entry.envelope = sealed.envelope;
           entry.sealed = encode(cipher.encrypt(entry.envelope, key, -1, encoder.encode(JSON.stringify(details))));
         }
-        if (resumable) return await this.#uploadObject(catalog, entry, file, progress, options, access);
+        if (resumable) return await this.#uploadObject(catalog, entry, file, progress, options, access, creator);
         if (named) return await this.uploadPublic(catalog, entry, file, progress);
         if (this.store) validateCatalog(catalog, this.address);
         else parseCatalog(JSON.stringify(catalog), this.address);

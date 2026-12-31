@@ -325,9 +325,12 @@ const ObjectStore = (() => {
       this.#offset = state.offset;
     }
 
-    async finish() {
+    async finish(beforeInstall) {
       check(this.#offset === this.size, "The upload is incomplete.");
       const sha512 = this.#digest.finish();
+      // Let the owner approve the exact bytes while they are still staged.
+      // A rejected approval leaves the same resumable session untouched.
+      if (beforeInstall) await beforeInstall(sha512);
       const done = await this.request("finish", { sha512 });
       check(done?.sha512 === sha512 && done.size === this.size && done.offset === this.size,
         "The stored file failed verification. Check the upload before retrying.");
