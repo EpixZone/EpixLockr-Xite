@@ -70,6 +70,8 @@ function start({ original, low, audio }) {
     sources: [small, bad].map(({ id, sha512, name }) => ({ id, sha512, label: name }))
   };
   window.reads = [];
+  window.unavailable = new Set([main.name, sound.name]);
+  window.attempts = [];
   const lockr = new Files.Library(async (command, params) => {
     const {inner_path, offset, length} = params;
     if (command === "fileNeed" && inner_path.endsWith("/content.json")) return "ok";
@@ -84,6 +86,8 @@ function start({ original, low, audio }) {
     }
     if (command !== "fileReadRange" || params.sha512 !== sha512 || !params.mirror) throw new Error("Unexpected read");
     window.reads.push(entry.name);
+    window.attempts.push([entry.name, offset, length]);
+    if (window.unavailable.has(entry.name)) throw new Error("Verified file range unavailable");
     return btoa(Array.from(body.subarray(offset, offset + length), byte => String.fromCodePoint(byte)).join(""));
   });
   lockr.catalog = {files};
@@ -172,9 +176,25 @@ async function closePreview(page) {
   assert.equal(await page.locator(".epix-playback").count(), 0);
 }
 
+// Simulate a peer becoming available without replacing the player, changing
+// its source, or pressing Play again. Keep the actual worker and range reader.
+async function restorePeer(page, name, width) {
+  const status = page.locator(".preview > small");
+  await status.filter({hasText: "Waiting for a peer."}).waitFor();
+  const source = await page.evaluate(name => {
+    window.unavailable.delete(name);
+    return document.querySelector("video, audio").src;
+  }, name);
+  await ready(page, width);
+  await status.waitFor({state: "hidden"});
+  assert.equal(await page.locator("video, audio").evaluate(media => media.src), source);
+  const attempts = await page.evaluate(name => window.attempts.filter(([file]) => file === name), name);
+  assert.deepEqual(attempts[1], attempts[0]);
+}
+
 async function verifyVideo(page, dir) {
   await page.evaluate(start, {original: await movie(page, dir, 320), low: await movie(page, dir, 160), audio: silence()});
-  await ready(page, 320);
+  await restorePeer(page, "movie.webm", 320);
   assert.deepEqual(await page.evaluate(() => [...new Set(window.reads)]), ["movie.webm"]);
   const player = page.locator("video");
   await transport(page, 320);
@@ -196,6 +216,16 @@ async function verifyVideo(page, dir) {
   assert.equal(await quality.inputValue(), "0");
   assert.equal(await page.evaluate(() => window.activeReaders.size), 1);
   assert.deepEqual(await page.evaluate(() => window.selectedSources), ["low.webm", "unavailable.webm", "movie.webm"]);
+  // Switching away while a rendition waits for bytes must keep the
+  // original paused, with no lingering reader or retry message.
+  await page.evaluate(() => { window.unavailable.add("low.webm"); });
+  await quality.selectOption({label: "low.webm"});
+  await page.locator(".preview > small").filter({hasText: "Waiting for a peer."}).waitFor();
+  await quality.selectOption("0");
+  await ready(page, 320, 1.5);
+  await page.locator(".preview > small").waitFor({state: "hidden"});
+  assert.deepEqual(await state(), [true, 1.5, 1.5, "showing"]);
+  assert.equal(await page.evaluate(() => window.activeReaders.size), 1);
   await captions.selectOption("0");
   assert.equal(await page.locator("track").count(), 0);
   await closePreview(page);
@@ -204,7 +234,7 @@ async function verifyVideo(page, dir) {
 async function verifyAudio(page) {
   await page.setViewportSize({width: 390, height: 820});
   await page.evaluate(() => { window.reads = []; window.openAudio(); });
-  await ready(page);
+  await restorePeer(page, "silence.wav");
   await transport(page);
   await checkPeers(page, "I2P");
   assert.equal(await page.locator(".ep-badge, .ep-fullscreen, .ep-quality, .ep-subtitles").count(), 0);
@@ -244,7 +274,7 @@ async function main() {
     await verifyVideo(page, dir);
     await verifyAudio(page);
     assert.deepEqual(errors, []);
-    console.log("Lockr passed EpixFrame audio and video controls, seeking, peer details, subtitles, quality, fallback and reader cleanup.");
+    console.log("Lockr passed automatic peer recovery, EpixFrame audio and video controls, seeking, peer details, subtitles, quality, fallback and reader cleanup.");
   } finally {
     await browser.close();
     server.close();
