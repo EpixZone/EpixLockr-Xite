@@ -1251,6 +1251,26 @@
     return library.own ? "Create a folder to upload your first file." : "No folders to show yet.";
   }
 
+  // The node handles publishing even after this tab closes. A live owner
+  // session can collect its receipt and finish the already approved cleanup.
+  let inboxTimer;
+  function watchPublication(lockr) {
+    if (!lockr.waitingInbox || library !== lockr) return;
+    clearTimeout(inboxTimer);
+    inboxTimer = setTimeout(async () => {
+      if (library !== lockr || !lockr.waitingInbox) return;
+      if (!busy) {
+        try {
+          const message = await lockr.checkInboxPublication();
+          if (message && library === lockr && !busy) status(message);
+        } catch (error) {
+          if (library === lockr && !busy) status(error.message, true);
+        }
+      }
+      watchPublication(lockr);
+    }, 4000);
+  }
+
   function reviewExplorer(plan) {
     if (!plan) throw new Error("The local folder is unavailable.");
     const { folder, changes } = plan;
@@ -1279,7 +1299,9 @@
       approve.disabled = true;
       confirm.disabled = true;
       try {
-        return await lockr.importFolder(plan, transferMeter(), confirm.checked);
+        const message = await lockr.importFolder(plan, transferMeter(), confirm.checked);
+        watchPublication(lockr);
+        return message;
       } finally {
         close();
         render();
@@ -1337,11 +1359,14 @@
       if (!busy && !panel.open && !document.hidden) {
         try {
           const plan = await folder.scan();
-          const count = plan?.changes.length || 0;
-          if (count !== last) {
+          const pending = lockr.waitingInbox === folder.path;
+          const count = plan?.changes.filter(item => !pending || item.kind !== "Retry").length || 0;
+          const state = count + "/" + pending;
+          if (state !== last) {
             banner.replaceChildren();
+            if (pending) banner.append(node("small", "Waiting for a peer. EpixNet will retry automatically."));
             if (count) banner.append(node("strong", countText(count) + " local change" + (count === 1 ? "" : "s")), review);
-            last = count;
+            last = state;
           }
         } catch (error) {
           last = null;

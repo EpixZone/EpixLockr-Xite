@@ -215,10 +215,14 @@ compares the result with the inbox copy. It waits for at least one peer
 to confirm the exact signed manifest. The peer downloads the payload
 only on demand. A confirmed publication does not guarantee a remote backup.
 
-If no peer confirms, the plaintext stays local. Open **Review changes**
-and select **Sign & Publish** to retry. A **Retry** row reuses the existing
-encrypted object. If you replaced the original, review the new version
-instead. Cleanup never removes a changed file. Once an inbox copy is
+When delivery is queued, EpixNet retries automatically, even across
+restarts. Leave Lockr open and unlocked to remove the reviewed inbox
+copy as soon as a peer confirms. If you close the tab or lock the
+session, publishing continues and the original stays in the inbox.
+Open **Review changes** and select **Sign & Publish** to check the
+stored file again. A **Retry** row reuses the existing encrypted
+object. If you replaced the original, review the new version instead.
+Cleanup never removes a changed file. Once an inbox copy is
 consumed, an empty inbox is normal. Remove the published file in Lockr.
 Older imports without automatic cleanup keep their existing behavior.
 

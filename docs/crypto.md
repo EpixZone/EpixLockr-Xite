@@ -257,6 +257,11 @@ only for local verification. Lockr checks the returned peer count and
 signed root hash, then calls `fileImport` with `action: "consume"`.
 EpixNet independently checks the session receipt, current signed root,
 stored ciphertext, inbox directory and original bytes before removal.
+When delivery is queued, the node persists the request without the
+inbox details. An unlocked Lockr session uses `sitePublishStatus` to
+collect its own delayed root receipt. The node can finish publication
+after a restart, but the new session must review the inbox again before
+removing an original.
 An unconfirmed publication leaves the plaintext outside the Xite. A
 peer confirms the manifest, while the payload remains optional. Removal
 is a normal filesystem deletion and does not guarantee secure erasure.

@@ -1746,6 +1746,65 @@ test("encrypted Explorer cleanup requires the exact peer receipt and can retry a
   assert.equal((await source.open().scan()).changes.length, 0);
 });
 
+async function queuedInbox() {
+  const { library, source, run, command } = await inboxFixture();
+  let receipt;
+  const calls = [];
+  library.cmd = async (name, params) => {
+    calls.push(name);
+    if (name === "sitePublish") {
+      const { sha512 } = await command(name, params);
+      receipt = { sha512, queued: true, published: false, peers: 0 };
+      return receipt;
+    }
+    if (name === "sitePublishStatus") {
+      assert.deepEqual(params, { inner_path: "content.json", sha512: receipt.sha512 });
+      return receipt;
+    }
+    return command(name, params);
+  };
+  assert.match(await run(), /automatically/);
+  return { library, source, calls, confirm() {
+    receipt = { ...receipt, queued: false, published: true, peers: 1 };
+  } };
+}
+
+test("a delayed receipt finishes cleanup in the same unlocked session without another publish", async () => {
+  const { library, source, calls, confirm } = await queuedInbox();
+  assert.equal(library.waitingInbox, source.open().path);
+  assert.equal(await library.checkInboxPublication(), undefined);
+  assert.equal(source.originals.size, 1);
+  confirm();
+  const messages = await Promise.all([library.checkInboxPublication(), library.checkInboxPublication()]);
+  assert.match(messages[0], /removed/);
+  assert.equal(source.originals.size, 0);
+  assert.equal(library.waitingInbox, undefined);
+  assert.equal(calls.filter(name => name === "sitePublish").length, 1);
+  assert.equal(calls.filter(name => name === "sitePublishStatus").length, 2);
+  assert.equal((await source.open().scan()).changes.length, 0);
+});
+
+test("a delayed receipt cannot delete an edited file or survive locking or a stale reply", async () => {
+  for (const change of ["edit", "lock", "stale"]) {
+    const { library, source, confirm } = await queuedInbox();
+    confirm();
+    if (change === "edit") source.put("original.txt", "changed content");
+    if (change === "lock") {
+      library.lock();
+      assert.equal(await library.checkInboxPublication(), undefined);
+    } else {
+      if (change === "stale") {
+        const cmd = library.cmd;
+        library.cmd = (name, params) => name === "sitePublishStatus" ?
+          { published: true, peers: 1, sha512: "0".repeat(64) } : cmd(name, params);
+      }
+      await assert.rejects(library.checkInboxPublication(), /inbox/);
+    }
+    assert.equal(source.originals.size, 1);
+    assert.equal(library.waitingInbox, undefined);
+  }
+});
+
 test("an unsigned, incomplete or undecryptable inbox import never deletes the input", async () => {
   for (const fail of ["fileUpload", "siteSign", "fileReadRange", "hash"]) {
     const { library, source, run, command } = await inboxFixture();

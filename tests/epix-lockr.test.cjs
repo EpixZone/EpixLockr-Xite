@@ -324,7 +324,7 @@ test("public video uploads in bounded chunks, opens in a separate client and can
   assert.deepEqual(calls.filter(([name]) => name === "siteSign"), [
     ["siteSign", { inner_path: "content.json", privatekey: "stored", keep_missing: true }]
   ]);
-  assert.deepEqual(calls.at(-1), ["sitePublish", { inner_path: "content.json", sign: false }]);
+  assert.deepEqual(calls.at(-1), ["sitePublish", { inner_path: "content.json", sign: false, publish_status: true }]);
   assert.equal(library.usingXid, false);
   assert.ok(!calls.some(([cmd]) => ["userGetSettings", "userSetSettings", "fileNeed"].includes(cmd)));
 

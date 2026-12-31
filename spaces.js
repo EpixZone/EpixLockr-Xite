@@ -77,6 +77,7 @@ const Spaces = (() => {
       siteSign: ((root || page) && params.privatekey === "stored" && params.keep_missing === true) ||
         (manifest && self && params.privatekey == null),
       sitePublish: (root || (manifest && self)) && params.sign === false,
+      sitePublishStatus: root && typeof params.sha512 === "string" && /^[0-9a-f]{64}$/u.test(params.sha512),
     };
     check(allowed[command] === true, "Unsupported Lockr command or path.");
     const inner_path = mergedPath(PERSONAL, address, path);

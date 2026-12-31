@@ -480,6 +480,7 @@ const Files = (() => {
     }
 
     #lookups = new Set();
+    #inboxPublication;
 
     #closeReaders() {
       this.#openedPages.clear();
@@ -850,6 +851,7 @@ const Files = (() => {
     #unlockAttempt = 0;
 
     lock() {
+      this.#inboxPublication = null;
       this.#unlockAttempt++;
       this.#guestKey?.fill(0);
       this.#guestKey = null;
@@ -1058,8 +1060,13 @@ const Files = (() => {
       if (this.catalog.retired) return this.finishCleanup(report);
       await report({ phase: "publishing" });
       try {
-        check(await this.cmd("sitePublish", { inner_path: "content.json", sign: false }) === "ok");
-        return "Signed locally. Check the EpixNet notification for peer delivery.";
+        const receipt = await this.cmd("sitePublish", {
+          inner_path: "content.json", sign: false, publish_status: true
+        });
+        if (receipt?.queued === true) return "Signed locally. EpixNet will publish automatically when a peer is available.";
+        if (receipt === "ok") return "Signed locally. Check the EpixNet notification for peer delivery.";
+        check(receipt?.published === true && receipt.peers > 0);
+        return "Published to a peer.";
       } catch {
         return "Signed locally. Use Publish again to retry.";
       }
@@ -1973,12 +1980,56 @@ const Files = (() => {
       check(this.raw === await this.readCatalog(snapshot), "This Lockr changed. Review the folder again.");
       active();
       await report(0, 1, "publishing");
+      this.#inboxPublication = null;
       const receipt = await this.cmd("sitePublish", {
         inner_path: "content.json", sign: false, publish_receipt: true
       }).catch(() => null);
+      active();
+      const job = { active, verified, sha512: snapshot.rootHash, path: folder.path };
+      if (receipt?.queued === true && receipt.published === false &&
+          receipt.peers === 0 && receipt.sha512 === job.sha512) {
+        // The node owns the retry. Keep cleanup authority in this unlocked
+        // session only. No timers hold the upload key or plaintext bytes.
+        this.#inboxPublication = job;
+        return "Originals kept. EpixNet will publish automatically when a peer is available.";
+      }
+      return this.#consumeInbox(job, receipt, report);
+    }
+
+    get waitingInbox() { return this.#inboxPublication?.path; }
+
+    async checkInboxPublication() {
+      const job = this.#inboxPublication;
+      if (!job || job.checking) return;
+      job.checking = true;
+      try {
+        job.active();
+        const receipt = await this.cmd("sitePublishStatus", {
+          inner_path: "content.json", sha512: job.sha512
+        });
+        if (this.#inboxPublication !== job) return;
+        if (receipt?.queued === true && receipt.published === false && receipt.sha512 === job.sha512) return;
+        await this.owner();
+        job.active();
+        if (this.#inboxPublication !== job) return;
+        const message = await this.#consumeInbox(job, receipt, skipReport);
+        if (this.#inboxPublication === job) this.#inboxPublication = null;
+        return message;
+      } catch {
+        if (this.#inboxPublication === job) {
+          this.#inboxPublication = null;
+          throw new Error("Check the inbox for remaining originals and review them again.");
+        }
+      } finally {
+        job.checking = false;
+      }
+    }
+
+    async #consumeInbox(job, receipt, report) {
+      const { active, verified, sha512 } = job;
       // Older nodes return "ok" even if no peer accepted the update.
       if (receipt?.published !== true || !Number.isSafeInteger(receipt.peers) ||
-        receipt.peers < 1 || receipt.sha512 !== snapshot.rootHash) {
+        receipt.peers < 1 || receipt.sha512 !== sha512) {
         throw new Error("Publication unconfirmed. Originals kept. Choose Review changes to retry.");
       }
 
