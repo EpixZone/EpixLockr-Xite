@@ -6,21 +6,42 @@
   <title>Epix Lockr</title>
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="vendor/epix-files.css">
   <script defer src="frame.js"></script>
   <script defer src="vendor/crypto.js"></script>
   <script defer src="access.js"></script>
+  <script defer src="identity.js"></script>
+  <script defer src="recipient-picker.js"></script>
+  <script defer src="public-folders.js"></script>
+  <script defer src="object-store.js"></script>
+  <script defer src="thumbnails.js"></script>
+  <script defer src="thumbnail-store.js"></script>
+  <script defer src="folder-shares.js"></script>
+  <script defer src="folder-store.js"></script>
+  <script defer src="vendor/epix-playback.js"></script>
+  <script defer src="playback.js"></script>
   <script defer src="library.js"></script>
+  <script defer src="vendor/RemovalRegistry.js"></script>
+  <script defer src="index-policy.js"></script>
+  <script defer src="public-catalog.js"></script>
+  <script defer src="spaces.js"></script>
   <script defer src="pdf-viewer.js"></script>
+  <script defer src="vendor/epix-save.js"></script>
   <script defer src="preview.js"></script>
+  <script defer src="collection.js"></script>
+  <script defer src="attachment-picker.js"></script>
+  <script defer src="bulk-zip.js"></script>
+  <script defer src="bulk.js"></script>
+  <script defer src="upload-queue.js"></script>
   <script defer src="app.js"></script>
 </head>
 <body>
   <div id="shell">
     <aside>
-      <div class="brand">
+      <a id="home" class="brand" href="/epix18ketw9pqv0lyu9qfclfqf3qmsvge8d9655a8lkhzqxckc0hjvd2qfnkx2a/" target="_top" title="Open the main Epix Lockr Xite">
         <img src="favicon.svg" width="34" height="34" alt="">
         Epix Lockr
-      </div>
+      </a>
       <nav id="navigation" aria-label="Library"></nav>
       <div id="account"></div>
     </aside>
@@ -30,10 +51,11 @@
           <svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
           <input type="search" id="query" placeholder="Search files" aria-label="Search files" maxlength="150">
         </label>
-        <button id="refresh">Refresh</button>
-        <button id="upload" class="primary">Upload</button>
+        <button id="sync" type="button" aria-label="Sync all Lockr" aria-pressed="false" hidden>Sync all Lockr</button>
+        <button id="upload" class="primary" hidden>Upload</button>
       </header>
       <div id="content">
+        <section id="attachments" hidden aria-label="Attach files"></section>
         <section id="welcome">
           <svg viewBox="0 0 350 214" class="art" aria-hidden="true">
             <ellipse cx="174" cy="189" rx="103" ry="10" fill="#e2ede6"/>
@@ -66,7 +88,15 @@
           <button id="connect" class="primary" hidden>Try again</button>
         </section>
         <section id="library" hidden>
-          <div class="heading"><h1 id="title">Epix Lockr</h1><div class="actions" id="actions"></div></div>
+          <div class="heading">
+            <h1 id="title">Epix Lockr</h1>
+            <div class="actions">
+              <button id="refresh" type="button" aria-label="Refresh" title="Refresh listing">
+                <svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="M20 10a8 8 0 1 0-1 7M20 4v6h-6"/></svg>
+              </button>
+              <div class="actions" id="actions"></div>
+            </div>
+          </div>
           <div id="body"></div>
         </section>
       </div>

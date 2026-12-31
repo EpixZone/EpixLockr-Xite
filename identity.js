@@ -1,0 +1,264 @@
+"use strict";
+
+// A directory can be signed by its owner or a moderator. Bind every public
+// message to the actual xID signer, even when several keys share a directory.
+const LockrIdentity = (() => {
+  const cipher = typeof FileCrypto !== "undefined" ? FileCrypto : require("./vendor/crypto.js");
+  const acl = typeof Access !== "undefined" ? Access : require("./access.js");
+  const encoder = new TextEncoder();
+  const USERS = "data/users";
+  const MAX_BYTES = 1024 * 1024;
+  const MAX_MESSAGES = 256;
+  const MAX_DIRECTORIES = 64;
+  const KEY = "epix-files/1/x-wing";
+  const COMMENT = "epix-files/1/comment";
+  const changed = "The selected xID or Lockr changed. Refresh and try again.";
+  const { isName } = acl;
+  const isSigner = value => cipher.isLockrAddress(value) && value.length === 43;
+  const cert = name => name.slice(0, -5) + "@xid.epix";
+  const path = name => USERS + "/" + name + "/";
+
+  function check(ok, message = "Invalid signed xID data.") {
+    if (!ok) throw new Error(message);
+  }
+
+  function fields(value, names) {
+    return value && typeof value === "object" && Object.keys(value).length === names.length &&
+      names.every(key => Object.hasOwn(value, key));
+  }
+
+  function selected(site, address) {
+    check(cipher.isLockrAddress(address) && (site.content?.address || site.address) === address, changed);
+    const { xid_directory: name, auth_address: author } = site;
+    if (isName(name) && isSigner(author) && site.cert_user_id === cert(name)) return { name, author };
+    return null;
+  }
+
+  async function linkedKeys(cmd, name) {
+    const snapshot = await cmd("xidResolveName", [name]);
+    check(!snapshot?.error && snapshot?.name + "." + snapshot?.tld === name &&
+      Array.isArray(snapshot.identities) && snapshot.identities.length <= 64, "Could not verify " + name + ".");
+    const keys = new Map();
+    for (const entry of snapshot.identities) {
+      check(isSigner(entry?.address) && !keys.has(entry.address));
+      keys.set(entry.address, entry.active === true && entry.revoked_at === 0 && entry.revoked_at_time === 0);
+    }
+    return keys;
+  }
+
+  function validateText(address, room, text) {
+    check(typeof text === "string" && text.length <= 4096 && encoder.encode(text).length <= 4096);
+    if (room === KEY) return check(cipher.validPublicKey(text), "Invalid file key.");
+    check(room === COMMENT, "Unknown Lockr message type.");
+    const item = JSON.parse(text);
+    check(fields(item, ["hub", "file", "text"]) && item.hub === address && typeof item.file === "string" &&
+      /^[a-f0-9]{32}$/.test(item.file) && acl.validLabel(item.text, 500), "Invalid Lockr comment.");
+  }
+
+  function payload(address, name, message) {
+    const { author, id, room, text, sent_at } = message;
+    return JSON.stringify(["Epix Lockr public message", 1, address, name, author, id, room, text, sent_at]);
+  }
+
+  async function verify(cmd, address, name, item) {
+    check(typeof item.signature === "string" && /^[A-Za-z0-9+/]{87}=$/.test(item.signature));
+    const valid = await cmd("ecdsaVerify", [payload(address, name, item), item.author, item.signature]);
+    check(valid === true, "The xID signature did not match.");
+  }
+
+  async function verifyHistory(cmd, address, name, messages, keys) {
+    const seen = new Set();
+    for (const item of messages) {
+      check(fields(item, ["author", "id", "room", "text", "sent_at", "signature"]) && keys.has(item.author));
+      check(typeof item.id === "string" && /^[a-f0-9]{64}$/.test(item.id) && !seen.has(item.id));
+      check(Number.isSafeInteger(item.sent_at) && item.sent_at > 0);
+      seen.add(item.id);
+      await verify(cmd, address, name, item);
+      validateText(address, item.room, item.text);
+    }
+  }
+
+  async function rulesFor(cmd, name) {
+    const rules = await cmd("fileRules", [path(name) + "content.json"]);
+    const issuers = rules?.cert_signers?.["xid.epix"];
+    check(rules?.user_address === name && !rules.cert_signers_pattern &&
+      Array.isArray(issuers) && issuers.length === 1 && issuers[0] === "chain" &&
+      Array.isArray(rules.signers) && rules.signers.includes(name), "Check the Lockr's xID directory rules.");
+  }
+
+  function local(cmd, inner_path) {
+    return cmd("fileGet", { inner_path, required: false, max_bytes: MAX_BYTES });
+  }
+
+  // Never sign over a missing file, an unsigned draft, or another app's data.
+  async function documentFor(cmd, address, name, budget) {
+    await rulesFor(cmd, name);
+    const manifest = path(name) + "content.json";
+    const root = await local(cmd, manifest);
+    const raw = await local(cmd, path(name) + "data.json");
+    if (root === null && raw === null) return { raw, messages: [] };
+    check(typeof root === "string" && typeof raw === "string" && raw.length <= MAX_BYTES);
+    const content = JSON.parse(root);
+    const file = content?.files?.["data.json"];
+    check(content?.address === address && content.inner_path === manifest &&
+      content.cert_auth_type === "xid" && content.cert_user_id === cert(name) &&
+      fields(content.files, ["data.json"]) && file?.size <= MAX_BYTES);
+    const bytes = encoder.encode(raw);
+    check(bytes.length === file.size && cipher.sha512(bytes) === file.sha512,
+      "The xID data differs from its manifest. Refresh before posting.");
+    const data = JSON.parse(raw);
+    check(fields(data, ["version", "lockr", "xid", "messages"]) && data.version === 1 &&
+      data.lockr === address && data.xid === name && Array.isArray(data.messages));
+    check(data.messages.length <= MAX_MESSAGES && data.messages.length <= budget.messages && bytes.length <= budget.bytes);
+    budget.messages -= data.messages.length;
+    budget.bytes -= bytes.length;
+    return { raw, messages: data.messages };
+  }
+
+  function append(view, name, own, keys, messages) {
+    const authors = new Set();
+    if (own?.name === name && keys.get(own.author)) authors.add(own.author);
+    for (const { id, room, text, author, sent_at } of messages) {
+      if (!keys.get(author)) continue;
+      authors.add(author);
+      view.public_messages.push({ id, room, text, author, display_name: name, sent_at, own: author === own?.author });
+    }
+    for (const author of authors) {
+      view.profiles.push({ author, display_name: name, own: author === own?.author, xid: { name, status: "verified" } });
+    }
+  }
+
+  async function lookup(cmd, address, site, name) {
+    check(isName(name), "Enter a valid xID.");
+    const own = selected(site, address);
+    let keys;
+    try {
+      keys = await linkedKeys(cmd, name);
+    } catch (error) {
+      if (error.message === "name not found: " + name) throw new Error("No registered xID named " + name + ".");
+      throw new Error("Could not verify " + name + ". Try again after reconnecting.");
+    }
+    check([...keys.values()].some(Boolean), "This xID has no active linked identities.");
+    const { messages } = await documentFor(cmd, address, name, { messages: MAX_MESSAGES, bytes: MAX_BYTES });
+    await verifyHistory(cmd, address, name, messages, keys);
+    const view = { profiles: [], public_messages: [], keys };
+    append(view, name, own, keys, messages);
+    return view;
+  }
+
+  // EpixNet verifies the signed directory record. Also require an active
+  // signer in the matching xID snapshot and reject the entire reply on conflict.
+  async function directory(cmd, name, keys) {
+    check(isName(name), "Enter a valid xID.");
+    const reply = await cmd("xidKeyLookup", { name });
+    check(fields(reply, ["name", "identities"]) && reply.name === name &&
+      Array.isArray(reply.identities) && reply.identities.length <= 64);
+    const active = keys ?? await linkedKeys(cmd, name);
+    const found = new Map();
+    for (const entry of reply.identities) {
+      check(fields(entry, ["address", "encryption_key"]));
+      const { address: author, encryption_key: key } = entry;
+      check(isSigner(author) && active.get(author) && !found.has(author) && cipher.validPublicKey(key));
+      found.set(author, { author, name, key, directory: true, fingerprint: cipher.fingerprint(key),
+        display_name: name + " (verified)" });
+    }
+    return [...found.values()];
+  }
+
+  async function directoryNames(cmd, own, priority) {
+    const names = new Set(own ? [own.name] : []);
+    for (const name of priority) {
+      if (isName(name) && names.size < MAX_DIRECTORIES) names.add(name);
+    }
+    const entries = await cmd("dirList", { inner_path: USERS, stats: true });
+    check(Array.isArray(entries), "Could not list xID directories.");
+    for (const entry of entries) {
+      if (entry?.is_dir !== true || !isName(entry.name)) continue;
+      if (names.size >= MAX_DIRECTORIES && !names.has(entry.name)) {
+        return { names, truncated: true };
+      }
+      names.add(entry.name);
+    }
+    return { names, truncated: false };
+  }
+
+  async function read(cmd, address, site, priority = []) {
+    const own = selected(site, address);
+    const { names, truncated } = await directoryNames(cmd, own, priority);
+    const view = { profiles: [], public_messages: [], truncated };
+    const budget = { messages: 512, bytes: 8 * MAX_BYTES };
+    for (const name of names) {
+      try {
+        const { messages } = await documentFor(cmd, address, name, budget);
+        if (!messages.length && name !== own?.name) continue;
+        const keys = await linkedKeys(cmd, name);
+        await verifyHistory(cmd, address, name, messages, keys);
+        append(view, name, own, keys, messages);
+      } catch {
+        // Exclude the whole directory. A partial history can hide a conflicting key.
+        view.truncated = true;
+      }
+    }
+    return view;
+  }
+
+  function encode(raw) {
+    const bytes = encoder.encode(raw);
+    check(bytes.length <= MAX_BYTES, "This xID directory is full.");
+    let binary = "";
+    for (let i = 0; i < bytes.length; i += 8192) {
+      binary += String.fromCodePoint(...bytes.subarray(i, i + 8192));
+    }
+    return btoa(binary);
+  }
+
+  async function save(cmd, name, previous, raw, current) {
+    const inner_path = path(name) + "data.json";
+    const manifest = path(name) + "content.json";
+    const content_base64 = encode(raw);
+    if (previous !== null) {
+      await current();
+      const result = await cmd("fileWriteSign", { inner_path, content_base64, expected_base64: encode(previous) });
+      check(result === "ok", "Could not update this xID. Refresh before retrying.");
+      return;
+    }
+    // EpixNet's atomic replacement requires an existing file. On first use
+    // recheck the draft on both sides of the write before signing it.
+    check(await local(cmd, inner_path) === null && await local(cmd, manifest) === null, changed);
+    await current();
+    check(await cmd("fileWrite", [inner_path, content_base64]) === "ok", "Could not write xID data.");
+    check(await local(cmd, inner_path) === raw && await local(cmd, manifest) === null, changed);
+    await current();
+    check(await cmd("siteSign", { inner_path: manifest, privatekey: null }) === "ok", "Could not sign xID data.");
+  }
+
+  async function post(cmd, address, site, { room, text }) {
+    const own = selected(site, address);
+    check(own, "Select a linked xID first.");
+    const { name, author } = own;
+    async function current() {
+      const now = selected(await cmd("siteInfo"), address);
+      check(now?.name === name && now.author === author, changed);
+    }
+    validateText(address, room, text);
+    const budget = { messages: MAX_MESSAGES, bytes: MAX_BYTES };
+    const { raw, messages } = await documentFor(cmd, address, name, budget);
+    check(messages.length < MAX_MESSAGES, "This xID directory is full.");
+    const keys = await linkedKeys(cmd, name);
+    check(keys.get(author), "Select an active xID signer.");
+    await verifyHistory(cmd, address, name, messages, keys);
+    const item = { author, id: acl.id() + acl.id(), room, text, sent_at: Math.floor(Date.now() / 1000) };
+    await current();
+    item.signature = await cmd("ecdsaSign", [payload(address, name, item)]);
+    await verify(cmd, address, name, item);
+    messages.push(item);
+    await save(cmd, name, raw, JSON.stringify({ version: 1, lockr: address, xid: name, messages }), current);
+    await current();
+    const result = await cmd("sitePublish", { inner_path: path(name) + "content.json", sign: false }).catch(() => null);
+    return { publish: { status: result === "ok" ? "published" : "local_only" } };
+  }
+
+  return { read, post, isName, lookup, directory };
+})();
+
+if (typeof module !== "undefined") module.exports = LockrIdentity;

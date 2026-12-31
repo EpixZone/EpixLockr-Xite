@@ -4,6 +4,7 @@ const Access = (() => {
   const address = /^epix1[023456789acdefghjklmnpqrstuvwxyz]{38}$/;
   const hex = /^[a-f0-9]{32}$/;
   const matches = (pattern, value) => typeof value === "string" && pattern.test(value);
+  const isName = value => matches(/^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?\.epix$/, value);
   const record = value => Object.prototype.toString.call(value) === "[object Object]";
   const empty = () => ({ v: 1, groups: [], folders: [], files: [], pins: {} });
   const id = () => Array.from(crypto.getRandomValues(new Uint8Array(16)),
@@ -13,8 +14,10 @@ const Access = (() => {
     if (!ok) throw new Error(message);
   }
 
-  function fields(value, keys) {
-    check(record(value) && Object.keys(value).length === keys.length &&
+  function fields(value, keys, optional) {
+    check(record(value));
+    const extra = optional && Object.hasOwn(value, optional) ? 1 : 0;
+    check(Object.keys(value).length === keys.length + extra &&
       keys.every(key => Object.hasOwn(value, key)));
   }
 
@@ -36,27 +39,61 @@ const Access = (() => {
   }
 
   function unique(list, pattern) {
-    check(Array.isArray(list) && new Set(list).size === list.length, "Invalid or duplicate grant.");
-    for (const item of list) check(matches(pattern, item), "Invalid profile or group ID.");
+    check(Array.isArray(list), "Invalid or duplicate grant.");
+    const ids = new Set(list);
+    check(ids.size === list.length, "Invalid or duplicate grant.");
+    for (const item of list) check(matches(pattern, item), "Invalid signer or group ID.");
+    return ids;
   }
 
   function limit(count) {
     check(count <= 7, "Share with at most seven people, including inherited access.");
   }
 
+  function checkFolderSize(count) {
+    check(count <= 4096, "This folder is full. Choose another folder or create one. Each holds up to 4,096 files.");
+  }
+
+  function checkFolderCounts(items) {
+    if (items.length <= 4096) return;
+    const counts = new Map();
+    for (const item of items) {
+      const folder = item.folder ?? null;
+      const total = (counts.get(folder) || 0) + 1;
+      checkFolderSize(total);
+      counts.set(folder, total);
+    }
+  }
+
+  // Only the owner can read these names. A pin without a directory name
+  // refers to a key announced on this Lockr, as in older policies.
+  function checkPins(policy) {
+    check(record(policy.pins));
+    for (const [author, fingerprint] of Object.entries(policy.pins)) {
+      check(matches(address, author) && matches(hex, fingerprint), "Invalid key fingerprint pin.");
+    }
+    if (!Object.hasOwn(policy, "directory")) return;
+    check(record(policy.directory));
+    for (const [author, xid] of Object.entries(policy.directory)) {
+      check(Object.hasOwn(policy.pins, author) && isName(xid), "Invalid xID directory pin.");
+    }
+  }
+
   // Resolve by ID regardless of display order. One namespace prevents a folder,
   // group or file from silently replacing another rule during an edit.
   function index(policy) {
-    fields(policy, ["v", "groups", "folders", "files", "pins"]);
-    check(policy.v === 1 && record(policy.pins));
-    check(Array.isArray(policy.files) && policy.files.length <= 4096, "Too many file rules.");
+    fields(policy, ["v", "groups", "folders", "files", "pins"], "directory");
+    check(policy.v === 1);
+    checkPins(policy);
+    check(Array.isArray(policy.files) && policy.files.length <= 100000, "Too many file rules.");
+    checkFolderCounts(policy.files);
     const ids = new Set();
     const authors = new Set();
-    function collect(items, keys) {
+    function collect(items, keys, optional) {
       check(Array.isArray(items));
       const byId = new Map();
       for (const item of items) {
-        fields(item, keys);
+        fields(item, keys, optional);
         check(matches(hex, item.id) && !ids.has(item.id), "Invalid or duplicate access ID.");
         ids.add(item.id);
         byId.set(item.id, item);
@@ -71,10 +108,7 @@ const Access = (() => {
     }
     const groups = collect(policy.groups, ["id", "name", "members"]);
     const folders = collect(policy.folders, ["id", "name", "parent", "people", "groups"]);
-    const files = collect(policy.files, ["id", "folder", "people", "groups"]);
-    for (const [author, fingerprint] of Object.entries(policy.pins)) {
-      check(matches(address, author) && matches(hex, fingerprint), "Invalid key fingerprint pin.");
-    }
+    const files = collect(policy.files, ["id", "folder", "people", "groups"], "exclude");
     return { authors, groups, folders, files };
   }
 
@@ -95,6 +129,34 @@ const Access = (() => {
     return ancestors(view, folderId).map(({ id, name }) => ({ id, name }));
   }
 
+  // Only files can opt out. A temporarily removed folder grant may return,
+  // so keep its exception without treating it as a grant that needs a key pin.
+  function exclusions(view, grant) {
+    if (!Object.hasOwn(grant, "exclude")) return;
+    check(Object.hasOwn(grant, "folder"));
+    const { exclude } = grant;
+    fields(exclude, ["people", "groups"]);
+    const people = unique(exclude.people, address);
+    const groups = unique(exclude.groups, hex);
+    for (const id of groups) check(view.groups.has(id), "Unknown group.");
+    return { people, groups };
+  }
+
+  // Filter grants before expanding memberships. Another group or a separate
+  // file grant can still give the same reader access.
+  function addReaders(view, recipients, grant, exclude) {
+    for (const author of grant.people) {
+      if (!exclude?.people.has(author)) recipients.add(author);
+    }
+    for (const id of grant.groups) {
+      const group = view.groups.get(id);
+      check(group, "Unknown group.");
+      if (exclude?.groups.has(id)) continue;
+      for (const author of group.members) recipients.add(author);
+    }
+    limit(recipients.size);
+  }
+
   // Grant may be a draft file or folder that has not been added to the policy.
   function effective(view, grant) {
     const folder = Object.hasOwn(grant, "parent");
@@ -107,15 +169,9 @@ const Access = (() => {
       check(!chain.some(item => item.id === grant.id), "A folder cannot contain itself.");
     }
     const recipients = new Set();
-    for (const item of [...chain, grant]) {
-      for (const author of item.people) recipients.add(author);
-      for (const groupId of item.groups) {
-        const group = view.groups.get(groupId);
-        check(group, "Unknown group.");
-        for (const author of group.members) recipients.add(author);
-      }
-      limit(recipients.size);
-    }
+    const exclude = exclusions(view, grant);
+    for (const item of chain) addReaders(view, recipients, item, exclude);
+    addReaders(view, recipients, grant);
     return [...recipients].sort((a, b) => a.localeCompare(b, "en"));
   }
 
@@ -138,6 +194,15 @@ const Access = (() => {
         const saved = recipients.get(grant);
         return saved ? [...saved] : effective(snapshot, grant);
       },
+      inherited(folderId) {
+        const people = new Set();
+        const groups = new Set();
+        for (const folder of ancestors(snapshot, folderId)) {
+          for (const author of folder.people) people.add(author);
+          for (const id of folder.groups) groups.add(id);
+        }
+        return { people: [...people], groups: [...groups] };
+      },
       path(folderId) {
         return route(snapshot, folderId);
       }
@@ -146,28 +211,43 @@ const Access = (() => {
 
   function validate(policy, ownerAuthor) {
     const { authors } = inspect(policy);
-    check(matches(address, ownerAuthor), "Invalid owner profile.");
+    check(matches(address, ownerAuthor), "Invalid owner signer.");
     check(!authors.has(ownerAuthor), "The owner already has access.");
     check(Object.keys(policy.pins).length === authors.size &&
       [...authors].every(author => Object.hasOwn(policy.pins, author)), "Missing or unused key pin.");
     return policy;
   }
 
+  function matchesPin(policy, user) {
+    if (!user || !Object.hasOwn(policy.pins, user.author) || policy.pins[user.author] !== user.fingerprint) return false;
+    const source = policy.directory?.[user.author];
+    return user.directory ? isName(source) && source === user.name : source === undefined;
+  }
+
   function pin(policy, contacts) {
     const { authors } = inspect(policy);
     check(Array.isArray(contacts));
     const pins = {};
+    const directory = {};
     for (const author of authors) {
       if (Object.hasOwn(policy.pins, author)) pins[author] = policy.pins[author];
+      if (policy.directory?.[author]) directory[author] = policy.directory[author];
     }
-    for (const { author, fingerprint } of contacts) {
+    for (const user of contacts) {
+      const { author, fingerprint } = user;
       if (!authors.has(author)) continue;
       check(matches(hex, fingerprint), "Invalid contact fingerprint.");
-      check(!pins[author] || pins[author] === fingerprint, "A recipient's key changed. Verify the fingerprint.");
+      check(!pins[author] || matchesPin({ pins, directory }, user), "A recipient's key changed. Verify the fingerprint.");
       pins[author] = fingerprint;
+      if (user.directory) {
+        check(isName(user.name), "Invalid xID directory pin.");
+        directory[author] = user.name;
+      }
     }
     check(Object.keys(pins).length === authors.size, "A recipient has no verified file key.");
-    return structuredClone({ ...policy, pins });
+    const result = { ...policy, pins, directory };
+    if (!Object.keys(directory).length) delete result.directory;
+    return structuredClone(result);
   }
 
   function changes(before, after) {
@@ -190,7 +270,8 @@ const Access = (() => {
 
   const people = (policy, grant) => effective(index(policy), grant);
   const path = (policy, folderId) => route(index(policy), folderId);
-  return { empty, id, validLabel, validate, resolve, people, path, changes, pin };
+  return { empty, id, isName, matchesPin, validLabel, checkFolderSize, checkFolderCounts,
+    validate, resolve, people, path, changes, pin };
 })();
 
 if (typeof module !== "undefined") module.exports = Access;

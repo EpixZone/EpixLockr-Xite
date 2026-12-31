@@ -6,12 +6,15 @@ const { createHash } = require("node:crypto");
 const { Library, KEY_ROOM } = require("../library.js");
 const Access = require("../access.js");
 const cipher = require("../vendor/crypto.js");
-const template = require("../data-default/catalog.json");
+// Exercise the original single-catalog wire format. Indexed storage has a separate suite.
+const { indexed, pages, ...template } = require("../data-default/catalog.json");
 
 const count = 2000;
 const catalogPath = "data/catalog.json";
 const { hybrid: lockr } = require("./lockrs.cjs");
-const [owner, reader] = [..."qn"].map(letter => "epix1" + letter.repeat(38));
+const owner = "epix1qyqszqgpqyqszqgpqyqszqgpqyqszqgp8c0t28";
+const reader = "epix1qgpqyqszqgpqyqszqgpqyqszqgpqyqszkufwp3";
+const extra = "epix1qvpsxqcrqvpsxqcrqvpsxqcrqvpsxqcrhvg0ts";
 const ownerSeed = cipher.newSeed(), readerSeed = cipher.newSeed();
 const pathFor = id => "data/objects/" + id + "/0.bin";
 const nameFor = id => "private-note-" + id + ".txt";
@@ -51,17 +54,32 @@ function fixture({ chunks, raw }) {
   const root = { address: lockr, files: { [catalogPath]: declaration(raw) }, files_optional: {} };
   for (const [path, data] of chunks) root.files_optional[path] = declaration(data);
   const events = [];
-  const key = cipher.publicKey(readerSeed);
+  const accounts = new Map([[owner, "owner.epix"], [reader, "alice.epix"], [extra, "bob.epix"]]);
+  const messages = [
+    { author: reader, room: KEY_ROOM, text: cipher.publicKey(readerSeed) },
+    { author: extra, room: KEY_ROOM, text: cipher.publicKey(cipher.newSeed()) }
+  ];
+  const identity = {
+    async read(cmd, address, site) {
+      assert.equal(address, lockr);
+      assert.equal(site.auth_address, owner);
+      return {
+        profiles: [...accounts].map(([author, name]) => ({
+          author, own: author === site.auth_address, display_name: name, xid: { name, status: "verified" }
+        })),
+        public_messages: messages,
+        truncated: false
+      };
+    }
+  };
   function dispatch(command, args) {
     const path = args?.inner_path ?? args?.[0];
     switch (command) {
-      case "siteInfo": return { content: { address: lockr }, privatekey: true,
-        settings: { own: true, permissions: ["LOCAL_PROFILE"] } };
-      case "userGetSettings": return {};
-      case "localProfileList": return {
-        profiles: [{ author: owner, own: true }, { author: reader, display_name: "Reader" }],
-        public_messages: [{ author: reader, room: KEY_ROOM, text: key }]
+      case "siteInfo": return {
+        content: { address: lockr }, privatekey: true, settings: { own: true, permissions: [] },
+        auth_address: owner, xid_directory: "owner.epix", cert_user_id: "owner@xid.epix"
       };
+      case "userGetSettings": return {};
       case "fileGet":
         if (path === "content.json") return JSON.stringify(root);
         assert.equal(path, catalogPath);
@@ -83,7 +101,7 @@ function fixture({ chunks, raw }) {
       default: throw new Error("Unexpected command during bulk grant: " + command);
     }
   }
-  const library = new Library((cmd, args) => Promise.resolve().then(() => dispatch(cmd, args)));
+  const library = new Library((cmd, args) => Promise.resolve().then(() => dispatch(cmd, args)), identity);
   return { library, events, root, get raw() { return raw; } };
 }
 
@@ -93,6 +111,8 @@ async function main() {
   const state = fixture(initial);
   const { library, events, root } = state;
   await library.refresh();
+  assert.equal(library.usingXid, true);
+  assert.equal(library.setting, "fileKey-" + owner);
   library.seed = ownerSeed;
   library.activeAuthor = owner;
   const policy = library.policy();
@@ -134,11 +154,8 @@ async function main() {
   }
   // A second reader would add 2,000 more hybrid key boxes. Fail before
   // processing the files or modifying the current catalog.
-  const author = "epix1" + "c".repeat(38);
-  const key = cipher.publicKey(cipher.newSeed());
-  library.contacts.push({ author, key, fingerprint: cipher.fingerprint(key) });
   const overflow = library.policy();
-  overflow.groups[0].members.push(author);
+  overflow.groups[0].members.push(extra);
   assert.throws(() => library.previewAccess(overflow), /8 MiB/);
   assert.deepEqual(events, ["fileWrite", "siteSign", "sitePublish"]);
   console.log("Verified signed catalog and reader samples in " + seconds(start) + " total.");

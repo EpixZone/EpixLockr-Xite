@@ -1,15 +1,19 @@
 {
   "title": "Epix Lockr",
   "favicon": "favicon.svg",
-  "description": "Clone this xite to create your own Lockr. Store files, share them publicly or with selected readers, and moderate comments.",
+  "description": "Create and manage your personal Lockrs. Store files, share them publicly or with selected readers, and moderate comments.",
+  "lockr_manager": true,
+  "lockr_directory": "epix1uv5xhyxsf3d353nxcve53r6928pp9e3qtj3jm50l27fsg6949yys0mld67",
   "cloneable": true,
   "postmessage_nonce_security": true,
   "autodownloadoptional_default": false,
+  "prerequisites": [{"address": "epix1xauthduuyn63k6kj54jzgp4l8nnjlhrsyaku8c", "title": "xID", "required": true}],
+  "shared_assets": ["pdf-viewer.js", "vendor/pdf.js", "vendor/pdf-worker.js"],
   "includes": {
     "data/users/content.json": { "signers_required": 1 }
   },
   "ignore": "^(data/users/.*|tests/.*|scripts/.*|docs/.*|src/.*|node_modules/.*|dist/.*|package.*\\.json|README\\.md)$",
-  "optional": "^data/objects/(version\\.bin|[0-9a-f]{32}/[0-9]+\\.bin)$",
+  "optional": "^data/(objects/(version\\.bin|[0-9a-f]{32}/[0-9]+\\.bin)|folders/[0-9a-f]{32}\\.json|lookup/[0-9a-f]{2}\\.json|permissions/(owner|groups|paths)\\.json)$",
   "distribution": {
     "paths": { "data/objects/": { "unit": "file-refs", "retention": "partial" } }
   },

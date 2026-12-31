@@ -1,6 +1,6 @@
 "use strict";
 
-const PdfViewer = (() => {
+globalThis.PdfViewer = (() => {
   const base = document.currentScript.src;
   const MiB = 1024 * 1024;
   const maxSide = 2048;
@@ -42,7 +42,9 @@ const PdfViewer = (() => {
     return merged;
   }
 
-  async function open(container, reader, signal, onError) {
+  // A consuming Xite supplies its own pinned asset loader. The Lockr itself
+  // can use its local signed vendor files directly.
+  async function open(container, reader, signal, onError, loadLibrary = load) {
     if (signal.aborted) return;
     let port, worker, loading, rendering, workerUrl;
     let stopped = false, ready = false;
@@ -106,7 +108,7 @@ const PdfViewer = (() => {
         throw new Error("Invalid PDF size.");
       }
       const [pdf, source] = await Promise.all([
-        load("pdf.js", "pdfjsLib"), load("pdf-worker.js", "EpixPdfWorker")
+        loadLibrary("pdf.js", "pdfjsLib"), loadLibrary("pdf-worker.js", "EpixPdfWorker")
       ]);
       if (stopped) return;
       workerUrl = URL.createObjectURL(new Blob([source], { type: "text/javascript" }));

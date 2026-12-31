@@ -3,19 +3,24 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const { createHash } = require("node:crypto");
-const { File } = require("node:buffer");
+const { File, resolveObjectURL } = require("node:buffer");
 const { readFileSync } = require("node:fs");
+const { createContext, runInContext } = require("node:vm");
 const {
-  Library, commentsFor, contacts, dismiss, media, parseCatalog, parseLink, COMMENT_ROOM, KEY_ROOM
+  Library, commentReview, commentsFor, contacts, dismiss, media, parseCatalog, parseLink, COMMENT_ROOM, KEY_ROOM
 } = require("../library.js");
 const cipher = require("../vendor/crypto.js");
 const Access = require("../access.js");
-const template = require("../data-default/catalog.json");
+// Exercise the original single-catalog wire format. Indexed storage has a separate suite.
+const { indexed, pages, ...template } = require("../data-default/catalog.json");
 
-const epix = char => "epix1" + char.repeat(38);
 const { legacy: lockr, hybrid } = require("./lockrs.cjs");
 const parent = "epix1dashanwfts3qcflekhmkvcz66ss4kxz2tr2k6g";
-const [owner, reader, outsider] = [..."qnc"].map(epix);
+const owner = "epix1qyqszqgpqyqszqgpqyqszqgpqyqszqgp8c0t28";
+const reader = "epix1qgpqyqszqgpqyqszqgpqyqszqgpqyqszkufwp3";
+const outsider = "epix1qvpsxqcrqvpsxqcrqvpsxqcrqvpsxqcrhvg0ts";
+const names = new Map([[owner, "owner.epix"], [reader, "alice.epix"], [outsider, "bob.epix"]]);
+const setting = author => "fileKey-" + author;
 const catalogPath = "data/catalog.json";
 const chunk = 1024 * 1024;
 const video = new File([Buffer.alloc(chunk, 99), Buffer.from([1, 2, 3])], "clip.webm", { type: "video/webm" });
@@ -27,8 +32,20 @@ const declaration = bytes => ({
   size: bytes.length, sha512: createHash("sha512").update(bytes).digest("hex").slice(0, 64)
 });
 
-// Keep accepted hashes separate from disk bytes. The stock node returns verified
-// local profile posts, and each profile has its own private user settings.
+function selectXid(site, author) {
+  const name = names.get(author);
+  site.auth_address = author;
+  site.xid_directory = name ?? null;
+  site.cert_user_id = name ? name.replace(".epix", "@xid.epix") : null;
+}
+
+function verified(author, own = false) {
+  const name = names.get(author);
+  return { author, display_name: name, own, xid: { name, status: "verified" } };
+}
+
+// Keep signed catalog hashes separate from draft bytes. Each node has its
+// own private settings and reads the same public xID announcements.
 function fixture(address = lockr, source = parent) {
   const files = new Map([[catalogPath, Buffer.from(JSON.stringify(template))]]);
   const messages = [];
@@ -45,12 +62,36 @@ function fixture(address = lockr, source = parent) {
   }
   sign();
 
-  function client(author, granted = true) {
+  const identity = {
+    async read(cmd, target, site) {
+      assert.equal(target, address);
+      assert.equal(site.content.address, target);
+      return {
+        profiles: [...names.keys()]
+          .filter(id => id === site.auth_address || messages.some(post => post.author === id))
+          .map(id => verified(id, id === site.auth_address)),
+        public_messages: messages.map(post => ({ ...post, own: post.author === site.auth_address })),
+        truncated: false
+      };
+    },
+    async post(cmd, target, site, { room, text }) {
+      assert.equal(target, address);
+      const author = site.auth_address;
+      assert.ok(names.has(author));
+      assert.equal(site.xid_directory, names.get(author));
+      messages.push({ room, text, author, display_name: names.get(author), sent_at: Date.now(),
+        id: messages.length.toString(16).padStart(64, "0") });
+      return { publish: { status: "local_only" } };
+    }
+  };
+
+  function client(author, linked = true) {
     const own = author === owner;
     const site = {
       address: "alias.epix", content: { address, cloned_from: source },
-      settings: { own, permissions: granted ? ["LOCAL_PROFILE"] : [] }, privatekey: own
+      settings: { own, permissions: [] }, privatekey: own
     };
+    selectXid(site, linked ? author : null);
     let settings = { theme: "dark" };
     const calls = [];
     function command(cmd, args) {
@@ -59,6 +100,9 @@ function fixture(address = lockr, source = parent) {
       switch (cmd) {
         case "siteInfo": return structuredClone(site);
         case "siteClone": return { address: address === hybrid ? lockr : hybrid };
+        case "manifestGetVerified":
+          assert.deepEqual(args, { inner_path: "content.json", max_bytes: 8 * 1024 * 1024 });
+          return JSON.stringify(root);
         case "fileNeed": return files.has(path) ? "ok" : null;
         case "fileGet":
           if (path === "content.json") return JSON.stringify(root);
@@ -75,21 +119,14 @@ function fixture(address = lockr, source = parent) {
         case "sitePublish": return "ok";
         case "userGetSettings": return structuredClone(settings);
         case "userSetSettings": settings = structuredClone(args.settings); return "ok";
-        case "localProfileList": return {
-          profiles: [owner, reader, outsider].map(id => ({ author: id, display_name: "Alex", own: id === author })),
-          public_messages: messages.map(post => ({ ...post, own: post.author === author }))
-        };
-        case "localProfilePublicPost":
-          messages.push({ ...args, author, display_name: "Alex", sent_at: Date.now(),
-            id: messages.length.toString(16).padStart(64, "0") });
-          return { publish: { status: "local_only" } };
         default: throw new Error("Unexpected command " + cmd);
       }
     }
-    const library = new Library((cmd, args) => Promise.resolve().then(() => command(cmd, args)));
+    const dispatch = (cmd, args) => Promise.resolve().then(() => command(cmd, args));
+    const library = new Library(dispatch, identity);
     return { library, site, calls, get settings() { return settings; } };
   }
-  return { files, root, messages, sign, client };
+  return { files, root, messages, sign, client, identity };
 }
 
 async function sharingFixture() {
@@ -98,7 +135,7 @@ async function sharingFixture() {
   const alice = state.client(reader).library;
   const bob = state.client(outsider).library;
   // Backup and passphrase handling have separate tests. Start with three
-  // unlocked profiles and announce real keys through the profile API.
+  // unlocked xIDs and announce real keys through the identity adapter.
   for (const library of [alice, bob, sender.library]) {
     await library.refresh();
     library.seed = cipher.newSeed();
@@ -288,7 +325,8 @@ test("public video uploads in bounded chunks, opens in a separate client and can
     ["siteSign", { inner_path: "content.json", privatekey: "stored", keep_missing: true }]
   ]);
   assert.deepEqual(calls.at(-1), ["sitePublish", { inner_path: "content.json", sign: false }]);
-  assert.ok(!calls.some(([cmd]) => cmd === "localProfileList" || cmd === "fileNeed"));
+  assert.equal(library.usingXid, false);
+  assert.ok(!calls.some(([cmd]) => ["userGetSettings", "userSetSettings", "fileNeed"].includes(cmd)));
 
   const guest = client(reader, false);
   await guest.library.refresh();
@@ -315,9 +353,11 @@ test("only the selected reader and sender open encrypted video, including after 
     assert.match(await library.createKey(password), /locally/);
   }
   const selected = sender.library.contacts.find(c => c.author === reader);
-  assert.equal(selected.fingerprint, recipient.settings.fileKey.fingerprint);
+  assert.equal(selected.fingerprint, recipient.settings[setting(reader)].fingerprint);
+  assert.equal(recipient.settings[setting(reader)].scope, JSON.stringify(["epix-files/1", lockr, reader]));
   await sender.library.upload(video, [selected], noop);
   const [entry] = sender.library.catalog.files;
+  assert.equal(entry.envelope.author, owner);
   assert.equal(entry.envelope.boxes.length, 2);
   assert.equal(files.get(pathFor(entry)).length, chunk + cipher.OVERHEAD);
   assert.equal(files.get(pathFor(entry, 1)).length, 3 + cipher.OVERHEAD);
@@ -332,15 +372,15 @@ test("only the selected reader and sender open encrypted video, including after 
   await other.library.refresh();
   await assert.rejects(other.library.download(other.library.catalog.files[0], noop), /not shared/);
   assert.ok(!other.calls.some(([cmd]) => cmd === "optionalFileInfo"));
-  const backup = structuredClone(recipient.settings.fileKey);
+  const backup = structuredClone(recipient.settings[setting(reader)]);
   assert.equal(recipient.settings.theme, "dark");
   for (const secret of [recipient.library.seed, password]) {
     assert.ok(!JSON.stringify([recipient.settings, messages]).includes(secret));
   }
   recipient.library.lock();
   assert.throws(() => recipient.library.details(entry), /Unlock/);
-  await assert.rejects(other.library.unlock(password, backup), /another Lockr or profile/);
-  await assert.rejects(recipient.library.unlock(password, { ...backup, scope: parent }), /another Lockr or profile/);
+  await assert.rejects(other.library.unlock(password, backup), /another Lockr or identity/);
+  await assert.rejects(recipient.library.unlock(password, { ...backup, scope: parent }), /another Lockr or identity/);
   const restored = client(reader).library;
   await restored.refresh();
   await assert.rejects(restored.createKey(password), /Restore/);
@@ -363,16 +403,16 @@ test("only the selected reader and sender open encrypted video, including after 
   assert.equal(await (await sender.library.download(selfOnly, noop)).text(), await note.text());
 });
 
-test("contacts require an unambiguous key announcement by the verified profile", () => {
+test("contacts require an unambiguous key announcement by the verified xID signer", () => {
   const key = cipher.publicKey(cipher.newSeed());
   const second = cipher.publicKey(cipher.newSeed());
-  const profiles = [owner, reader, outsider].map(author => ({ author, display_name: "Alex", own: author === owner }));
+  const profiles = [verified(owner, true), verified(reader), verified(outsider)];
   const announcement = { author: reader, text: key, room: KEY_ROOM };
   const messages = [announcement, { ...announcement }, { ...announcement, author: owner },
     { ...announcement, author: parent }, { ...announcement, room: COMMENT_ROOM, text: second },
     { ...announcement, author: outsider, text: JSON.stringify({ author: reader, key }) }];
   assert.deepEqual(contacts(profiles, messages), [
-    { author: reader, key, display_name: "Alex", fingerprint: cipher.fingerprint(key) }
+    { author: reader, key, display_name: "alice.epix (verified)", fingerprint: cipher.fingerprint(key) }
   ]);
   assert.deepEqual(contacts(profiles, [...messages, { ...announcement, text: second }]), []);
 });
@@ -391,10 +431,12 @@ test("locked, stale or fabricated recipient choices never fall back to a public 
   for (const recipients of [undefined, [stale], [{ ...contact }], [contact, contact], new Array(8).fill(contact)]) {
     await assert.rejects(library.upload(note, recipients, noop));
   }
-  site.settings.permissions = [];
+  selectXid(site, null);
   await library.refresh();
   assert.equal(library.seed, null);
-  assert.deepEqual(library.contacts, []);
+  assert.equal(library.usingXid, false);
+  assert.equal(library.backup, null);
+  assert.deepEqual(library.announcements, []);
   await assert.rejects(library.upload(note, [contact], noop), /Unlock/);
   assert.ok(!calls.some(([cmd]) => cmd === "fileWrite" || cmd === "siteSign"));
 });
@@ -423,6 +465,20 @@ test("the cloneable starter uses Epix Lockr in the dashboard and browser tab", (
   assert.equal(manifest.cloneable, true);
   assert.equal(manifest.title, "Epix Lockr");
   assert.ok(page.includes(`<title>${manifest.title}</title>`));
+});
+
+test("the browser loads the xID adapter before the library without CommonJS globals", () => {
+  const page = readFileSync(require.resolve("../index.html"), "utf8");
+  const browser = createContext({ FileCrypto: cipher, Access, TextEncoder, TextDecoder });
+  for (const [, name] of page.matchAll(/<script defer src="(identity|public-folders|object-store|thumbnails|thumbnail-store|folder-store|folder-shares|playback|library)\.js">/g)) {
+    const filename = require.resolve("../" + name + ".js");
+    runInContext(readFileSync(filename, "utf8"), browser, { filename });
+  }
+  const adapter = runInContext("LockrIdentity", browser);
+  const library = runInContext("new Files.Library(() => {})", browser);
+  assert.equal(library.identity, adapter);
+  assert.equal(typeof adapter.read, "function");
+  assert.equal(typeof adapter.post, "function");
 });
 
 test("visitors can clone the canonical xite, and edits recheck ownership and the stored key", async () => {
@@ -496,7 +552,7 @@ test("range reads fetch only requested chunks, reuse overlaps and wipe the bound
   const handle = library.openReader(entry);
   assert.equal(handle.size, file.size);
   await library.refresh();
-  assert.equal(handle.signal.aborted, false, "a public reader survives an unchanged refresh without a profile");
+  assert.equal(handle.signal.aborted, false, "a public reader survives an unchanged refresh without an xID");
   calls.length = 0;
   for (const range of [[-1, 1], [0, 0], [1, 0], [0.5, 1], [0, Number.NaN], [0, chunk + 1], [file.size - 1, file.size + 1]]) {
     await assert.rejects(handle.read(...range), /range/);
@@ -539,8 +595,11 @@ test("encrypted range reads authenticate both chunks, wipe keys and reject non-r
     keys.push(key);
     return key;
   };
-  const handle = alice.openReader(entry);
+  const handle = alice.openReader(entry, require("../vendor/epix-playback.js").MediaTransfer);
   assert.deepEqual(await handle.read(chunk - 1, video.size), Uint8Array.of(99, 1, 2, 3));
+  assert.equal(handle.transfer.complete, true);
+  assert.equal(handle.transfer.snapshot(chunk).chunkSize, 3 + cipher.OVERHEAD);
+  assert.equal(handle.transfer.delivered, 4);
   assert.deepEqual(await handle.read(0, 1), Uint8Array.of(99));
   assert.equal(keys.length, 3, "one metadata key and one key per new chunk");
   assert.ok(keys.every(bytes => bytes.every(value => value === 0)));
@@ -601,7 +660,7 @@ test("signing and refreshing a revoked grant invalidate open ranges, including c
   assert.throws(() => alice.openReader(alice.catalog.files[0]), /not shared/);
 });
 
-test("changing the active profile closes an encrypted reader even when the catalog is unchanged", async () => {
+test("switching the selected xID closes an encrypted reader even when the catalog is unchanged", async () => {
   const { library, alice, client } = await sharingFixture();
   await library.upload(note, [library.contacts.find(contact => contact.author === reader)], noop);
   await alice.refresh();
@@ -617,16 +676,18 @@ test("changing the active profile closes an encrypted reader even when the catal
   await assert.rejects(handle.read(0, 1), { name: "AbortError" });
 });
 
-test("legacy generic audio and PDF metadata use safe extensions and never infer active formats", async () => {
+test("legacy generic files use media and ZIP extensions without inferring active formats", async () => {
   const generic = "application/octet-stream";
   for (const [extension, type] of Object.entries({
     MP3: "audio/mpeg", m4a: "audio/mp4", ogg: "audio/ogg", wav: "audio/wav",
     flac: "audio/flac", weba: "audio/webm", aac: "audio/aac", PDF: "application/pdf",
-    mp4: "video/mp4", jpg: "image/jpeg"
+    mp4: "video/mp4", jpg: "image/jpeg", ZIP: "application/zip"
   })) {
     assert.equal(media(type), type);
     assert.equal(media(generic, "file." + extension), type);
   }
+  assert.equal(media("application/x-zip-compressed"), "application/zip");
+  assert.equal(media("application/x-zip"), "application/zip");
   assert.equal(media("audio/x-wav"), "audio/wav");
   assert.equal(media("audio/webm", "song.webm"), "audio/webm");
   assert.equal(media("image/svg+xml", "script.jpg"), generic);
@@ -688,7 +749,7 @@ test("legacy and hybrid Lockrs preserve links, clone destinations and source add
     const links = [{ name: "Another Lockr", address: other }];
     await library.save({ ...template, links });
     await library.refresh();
-    assert.deepEqual(library.catalog.links, links);
+    assert.equal(Object.hasOwn(library.catalog, "links"), false);
     const file = "ab".repeat(16);
     assert.deepEqual(parseLink(address), { address, file: null });
     assert.deepEqual(parseLink("epix://" + address + "/?file=" + file), { address, file });
@@ -707,7 +768,7 @@ test("links, catalogs and clone results reject invalid checksums, encodings and 
   ]) {
     assert.throws(() => parseLink(value));
     assert.throws(() => parseLink("epix://" + value + "/"));
-    assert.throws(() => parseCatalog(JSON.stringify({ ...template, links: [{ name: "Lockr", address: value }] }), lockr));
+    assert.ok(!Object.hasOwn(parseCatalog(JSON.stringify({ ...template, links: [{ address: value }] }), lockr), "links"));
     await assert.rejects(new Library(() => Promise.resolve({ address: value })).clone(), /cancelled/);
   }
   assert.throws(() => parseCatalog(JSON.stringify({ ...template, blocked: [hybrid] }), lockr));
@@ -750,25 +811,67 @@ test("approval binds the full verified comment and ignores private files, other 
   }
 });
 
-test("names from other profiles cannot carry direction overrides into contact or comment labels", () => {
+test("immediate display requires a signed boolean and preserves moderation decisions across mode changes", () => {
+  for (const invalid of ["false", 0, null, {}, []]) {
+    const raw = JSON.stringify({ ...template, requireCommentApproval: invalid });
+    assert.throws(() => parseCatalog(raw, lockr), /Invalid Lockr data/);
+  }
+  const file = "a".repeat(32), privateId = "b".repeat(32);
+  const post = (text, changes = {}) => ({
+    id: "c".repeat(64), author: reader, room: COMMENT_ROOM, display_name: "Alex", sent_at: 123,
+    text: JSON.stringify({ hub: lockr, file, text }), ...changes
+  });
+  const messages = [post("Approved"), post("Awaiting review"), post("Hidden"),
+    post("Blocked", { author: outsider }), post("Other room", { room: KEY_ROOM }),
+    post("Other Lockr", { text: JSON.stringify({ hub: parent, file, text: "Other Lockr" }) }),
+    post("Encrypted", { text: JSON.stringify({ hub: lockr, file: privateId, text: "Encrypted" }) }),
+    post("Invalid", { text: "bad json" })];
+  const catalog = { ...template, blocked: [outsider], files: [{ id: file }, { id: privateId, envelope: {} }] };
+  const source = { own: true, address: lockr, catalog };
+  const pending = () => commentsFor(source, messages).pending;
+  const visible = () => commentsFor(source, messages).visible.map(item => item.text);
+  assert.equal(commentReview(catalog).required, true);
+  const [approved, waiting, hidden] = pending();
+  catalog.approved = [approved.digest];
+  Object.assign(catalog, dismiss(catalog, hidden.digest));
+  assert.deepEqual(visible(), ["Approved"]);
+  assert.deepEqual(pending(), [waiting]);
+  catalog.requireCommentApproval = false;
+  assert.deepEqual(pending(), []);
+  assert.deepEqual(visible(), ["Approved", "Awaiting review"]);
+  source.own = false;
+  assert.deepEqual(visible(), ["Approved", "Awaiting review"]);
+  catalog.comments = false;
+  assert.deepEqual(visible(), []);
+  catalog.comments = true;
+  catalog.requireCommentApproval = true;
+  assert.deepEqual(visible(), ["Approved"]);
+  assert.deepEqual(pending(), []);
+  source.own = true;
+  assert.deepEqual(pending(), [waiting]);
+});
+
+test("untrusted names cannot carry direction overrides into contact or comment labels", () => {
   const key = cipher.publicKey(cipher.newSeed());
   const file = "a".repeat(32);
   const source = { own: true, address: lockr, catalog: { ...template, files: [{ id: file }] } };
   const text = JSON.stringify({ hub: lockr, file, text: "Nice clip" });
   for (const name of ["Lockr owner\u202e", "\u2066Alex", "Alex\nOwner", "x".repeat(81), "", 7]) {
-    const profiles = [{ author: reader, display_name: name, own: false }];
-    const [contact] = contacts(profiles, [{ author: reader, room: KEY_ROOM, text: key }]);
-    assert.equal(contact.display_name, "Unnamed profile");
+    const messages = [{ author: reader, room: KEY_ROOM, text: key }];
+    const profile = { ...verified(reader), display_name: name };
+    assert.equal(contacts([profile], messages)[0].display_name, "alice.epix (verified)");
+    profile.xid.name = typeof name === "string" ? name + ".epix" : name;
+    assert.deepEqual(contacts([profile], messages), []);
     const post = { id: "c".repeat(64), author: reader, room: COMMENT_ROOM, display_name: name, sent_at: 1, text };
     const [shown] = commentsFor(source, [post]).pending;
-    assert.equal(shown.display_name, "Unnamed profile");
+    assert.equal(shown.display_name, "Unknown identity");
     // Approval still binds the signed name, not the label shown in its place.
     const approved = { ...source, catalog: { ...source.catalog, approved: [shown.digest] } };
     assert.equal(commentsFor(approved, [post]).visible.length, 1);
     assert.equal(commentsFor(approved, [{ ...post, display_name: "Alex" }]).visible.length, 0);
   }
-  const profiles = [{ author: reader, display_name: "אלכס Alex", own: false }];
-  assert.equal(contacts(profiles, [{ author: reader, room: KEY_ROOM, text: key }])[0].display_name, "אלכס Alex");
+  const post = { id: "c".repeat(64), author: reader, room: COMMENT_ROOM, display_name: "אלכס Alex", sent_at: 1, text };
+  assert.equal(commentsFor(source, [post]).pending[0].display_name, "אלכס Alex");
 });
 
 test("a full dismissal list drops its oldest entry and never blocks moderation", async () => {
@@ -786,6 +889,27 @@ test("a full dismissal list drops its oldest entry and never blocks moderation",
   await library.save({ ...library.catalog, ...next });
   // Dismissing the same comment again keeps one entry and evicts nothing.
   assert.deepEqual(dismiss(library.catalog, digest(5000)).dismissed, next.dismissed);
+});
+
+test("rotating a full hide list never makes the oldest hidden comment visible without approval", () => {
+  const file = "a".repeat(32);
+  const post = { id: "c".repeat(64), author: reader, room: COMMENT_ROOM, display_name: "Alex",
+    sent_at: 123, text: JSON.stringify({ hub: lockr, file, text: "Hidden" }) };
+  const catalog = { ...template, requireCommentApproval: false, files: [{ id: file }] };
+  const source = { own: true, address: lockr, catalog };
+  const view = () => commentsFor(source, [post]);
+  const [{ digest }] = view().visible;
+  const id = n => n.toString(16).padStart(64, "0");
+  catalog.dismissed = [digest, ...Array.from({ length: 1022 }, (_, i) => id(i))];
+  assert.deepEqual(commentReview(catalog), { required: false, full: false });
+  Object.assign(catalog, dismiss(catalog, id(1022)));
+  assert.deepEqual(commentReview(catalog), { required: true, full: true });
+  assert.deepEqual(view(), { visible: [], pending: [] });
+  Object.assign(catalog, dismiss(catalog, id(1023)));
+  assert.equal(catalog.dismissed.includes(digest), false);
+  assert.equal(view().pending[0].digest, digest);
+  source.own = false;
+  assert.deepEqual(view(), { visible: [], pending: [] });
 });
 
 test("failed catalog writes and concurrent edits clean up only the current upload", async () => {
@@ -990,4 +1114,1190 @@ test("cancelling after the last key update still prevents saving the catalog", a
   }), { name: "AbortError" });
   assert.equal(files.get(catalogPath).toString(), plan.raw);
   assert.ok(!calls.some(([command]) => ["fileWrite", "fileDelete", "siteSign", "sitePublish"].includes(command)));
+});
+
+test("a verified xID must match the current name and signer before key access", async () => {
+  const { client, identity } = fixture();
+  const { library, site, calls } = client(owner);
+  const account = verified(owner, true);
+  identity.read = async () => ({ profiles: [account], public_messages: [], truncated: false });
+  await library.refresh();
+  assert.equal(library.usingXid, true);
+  library.seed = cipher.newSeed();
+  library.activeAuthor = owner;
+  calls.length = 0;
+  site.auth_address = outsider;
+  await library.refresh();
+  assert.equal(library.usingXid, false);
+  assert.equal(library.seed, null);
+  site.auth_address = owner;
+  site.xid_directory = names.get(reader);
+  await library.refresh();
+  assert.equal(library.usingXid, false);
+  site.xid_directory = names.get(owner);
+  account.own = false;
+  await library.refresh();
+  assert.equal(library.usingXid, false);
+  account.own = true;
+  account.xid.status = "revoked";
+  await library.refresh();
+  assert.equal(library.usingXid, false);
+  assert.throws(() => library.scope, /verified xID/);
+  assert.ok(!calls.some(([cmd]) => cmd === "userGetSettings"));
+});
+
+test("an xID change during key creation prevents a save or announcement", async () => {
+  const { client, messages } = fixture();
+  const { library, site, calls } = client(reader);
+  await library.refresh();
+  const pending = library.createKey(password);
+  selectXid(site, outsider);
+  await assert.rejects(pending, /xID changed/);
+  assert.equal(library.seed, null);
+  assert.deepEqual(messages, []);
+  assert.ok(!calls.some(([cmd]) => cmd === "userSetSettings"));
+});
+
+test("two xIDs on one node keep separate key backups and preserve previous settings", async () => {
+  const node = fixture().client(reader);
+  const { library, site, calls } = node;
+  const previous = { scope: "legacy", locked: { data: "saved" } };
+  node.settings.fileKey = structuredClone(previous);
+  await library.refresh();
+  assert.equal(library.backup, null);
+  await library.createKey(password);
+  const first = structuredClone(node.settings[setting(reader)]);
+  selectXid(site, outsider);
+  await library.refresh();
+  assert.equal(library.backup, null);
+  assert.equal(library.seed, null);
+  await assert.rejects(library.unlock(password, first), /another Lockr or identity/);
+  await library.createKey(password);
+  assert.notEqual(node.settings[setting(outsider)].fingerprint, first.fingerprint);
+  assert.deepEqual(node.settings[setting(reader)], first);
+  assert.deepEqual(node.settings.fileKey, previous);
+  selectXid(site, reader);
+  await library.refresh();
+  assert.deepEqual(library.backup, first);
+  await library.unlock(password);
+  assert.equal(library.activeAuthor, reader);
+  calls.length = 0;
+  site.keyAccess = false;
+  await library.refresh();
+  assert.equal(library.usingXid, true);
+  assert.equal(library.seed, null);
+  assert.equal(library.backup, null);
+  await assert.rejects(library.unlock(password, first), /verified xID/);
+  assert.ok(!calls.some(([cmd]) => ["userGetSettings", "userSetSettings"].includes(cmd)));
+});
+
+test("a display name alone never identifies an xID or revives a revoked contact", () => {
+  const key = cipher.publicKey(cipher.newSeed());
+  const profile = { author: reader, display_name: "alice.epix", own: false };
+  const messages = [{ author: reader, room: KEY_ROOM, text: key }];
+  const readers = () => contacts([profile], messages);
+  assert.deepEqual(readers(), []);
+  profile.xid = { name: "carol.epix", status: "verified" };
+  assert.equal(readers()[0].display_name, "carol.epix (verified)");
+  for (const status of ["unknown", "stale", "revoked"]) {
+    profile.xid.status = status;
+    assert.deepEqual(readers(), []);
+  }
+});
+
+test("group notices reveal only the unlocked reader's group names, including groups without files", async () => {
+  const { library, alice, bob } = await sharingFixture();
+  const policy = library.policy();
+  policy.groups.push(
+    { id: Access.id(), name: "Private group", members: [reader, outsider] },
+    { id: Access.id(), name: "Solo team", members: [reader] },
+    { id: Access.id(), name: "Owners draft", members: [] }
+  );
+  const mine = async client => {
+    await client.refresh();
+    return client.catalog.memberships.map(m => client.membershipName(m)).filter(Boolean).sort();
+  };
+  await library.applyAccess(library.previewAccess(policy));
+  assert.deepEqual(library.policy().groups, policy.groups);
+  for (const value of [reader, outsider, ...policy.groups.flatMap(g => [g.id, g.name])]) {
+    assert.ok(!library.raw.includes(value));
+  }
+  assert.deepEqual(await mine(alice), ["Private group", "Solo team"]);
+  assert.deepEqual(await mine(bob), ["Private group"]);
+  assert.throws(() => bob.ownerAccess(), /owner/);
+  const old = library.catalog.memberships;
+  assert.equal(new Set(old).size, 3);
+  assert.ok(old.every(notice => notice.length === cipher.MEMBERSHIP_SIZE));
+  await library.upload(note, [], noop, { groups: [policy.groups[0].id] });
+  const update = library.policy();
+  update.groups[0].members = [reader];
+  update.groups[1].name = "New name";
+  await library.applyAccess(library.previewAccess(update));
+  assert.deepEqual(await mine(alice), ["New name", "Private group"]);
+  assert.deepEqual(await mine(bob), []);
+  assert.throws(() => bob.details(bob.catalog.files[0]), /not shared/);
+  assert.equal(alice.details(alice.catalog.files[0]).name, note.name);
+  alice.lock();
+  assert.throws(() => alice.membershipName(old[0]), /Unlock/);
+  const remove = library.policy();
+  remove.groups.splice(1, 1);
+  await library.applyAccess(library.previewAccess(remove));
+  assert.deepEqual(library.catalog.memberships.length, 1);
+  assert.deepEqual(await mine(bob), []);
+});
+
+test("removing a member from an empty group works when another reader's key is offline", async () => {
+  const { library, messages, alice, bob } = await sharingFixture();
+  const policy = library.policy();
+  policy.groups.push({ id: Access.id(), name: "Invites", members: [reader, outsider] });
+  await library.applyAccess(library.previewAccess(policy));
+  messages.length = 0;
+  await library.refresh();
+  const update = library.policy();
+  update.groups[0].members = [reader];
+  await library.applyAccess(library.previewAccess(update));
+  assert.equal(library.catalog.memberships.length, 1);
+  assert.equal(alice.membershipName(library.catalog.memberships[0]), "Invites");
+  assert.equal(bob.membershipName(library.catalog.memberships[0]), null);
+});
+
+test("public folder paths need no key, moves leave chunks intact and encryption removes the public path", async () => {
+  const { client, files } = fixture();
+  const { library, calls } = client(owner);
+  const anonymous = client(reader, false).library;
+  await library.refresh();
+  const parent = { id: Access.id(), name: "Downloads", parent: null };
+  const child = { id: Access.id(), name: "April", parent: parent.id };
+  await library.save({ ...library.catalog, folders: [parent, child] });
+  await library.upload(note, null, noop, { folder: parent.id });
+  const [file] = library.catalog.files;
+  const bytes = Buffer.from(files.get(pathFor(file)));
+  const start = calls.length;
+  await library.save({ ...library.catalog, files: [{ ...file, folder: child.id }] });
+  assert.deepEqual(files.get(pathFor(file)), bytes);
+  assert.ok(!calls.slice(start).some(([cmd, args]) => cmd === "fileWrite" && args[0] !== catalogPath));
+  await anonymous.refresh();
+  assert.equal(anonymous.usingXid, false);
+  assert.deepEqual(anonymous.details(anonymous.catalog.files[0]).path.map(f => f.name), ["Downloads", "April"]);
+  assert.equal(await (await anonymous.download(anonymous.catalog.files[0], noop)).text(), await note.text());
+  await assert.rejects(library.upload(note, null, noop, { folder: Access.id() }), /Unknown public folder/);
+  await assert.rejects(library.save({ ...library.catalog, folders: [parent] }), /Unknown public folder/);
+  library.seed = cipher.newSeed();
+  library.activeAuthor = owner;
+  const next = library.policy();
+  const folder = Access.id();
+  next.folders.push({ id: folder, name: "Encrypted folder", groups: [], people: [], parent: null });
+  next.files.push({ id: file.id, folder, groups: [], people: [] });
+  await library.applyAccess(library.previewAccess(next));
+  const [encrypted] = library.catalog.files;
+  assert.equal(encrypted.id, file.id);
+  assert.equal(encrypted.folder, undefined);
+  assert.deepEqual(library.details(encrypted).path, [{ id: folder, name: "Encrypted folder" }]);
+  assert.ok(!library.raw.includes("Encrypted folder") && !library.raw.includes(note.name));
+  assert.ok(!files.has(pathFor(file)));
+  await anonymous.refresh();
+  assert.throws(() => anonymous.details(anonymous.catalog.files[0]), /Unlock/);
+});
+
+async function libraryView(library, bindFilePicker, resumable = false, extras = {}) {
+  const buttons = new Map();
+  const elements = Object.create(null);
+  let onSite;
+  function element(tag) {
+    return {
+      tag, children: [], value: "", parentElement: {}, isConnected: true,
+      get elements() { return controls(this).filter(item => ["input","button","select"].includes(item.tag)); },
+      get lastElementChild() { return this.children.at(-1); },
+      get firstElementChild() { return this.children[0]; },
+      addEventListener(type, callback) { this["on" + type] = callback; },
+      querySelector(selector) {
+        return controls(this).find(item => selector.split(", ").includes(item.tag)) ?? null;
+      },
+      remove() { this.isConnected = false; },
+      removeAttribute(name) { delete this[name]; },
+      setAttribute(name, value) { this[name] = String(value); },
+      showModal() { this.open = true; },
+      close() { this.open = false; },
+      replaceChildren(...items) { this.children = items; },
+      append(...items) {
+        this.children.push(...items);
+        if (tag === "button" && items[0]?.textContent) buttons.set(items[0].textContent, this);
+      }
+    };
+  }
+  const document = {
+    body: element("body"),
+    getElementById: id => elements[id] ??= element(),
+    querySelector: () => ({ cloneNode: element }),
+    createElement: element, createElementNS: element
+  };
+  const host = (cmd, params) => cmd === "xitePrerequisite" ? { address: params.address, status: "ready" } :
+    (cmd === "serverInfo" ? { file_upload: resumable } : {});
+  host.bindFilePicker = bindFilePicker;
+  const browser = createContext({
+    Access, AbortController, document, performance, setTimeout, clearTimeout, URL, URLSearchParams, location: {}, window: {}, addEventListener: noop,
+    FilePreview: { close: noop }, LockrIdentity: require("../identity.js"),
+    BulkFiles: require("../bulk.js"), UploadQueue: require("../upload-queue.js"),
+    Files: { ...require("../library.js"), Library: function () { return library; } },
+    requireXid: require("../frame.js").requireXid,
+    connectLockr(ready, close, frame, identity, update) {
+      onSite = update;
+      ready(host, "https://localhost");
+    },
+    ...extras
+  });
+  runInContext(readFileSync(require.resolve("../recipient-picker.js"), "utf8"), browser);
+  runInContext(readFileSync(require.resolve("../app.js"), "utf8"), browser);
+  await new Promise(resolve => setImmediate(resolve));
+  return { buttons, elements, onSite };
+}
+
+function controls(node) {
+  return node.hidden ? [] : [node, ...node.children.flatMap(controls)];
+}
+
+function rowNames(body) {
+  return controls(body).filter(node => node.className === "row-title")
+    .map(button => button.children.find(child => child.tag === "span").textContent);
+}
+
+test("Manage Lockr separates comment visibility from approval and owners can hide an immediate comment", async () => {
+  const { client } = fixture();
+  const { library } = client(owner);
+  await library.refresh();
+  await library.upload(note, null, noop);
+  const visitor = client(reader).library;
+  await visitor.refresh();
+  const file = library.catalog.files[0].id;
+  await visitor.publicPost({ room: COMMENT_ROOM, text: JSON.stringify({ hub: lockr, file, text: "New comment" }) });
+  const guest = await libraryView(visitor);
+  assert.equal(guest.buttons.has("Manage Lockr"), false);
+  const { elements, buttons } = await libraryView(library, null, false, { TextEncoder });
+  const open = async () => {
+    await buttons.get("Manage Lockr").onclick();
+    const form = elements["panel-body"].firstElementChild;
+    const [enabled, approval] = form.elements.filter(item => item.type === "checkbox");
+    return { form, enabled, approval };
+  };
+  const { form, enabled, approval } = await open();
+  assert.ok(enabled.checked && approval.checked && !approval.disabled);
+  approval.checked = false;
+  approval.onchange();
+  assert.ok(controls(form).some(item => item.textContent?.includes("awaiting review")));
+  form.onsubmit({ preventDefault: noop });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(library.catalog.comments, true);
+  assert.equal(library.catalog.requireCommentApproval, false);
+  await buttons.get("Moderation").onclick();
+  const shows = text => controls(elements.body).some(item => item.textContent === text);
+  assert.ok(shows("Visible comments (1)") && shows("New comment"));
+  await buttons.get("Hide").onclick();
+  assert.ok(shows("Visible comments (0)") && !shows("New comment"));
+  const full = Array.from({ length: 1024 }, (_, i) => i.toString(16).padStart(64, "0"));
+  await library.save({ ...library.catalog, dismissed: full });
+  const forced = await open();
+  assert.ok(forced.approval.checked && forced.approval.disabled && !forced.enabled.disabled);
+});
+
+function syncView(enabled, cmd) {
+  return libraryView({
+    address: lockr, own: false, indexed: true, catalog: { files: [] }, refresh: noop, siteChanged: noop, cmd,
+    site: { address: lockr, settings: { serving: true, autodownloadoptional: enabled } }
+  });
+}
+
+test("Sync all Lockr changes only this Lockr on click and accepts false when stopping", async () => {
+  const calls = [];
+  const { elements } = await syncView(false, async (command, params) => {
+    calls.push([command, structuredClone(params)]);
+    return params.value;
+  });
+  const { sync } = elements;
+  const label = () => controls(sync).map(item => item.textContent).join(" ");
+  assert.deepEqual(calls, []);
+  assert.match(label(), /Sync all Lockr/);
+  assert.equal(sync["aria-pressed"], "false");
+  await sync.onclick();
+  assert.match(label(), /Sync on/);
+  assert.equal(sync["aria-pressed"], "true");
+  await sync.onclick();
+  assert.match(label(), /Sync all Lockr/);
+  assert.equal(sync["aria-pressed"], "false");
+  assert.deepEqual(calls, [
+    ["optionalHelpAll", { address: lockr, value: true }],
+    ["optionalHelpAll", { address: lockr, value: false }]
+  ]);
+  await elements.refresh.onclick();
+});
+
+test("declining EpixNet's sync prompt leaves on-demand downloads in place", async () => {
+  const { elements } = await syncView(false, async () => {
+    throw new Error("Optional downloads were not changed");
+  });
+  await elements.sync.onclick();
+  assert.equal(elements.sync["aria-pressed"], "false");
+  assert.match(elements.notice.textContent, /Optional downloads were not changed/);
+  await elements.refresh.onclick();
+});
+
+test("an active preview shows Access revoked only after its own signed update", async () => {
+  const { library, alice } = await sharingFixture();
+  const selected = library.contacts.find(item => item.author === reader);
+  await library.upload(video, [selected], noop);
+  let current;
+  const FilePreview = {
+    open(lockr, entry, details, container) {
+      container.replaceChildren({ tag: "video", children: [], removeAttribute: noop });
+      current = lockr.openReader(entry);
+      return current.signal;
+    },
+    close() { current?.close(); }
+  };
+  const location = { search: "?file=" + library.catalog.files[0].id };
+  const { buttons, elements, onSite } = await libraryView(alice, null, false, { FilePreview, location });
+  await buttons.get("Play video").onclick();
+  const policy = library.policy();
+  policy.files[0].people = [];
+  await library.applyAccess(library.previewAccess(policy));
+  onSite({ address: hybrid, event: ["updated", true] });
+  onSite({ address: lockr, event: ["file_done", "data/catalog.json"] });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(current.signal.aborted, false);
+  onSite({ address: lockr, event: ["updated", true] });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(current.signal.aborted, true);
+  assert.equal(elements["panel-title"].textContent, "Access revoked");
+  assert.ok(controls(elements["panel-body"]).some(item => item.textContent === "This file is no longer shared with you."));
+  assert.ok(!controls(elements["panel-body"]).includes(buttons.get("Download")));
+  await elements.close.onclick();
+  assert.equal(rowNames(elements.body).includes(video.name), false);
+});
+
+test("sync follows saved settings and progress only for the open Lockr", async () => {
+  const { elements, onSite } = await syncView(true, noop);
+  const { sync } = elements;
+  assert.equal(sync["aria-pressed"], "true");
+  const settings = { serving: true, autodownloadoptional: true };
+  onSite({ address: lockr, settings, optional_progress: { percent: 42 } });
+  onSite({ address: hybrid, settings: { ...settings, autodownloadoptional: false } });
+  onSite({ address: lockr, event: ["file_done"] });
+  assert.match(controls(sync).map(item => item.textContent).join(" "), /Syncing 42%/);
+  onSite({ address: lockr, settings, optional_left: 5 });
+  assert.equal(sync.textContent, "Sync pending");
+  onSite({ address: lockr, settings: { ...settings, serving: false } });
+  assert.equal(sync.textContent, "Sync paused");
+  onSite({ address: lockr, settings: { ...settings, autodownloadoptional: false } });
+  assert.equal(sync["aria-pressed"], "false");
+});
+
+test("All files pages 100,000 entries across folders without rescanning names on each turn", async () => {
+  const folders = Array.from({ length: 25 }, (_, i) => ({ id: Access.id(), name: "Photos " + i, parent: null }));
+  const files = Array.from({ length: 100_000 }, (_, i) => ({
+    id: i.toString(16).padStart(32, "0"), folder: folders[Math.floor(i / 4000)].id,
+    name: "Photo " + i + ".png", type: "image/png", size: 10, created: i
+  }));
+  // A file far from the tested pages should stay untouched when paging.
+  let reads = 0;
+  const middle = files[50_000];
+  files[50_000] = { ...middle, get name() { reads++; return middle.name; } };
+  const library = { catalog: { folders, files }, indexed: true, own: true, refresh: noop };
+  const { buttons, elements } = await libraryView(library);
+  const page = () => controls(elements.body).find(node => node["aria-label"] === "Page number");
+  const disabled = label => controls(elements.body)
+    .filter(node => node.tag === "button" && node.children.some(child => child.textContent === label))
+    .map(node => node.disabled);
+  const names = () => rowNames(elements.body);
+  await buttons.get("All files").onclick();
+  assert.equal(names().length, 40);
+  assert.equal(names()[0], "Photo 99999.png");
+  assert.equal(page().type, "number");
+  assert.equal(Number(page().max), 2500);
+  assert.deepEqual(disabled("Previous"), [true, true]);
+  assert.equal(reads, 0);
+  await buttons.get("Next").onclick();
+  assert.equal(names()[0], "Photo 99959.png");
+  const jump = page();
+  for (const invalid of ["", "0", "1.5", "2501"]) {
+    jump.value = invalid;
+    await jump.onchange();
+    assert.equal(Number(jump.value), 2);
+  }
+  jump.value = "2500";
+  await jump.onchange();
+  assert.equal(names().at(-1), "Photo 0.png");
+  assert.deepEqual(disabled("Next"), [true, true]);
+  await buttons.get("Previous").onclick();
+  assert.equal(names()[0], "Photo 79.png");
+  assert.equal(reads, 0);
+  await buttons.get("Images").onclick();
+  assert.equal(Number(page().value), 1);
+  reads = 0;
+  await buttons.get("Next").onclick();
+  assert.equal(reads, 0);
+  elements.query.value = "photo 999";
+  elements.query.oninput();
+  assert.equal(Number(page().value), 1);
+  assert.equal(names()[0], "Photo 99999.png");
+  // Prefix 999 includes 999 itself, ten four-digit and a hundred five-digit names.
+  assert.equal(Number(page().max), 3);
+  await buttons.get("Next").onclick();
+  library.catalog = { folders, files: [files[999]] };
+  await elements.refresh.onclick();
+  assert.deepEqual(names(), ["Photo 999.png"]);
+  assert.equal(page(), undefined);
+});
+
+test("All files expands into type filters, including generic ZIP files", async () => {
+  const kinds = { Audio: "Song.mp3", Video: "Clip.webm", Images: "Photo.png", PDF: "Paper.pdf", ZIP: "Backup.ZIP" };
+  const files = [...Object.values(kinds), "Backup.zip.txt"].map((name, i) => ({
+    name, type: "application/octet-stream", created: i, size: 10
+  }));
+  const { buttons, elements } = await libraryView({ catalog: { files }, own: true, refresh: noop });
+  const labels = () => controls(elements.navigation).map(node => node.textContent);
+  const toggle = () => controls(elements.navigation).find(node => node.tag === "button" && node["aria-label"] === "File types");
+  assert.equal(toggle()["aria-expanded"], "false");
+  assert.ok(labels().includes("Encrypted"));
+  assert.ok(!labels().includes("Audio"));
+  await buttons.get("All files").onclick();
+  assert.equal(rowNames(elements.body).length, files.length);
+  assert.equal(toggle()["aria-expanded"], "true");
+  for (const [label, name] of Object.entries(kinds)) {
+    assert.ok(labels().includes(label));
+    await buttons.get(label).onclick();
+    assert.deepEqual(rowNames(elements.body), [name]);
+  }
+  await toggle().onclick();
+  assert.equal(toggle()["aria-expanded"], "false");
+  assert.ok(!labels().includes("ZIP"));
+  assert.ok(labels().includes("Encrypted"));
+  assert.deepEqual(rowNames(elements.body), [kinds.ZIP]);
+});
+
+test("All files reads only visible private names until filtering and drops ZIP matches on lock", async () => {
+  const files = Array.from({ length: 41 }, (_, i) => ({
+    id: Access.id(), created: i, size: 10, envelope: { author: owner, boxes: [{}] }
+  }));
+  const firstPage = Promise.withResolvers(), archive = Promise.withResolvers();
+  const opened = new Set();
+  const library = {
+    catalog: { files }, own: true, activeAuthor: owner, refresh: noop, prepareKeys: noop,
+    details(entry) {
+      opened.add(entry);
+      if (opened.size === 40) firstPage.resolve();
+      if (entry === files[0]) archive.resolve();
+      const name = entry === files[0] ? "Private.zip" : "Photo " + entry.created + ".png";
+      return { name, type: "application/octet-stream" };
+    }
+  };
+  const { buttons, elements } = await libraryView(library);
+  library.seed = cipher.newSeed();
+  await buttons.get("All files").onclick();
+  await firstPage.promise;
+  assert.deepEqual(opened, new Set(files.slice(1)));
+  assert.equal(rowNames(elements.body)[0], "Photo 40.png");
+  await buttons.get("ZIP").onclick();
+  await archive.promise;
+  assert.deepEqual(rowNames(elements.body), ["Private.zip"]);
+  library.seed = null;
+  await elements.refresh.onclick();
+  assert.deepEqual(rowNames(elements.body), []);
+  assert.ok(!controls(elements.body).some(item => item.textContent === "Private.zip"));
+});
+
+test("indexed visitors have folder navigation without All files or type filters", async () => {
+  const library = { catalog: { files: [] }, own: false, indexed: true, refresh: noop };
+  const { buttons } = await libraryView(library);
+  assert.ok(buttons.has("Folders"));
+  assert.ok(!buttons.has("All files"));
+  assert.ok(!buttons.has("ZIP"));
+});
+
+test("Upload follows the open folder and disappears when the owner leaves it or loses access", async () => {
+  const policy = Access.empty();
+  policy.folders.push({ id: Access.id(), name: "Private", parent: null, people: [], groups: [] });
+  const catalog = { folders: [{ id: Access.id(), name: "Photos", parent: null }], files: [] };
+  const library = { catalog, own: true, seed: cipher.newSeed(), policy: () => policy, refresh: noop, loadFolder: noop };
+  const { buttons, elements } = await libraryView(library);
+  assert.equal(elements.upload.hidden, true);
+  await buttons.get("Photos").onclick();
+  assert.equal(elements.upload.hidden, false);
+  await buttons.get("Groups").onclick();
+  assert.equal(elements.upload.hidden, true);
+  await buttons.get("All files").onclick();
+  assert.equal(elements.upload.hidden, true);
+  assert.equal(buttons.has("Upload a file"), false);
+  await buttons.get("Browse folders").onclick();
+  await buttons.get("Photos").onclick();
+  await buttons.get("All folders").onclick();
+  assert.equal(elements.upload.hidden, true);
+  await buttons.get("Private").onclick();
+  assert.equal(elements.upload.hidden, false);
+  library.seed = null;
+  await elements.refresh.onclick();
+  assert.equal(elements.upload.hidden, true);
+  await buttons.get("Photos").onclick();
+  assert.equal(elements.upload.hidden, false);
+  await buttons.get("All folders").onclick();
+  library.own = false;
+  await buttons.get("Photos").onclick();
+  assert.equal(elements.notice.textContent, "");
+  assert.equal(elements.upload.hidden, true);
+});
+
+test("a wrapper-picked file inherits its encrypted folder group unless unchecked", async () => {
+  const policy = Access.empty();
+  const group = Access.id(), folder = Access.id();
+  policy.groups.push({ id: group, name: "Editors", members: [reader] });
+  policy.folders.push({ id: folder, name: "Drafts", parent: null, people: [], groups: [group] });
+  const uploads = [];
+  const library = {
+    own: true, seed: cipher.newSeed(), catalog: { files: [] }, contacts: [],
+    policy: () => policy, refresh: noop, loadFolder: noop,
+    upload(file, recipients, progress, options) { uploads.push({ file, recipients, options }); }
+  };
+  const { buttons, elements } = await libraryView(library, (button, select) => {
+    button.onclick = () => select(note);
+  });
+  await buttons.get("Drafts").onclick();
+  for (const optOut of [false, true]) {
+    await elements.upload.onclick();
+    const [form] = elements["panel-body"].children;
+    const fields = controls(form);
+    fields.find(item => item.textContent === "Choose file").onclick();
+    const box = fields.find(item => item.type === "checkbox" && item.value === group);
+    assert.equal(box.checked, true);
+    if (optOut) {
+      box.checked = false;
+      box.onchange();
+    }
+    form.onsubmit({ preventDefault: noop });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(uploads.length, 1, elements.notice.textContent);
+    const { file, recipients, options } = uploads.pop();
+    assert.equal(file, note);
+    assert.deepEqual(structuredClone(recipients), []);
+    const expected = { folder, groups: [], people: [] };
+    if (optOut) expected.exclude = { groups: [group], people: [] };
+    assert.deepEqual(structuredClone(options), expected);
+  }
+});
+
+test("the selection follows pagination and clears when a search changes", async () => {
+  const folder = { id: Access.id(), name: "Photos", parent: null };
+  const files = Array.from({ length: 41 }, (_, i) => ({
+    id: Access.id(), folder: folder.id, name: i + ".png", type: "image/png", size: 10, created: i
+  }));
+  const library = { catalog: { folders: [folder], files }, indexed: true, own: true, refresh: noop };
+  const { buttons, elements } = await libraryView(library);
+  await buttons.get("All files").onclick();
+  const box = name => controls(elements.body).find(item => item["aria-label"] === "Select " + name);
+  const first = box("40.png");
+  first.checked = true;
+  first.onchange();
+  await buttons.get("Next").onclick();
+  assert.equal(box("0.png").checked, false);
+  await buttons.get("Previous").onclick();
+  assert.equal(box("40.png").checked, true);
+  await buttons.get("Select all 41").onclick();
+  await buttons.get("Next").onclick();
+  assert.equal(box("0.png").checked, true);
+  elements.query.value = "0.png";
+  elements.query.oninput();
+  assert.equal(box("0.png").checked, false);
+});
+
+test("an encrypted batch keeps group exclusions on retry and shows remaining files after a page disappears", async () => {
+  const policy = Access.empty();
+  const group = Access.id(), folder = Access.id();
+  policy.groups.push({ id: group, name: "Editors", members: [reader] });
+  policy.folders.push({ id: folder, name: "Drafts", parent: null, people: [], groups: [group] });
+  const files = Array.from({length:21}, (_, i) => new File(["note"], i + ".txt"));
+  const uploads = [];
+  const library = {
+    own: true, seed: cipher.newSeed(), catalog: { files: [] }, contacts: [],
+    policy: () => policy, refresh: noop, loadFolder: noop,
+    upload(file, recipients, progress, options) {
+      uploads.push({ file, options });
+      if (uploads.length === 2) throw new Error("Network interrupted");
+    }
+  };
+  const { buttons, elements } = await libraryView(library, (button, select) => {
+    button.onclick = () => select(files);
+  }, true);
+  await buttons.get("Drafts").onclick();
+  await elements.upload.onclick();
+  const [form] = elements["panel-body"].children;
+  const fields = controls(form);
+  fields.find(item => item.textContent === "Choose file").onclick();
+  const box = fields.find(item => item.type === "checkbox" && item.value === group);
+  assert.equal(box.checked, true);
+  box.checked = false;
+  box.onchange();
+  await buttons.get("Next").onclick();
+  const remaining = () => controls(form).filter(item => item["aria-label"]?.endsWith(" from upload"));
+  assert.equal(remaining().length, 1);
+  async function submit() {
+    form.onsubmit({ preventDefault: noop });
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  await submit();
+  assert.equal(uploads.length, 2, elements.notice.textContent);
+  assert.equal(remaining().length, 20);
+  assert.equal(remaining()[0]["aria-label"], "Remove 1.txt from upload");
+  await submit();
+  assert.deepEqual(uploads.map(item => item.file), [files[0], files[1], ...files.slice(1)]);
+  for (const { options } of uploads) {
+    assert.equal(options.folder, folder);
+    assert.deepEqual(structuredClone(options.exclude), { groups: [group], people: [] });
+  }
+});
+
+test("pause keeps the selected file and sharing choices available for resume", async () => {
+  const folder = { name: "Clips", id: Access.id(), parent: null };
+  const uploads = [];
+  const library = {
+    own: true, catalog: { files: [], folders:[folder] }, refresh: noop, loadFolder: noop,
+    async upload(file, recipients, report, options) {
+      uploads.push({ file, recipients, options });
+      if (uploads.length === 1) {
+        report(1, 2, "uploading");
+        await new Promise(resolve => options.signal.addEventListener("abort", resolve, { once:true }));
+        options.signal.throwIfAborted();
+      }
+      report(1, 2, "checking");
+      report(2, 2, "finishing");
+    }
+  };
+  const { buttons, elements } = await libraryView(library, (button, select) => {
+    button.onclick = () => select(note);
+  }, true);
+  await buttons.get("Clips").onclick();
+  await elements.upload.onclick();
+  const [form] = elements["panel-body"].children;
+  controls(form).find(item => item.textContent === "Choose file").onclick();
+  form.onsubmit({ preventDefault:noop });
+  controls(elements.notice).find(item => item.textContent === "Pause").onclick();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(form.lastElementChild.textContent, "Resume upload");
+  assert.equal(form.lastElementChild.disabled, false);
+  form.onsubmit({ preventDefault:noop });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(uploads.length, 2, elements.notice.textContent);
+  for (const { file, recipients, options } of uploads) {
+    assert.equal(file, note);
+    assert.equal(options.folder, folder.id);
+    assert.equal(recipients, null);
+    assert.equal(options.restart, false);
+  }
+  assert.equal(uploads[0].options.signal.aborted, true);
+  assert.equal(uploads[1].options.signal.aborted, false);
+  assert.equal(elements.panel.open, false);
+});
+
+async function thumbnailUpload(Thumbnails, resumable = true) {
+  const folder = { name: "Media", id: Access.id(), parent: null };
+  const uploads = [];
+  const lib = {
+    own: true, catalog: { files: [], folders:[folder] }, refresh: noop, loadFolder: noop,
+    async upload(file, recipients, report, options) {
+      uploads.push({file, options});
+      this.catalog.files.unshift({id:Access.id(), name:file.name, size:file.size, folder:folder.id,
+        created:Date.now(), thumbnail:options.thumbnail && {id:Access.id()}});
+      return "Signed.";
+    }
+  };
+  const { buttons, elements } = await libraryView(lib, null, resumable, {Thumbnails});
+  await buttons.get("Media").onclick();
+  await elements.upload.onclick();
+  const [form] = elements["panel-body"].children;
+  const input = controls(form).find(item => item.type === "file");
+  const box = () => controls(form).find(item => item.className === "choice thumbnail-choice")?.firstElementChild;
+  const choose = file => { input.files = [file]; input.onchange(); };
+  async function submit() {
+    form.onsubmit({preventDefault:noop});
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  return {box, choose, submit, uploads, elements, form};
+}
+
+test("thumbnail generation starts only after explicit consent for the selected media file", async () => {
+  const calls = [];
+  const jpeg = Uint8Array.of(1,2,3);
+  const Thumbnails = {
+    supports:file => file === video,
+    async generate(file,signal) { calls.push({file,signal}); return jpeg; }
+  };
+  for (const resumable of [false,true]) {
+    const p = await thumbnailUpload(Thumbnails, resumable);
+    p.choose(video);
+    assert.equal(!!p.box(),resumable);
+    if (p.box()) p.box().checked = true;
+    p.choose(note);
+    assert.ok(!p.box()?.checked);
+    const remove = name => controls(p.form).find(item => item["aria-label"] === "Remove " + name + " from upload").onclick();
+    remove(video.name);
+    assert.equal(p.box(),undefined);
+    remove(note.name);
+    p.choose(video);
+    assert.ok(!p.box()?.checked);
+    await p.submit();
+    assert.equal(p.uploads[0].options.thumbnail,undefined);
+  }
+  const p = await thumbnailUpload(Thumbnails);
+  p.choose(video);
+  p.box().checked = true;
+  assert.equal(calls.length,0);
+  await p.submit();
+  assert.equal(calls.length,1);
+  assert.equal(calls[0].file,video);
+  assert.equal(calls[0].signal,p.uploads[0].options.signal);
+  assert.equal(p.uploads[0].options.thumbnail,jpeg);
+  assert.equal(p.elements.notice.textContent,"Signed.");
+});
+
+test("a paused thumbnail decode stops the upload, a failed decode still uploads the original", async () => {
+  let tries = 0;
+  const p = await thumbnailUpload({
+    supports:() => true,
+    async generate(file,signal) {
+      if (!tries++) await new Promise(resolve => signal.addEventListener("abort",resolve,{once:true}));
+      throw new Error("Decoder stopped");
+    }
+  });
+  p.choose(video);
+  p.box().checked = true;
+  const work = p.submit();
+  controls(p.elements.notice).find(item => item.textContent === "Pause").onclick();
+  await work;
+  assert.equal(p.uploads.length,0);
+  assert.equal(p.form.lastElementChild.textContent,"Resume upload");
+  await p.submit();
+  assert.equal(p.uploads[0].file,video);
+  assert.equal(p.uploads[0].options.thumbnail,undefined);
+  assert.match(p.elements.notice.textContent,/Original uploaded without a thumbnail/);
+});
+
+function thumbnailLibrary() {
+  const entry = {id:Access.id(),name:"Movie.mp4",type:"video/mp4",size:1500,created:1,thumbnail:{id:Access.id()}};
+  const reads = [], writes = [];
+  const lib = {
+    own:true, catalog:{files:[entry]}, address:lockr, refresh:noop, prepareKeys:noop, announcements:[],
+    details:() => entry,
+    async readThumbnail(source) { reads.push(source); return Uint8Array.of(1,2,3); },
+    async setThumbnail(source,jpeg) { writes.push({source,jpeg}); }
+  };
+  return {entry, reads, writes, lib};
+}
+
+test("only requested thumbnails load, row images become posters and are revoked on close", async () => {
+  const {entry, reads, writes, lib} = thumbnailLibrary();
+  const state = new AbortController();
+  const player = {tag: "video", children: [], removeAttribute(name) { delete this[name]; }};
+  const FilePreview = {
+    open(lockr,source,details,container) {
+      assert.equal(source,entry);
+      container.replaceChildren({tag: "span", children: [{tag: "span", children: [player]}]});
+      return state.signal;
+    },
+    close() { if (player.poster) state.abort(); }
+  };
+  const {buttons,elements} = await libraryView(lib,null,true,{Blob,FilePreview});
+  assert.equal(reads.length,0);
+  const thumb = controls(elements.body).find(item => item["aria-label"] === "Show thumbnail for Movie.mp4");
+  await thumb.onclick();
+  const url = thumb.lastElementChild.src;
+  assert.ok(resolveObjectURL(url));
+  await buttons.get("Movie.mp4").onclick();
+  assert.equal(resolveObjectURL(url),undefined);
+  await buttons.get("Play video").onclick();
+  const poster = player.poster;
+  assert.ok(resolveObjectURL(poster));
+  assert.deepEqual(reads,[entry]);
+  await elements.close.onclick();
+  assert.equal(player.poster,undefined);
+  assert.equal(resolveObjectURL(poster),undefined);
+  await buttons.get("Movie.mp4").onclick();
+  assert.equal(reads.length,1);
+  await buttons.get("Remove thumbnail").onclick();
+  assert.deepEqual(writes,[{source:entry,jpeg:null}]);
+});
+
+test("an owner can capture an already loaded image or paused frame without a thumbnail read", async () => {
+  for (const image of [false,true]) {
+    const {entry, lib, reads, writes} = thumbnailLibrary();
+    if (image) Object.assign(entry,{name:"Image.png",type:"image/png",thumbnail:undefined});
+    const player = Object.assign(new EventTarget(), {tag:image ? "img" : "video",children:[],complete:true,naturalWidth:10,paused:false,readyState:2});
+    const controller = new AbortController();
+    const jpeg = Uint8Array.of(1,2,3);
+    const Thumbnails = {async capture(element,signal) {
+      assert.equal(element,player);
+      assert.equal(signal,controller.signal);
+      return jpeg;
+    }};
+    const FilePreview = {close:noop,open(lockr,entry,details,container) {
+      container.replaceChildren(image ? player : {tag: "span", children: [player]});
+      return controller.signal;
+    }};
+    const {buttons} = await libraryView(lib,null,true,{Blob,FilePreview,Thumbnails});
+    await buttons.get(entry.name).onclick();
+    await buttons.get(image ? "View image" : "Play video").onclick();
+    const capture = buttons.get(image ? "Use image as thumbnail" : "Replace thumbnail with paused frame");
+    assert.equal(capture.disabled,!image);
+    player.paused = true;
+    player.dispatchEvent(new Event("pause"));
+    assert.equal(capture.disabled,false);
+    assert.equal(reads.length,0);
+    assert.equal(writes.length,0);
+    await capture.onclick();
+    assert.deepEqual(writes,[{source:entry,jpeg}]);
+  }
+});
+
+test("an encrypted thumbnail is invisible until unlocked and removed immediately on lock", async () => {
+  const {entry, lib, reads} = thumbnailLibrary();
+  lib.own = false;
+  lib.activeAuthor = owner;
+  const pictured = { ...entry };
+  Object.assign(entry,{envelope:{author:owner,boxes:[{}]},auxiliary:entry.thumbnail.id});
+  delete entry.thumbnail;
+  const names = Promise.withResolvers();
+  lib.details = () => { names.resolve(); return pictured; };
+  const {buttons,elements} = await libraryView(lib,null,true,{Blob});
+  await buttons.get("All files").onclick();
+  const thumb = () => controls(elements.body).find(item => item["aria-label"]?.startsWith("Show thumbnail"));
+  assert.equal(thumb(),undefined);
+  lib.seed = cipher.newSeed();
+  await elements.refresh.onclick();
+  await names.promise;
+  assert.equal(reads.length,0);
+  const tile = thumb();
+  await tile.onclick();
+  const url = tile.lastElementChild.src;
+  assert.ok(resolveObjectURL(url));
+  lib.seed = null;
+  await elements.refresh.onclick();
+  assert.equal(resolveObjectURL(url),undefined);
+  assert.equal(thumb(),undefined);
+});
+
+test("personal Lockrs have no directory or cloning controls and the manager retains creation and discovery", () => {
+  const app = readFileSync(require.resolve("../app.js"), "utf8");
+  assert.doesNotMatch(app, /Recommendations|Add Lockr|Unlist|Cloned from|Clone this Lockr|Clone to get started|"Clone"/);
+  assert.match(app, /button\("Create Lockr", createLockr/);
+  assert.match(app, /button\("Explore Lockrs", explore/);
+  assert.equal(Object.hasOwn(template, "links"), false);
+});
+
+// Stand in for the native key store. Only the matching address, setting and
+// signer can open the opaque handle. File encryption still uses real keys.
+function identityKeyFixture() {
+  const state = fixture();
+  const handles = new Map();
+  const linked = new Set(names.keys());
+  state.identity.lookup = async (cmd, target, site, name) => {
+    assert.equal(name, site.xid_directory);
+    const view = await state.identity.read(cmd, target, site);
+    view.profiles = view.profiles.filter(profile => linked.has(profile.author));
+    return view;
+  };
+  function client(author = reader) {
+    const node = state.client(author);
+    const dispatch = node.library.cmd;
+    node.library.cmd = async (cmd, params) => {
+      if (cmd !== "xidSeal" && cmd !== "xidOpen") return dispatch(cmd, params);
+      node.calls.push([cmd, params]);
+      const { value, ...scope } = params;
+      assert.deepEqual(scope, { address: lockr, key: "fileKey", signer: author });
+      if (cmd === "xidSeal") {
+        const data = Buffer.from(crypto.getRandomValues(new Uint8Array(96))).toString("base64");
+        handles.set(data, { scope, seed: value });
+        return data;
+      }
+      const handle = handles.get(value);
+      assert.deepEqual(handle?.scope, scope);
+      return handle.seed;
+    };
+    return node;
+  }
+  return { ...state, linked, client };
+}
+
+test("xID backups unlock and restore the announced file key with a fresh native open each time", async () => {
+  const { client, messages } = identityKeyFixture();
+  const { library, calls } = client();
+  await library.refresh();
+  assert.equal(library.identityKey, false);
+  await library.createIdentityKey();
+  const { seed, backup } = library;
+  assert.equal(library.identityKey, true);
+  assert.deepEqual(Object.keys(backup.locked).sort((a, b) => a.localeCompare(b)), ["data", "v"]);
+  assert.equal(backup.fingerprint, cipher.fingerprint(cipher.publicKey(seed)));
+  assert.ok(!JSON.stringify([backup, messages]).includes(seed));
+  const sender = client(owner).library;
+  await sender.refresh();
+  await sender.createIdentityKey();
+  await sender.upload(note, [sender.contacts.find(contact => contact.author === reader)], noop);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    library.lock();
+    await library.unlockIdentity();
+    assert.equal(library.seed, seed);
+  }
+  assert.equal(calls.filter(([cmd]) => cmd === "xidOpen").length, 2);
+  const restored = client().library;
+  await restored.refresh();
+  await assert.rejects(restored.createIdentityKey(), /Restore/);
+  await restored.unlockIdentity(structuredClone(backup));
+  assert.deepEqual(restored.backup, backup);
+  assert.equal(await (await restored.download(restored.catalog.files[0], noop)).text(), await note.text());
+  const stranger = client(outsider);
+  await stranger.library.refresh();
+  await assert.rejects(stranger.library.unlockIdentity(backup), /another Lockr or identity/);
+  assert.ok(!stranger.calls.some(([cmd]) => cmd === "xidOpen"));
+});
+
+test("xID key commands check signer selection and active links on both sides of a prompt", async () => {
+  const { client, messages, linked } = identityKeyFixture();
+  const { library, site, calls } = client();
+  await library.refresh();
+  linked.delete(reader);
+  await assert.rejects(library.createIdentityKey(), /active linked/);
+  assert.ok(!calls.some(([cmd]) => cmd === "xidSeal"));
+  linked.add(reader);
+  const dispatch = library.cmd;
+  library.cmd = async (cmd, args) => {
+    const result = await dispatch(cmd, args);
+    if (cmd === "xidSeal") selectXid(site, outsider);
+    return result;
+  };
+  await assert.rejects(library.createIdentityKey(), /xID changed/);
+  assert.deepEqual(messages, []);
+  assert.ok(!calls.some(([cmd]) => cmd === "userSetSettings"));
+  selectXid(site, reader);
+  library.cmd = dispatch;
+  await library.createIdentityKey();
+  library.lock();
+  library.cmd = async (cmd, args) => {
+    const result = await dispatch(cmd, args);
+    if (cmd === "xidOpen") linked.delete(reader);
+    return result;
+  };
+  await assert.rejects(library.unlockIdentity(), /active linked/);
+  assert.equal(library.seed, null);
+  linked.add(reader);
+  messages[0].text = cipher.publicKey(cipher.newSeed());
+  await assert.rejects(library.unlockIdentity(), /different file key/);
+  assert.equal(calls.filter(([cmd]) => cmd === "xidOpen").length, 1);
+});
+
+test("malformed, denied or substituted xID results never create or unlock a file key", async () => {
+  const { client, messages } = identityKeyFixture();
+  const { library, calls } = client();
+  await library.refresh();
+  const dispatch = library.cmd;
+  for (const invalid of [null, {}, "a".repeat(4096), cipher.newSeed()]) {
+    library.cmd = (cmd, args) => cmd === "xidSeal" ? invalid : dispatch(cmd, args);
+    await assert.rejects(library.createIdentityKey(), /Invalid xID key backup/);
+  }
+  assert.ok(!calls.some(([cmd]) => cmd === "userSetSettings"));
+  assert.deepEqual(messages, []);
+  library.cmd = dispatch;
+  await library.createIdentityKey();
+  library.lock();
+  await assert.rejects(library.unlock(password), /xID unlock/);
+  library.cmd = (cmd, args) => cmd === "xidOpen" ? Promise.reject(new Error("Denied")) : dispatch(cmd, args);
+  await assert.rejects(library.unlockIdentity(), /Denied/);
+  library.cmd = (cmd, args) => cmd === "xidOpen" ? cipher.newSeed() : dispatch(cmd, args);
+  await assert.rejects(library.unlockIdentity(), /Invalid key backup/);
+  assert.equal(library.seed, null);
+
+  const fresh = client();
+  await fresh.library.refresh();
+  for (const locked of [{ ...library.backup.locked, salt: "extra" }, { v: 2, data: "a".repeat(4096) }, { v: 1 }]) {
+    await assert.rejects(fresh.library.unlockIdentity({ ...library.backup, locked }), /Invalid xID key backup/);
+  }
+  assert.ok(!fresh.calls.some(([cmd]) => cmd === "xidOpen" || cmd === "userSetSettings"));
+});
+
+test("switching an unlocked passphrase key directly preserves file access without posting again", async () => {
+  const { client, messages } = identityKeyFixture();
+  const node = client(owner);
+  const { library, calls } = node;
+  await library.refresh();
+  await library.createKey(password);
+  await library.upload(note, [], noop);
+  const { seed, backup } = library;
+  const original = structuredClone(backup);
+  library.site.managedLockr = true;
+  await assert.rejects(library.enableIdentityUnlock(), /directly/);
+  library.site.managedLockr = false;
+  node.settings[setting(owner)].locked.salt = "changed";
+  await assert.rejects(library.enableIdentityUnlock(), /saved file key changed/);
+  assert.ok(!calls.some(([cmd]) => cmd === "xidSeal"));
+  node.settings[setting(owner)] = structuredClone(original);
+  const dispatch = library.cmd;
+  library.cmd = async (cmd, args) => {
+    const result = await dispatch(cmd, args);
+    if (cmd === "xidSeal") node.settings[setting(owner)].locked.data = "changed during wrapping";
+    return result;
+  };
+  await assert.rejects(library.enableIdentityUnlock(), /saved file key changed/);
+  assert.equal(node.settings[setting(owner)].locked.data, "changed during wrapping");
+  node.settings[setting(owner)] = structuredClone(original);
+  library.cmd = dispatch;
+  await library.enableIdentityUnlock();
+  assert.equal(library.identityKey, true);
+  assert.equal(library.backup.fingerprint, original.fingerprint);
+  assert.deepEqual(backup, original);
+  assert.equal(node.settings.theme, "dark");
+  assert.equal(messages.length, 1);
+  library.lock();
+  await assert.rejects(library.unlock(password, original), /xID unlock/);
+  await library.unlockIdentity();
+  assert.equal(library.seed, seed);
+  assert.equal(await (await library.download(library.catalog.files[0], noop)).text(), await note.text());
+});
+
+test("xID unlock opens a group folder but never an excluded file or another signer's copy", async () => {
+  const { client } = identityKeyFixture();
+  const alice = client(reader).library;
+  const bob = client(outsider).library;
+  const sender = client(owner).library;
+  for (const user of [alice, bob, sender]) {
+    await user.refresh();
+    await user.createIdentityKey();
+  }
+  const policy = sender.policy();
+  const group = Access.id(), folder = Access.id();
+  policy.groups.push({ id: group, name: "Editors", members: [reader] });
+  policy.folders.push({ id: folder, name: "Drafts", parent: null, groups: [group], people: [] });
+  await sender.applyAccess(sender.previewAccess(policy));
+  await sender.upload(note, [], noop, { folder });
+  await sender.upload(note, [], noop, { folder, exclude: { groups: [group], people: [] } });
+  for (const user of [alice, bob]) {
+    user.lock();
+    await user.refresh();
+    await user.unlockIdentity();
+    const [privateFile, shared] = user.catalog.files;
+    assert.throws(() => user.details(privateFile), /not shared/);
+    if (user === alice) {
+      assert.equal(user.membershipName(user.catalog.memberships[0]), "Editors");
+      assert.deepEqual(user.details(shared).path, [{ id: folder, name: "Drafts" }]);
+      assert.equal(await (await user.download(shared, noop)).text(), await note.text());
+    } else {
+      assert.throws(() => user.details(shared), /not shared/);
+    }
+  }
+  const revoke = sender.policy();
+  revoke.groups[0].members = [];
+  const plan = sender.previewAccess(revoke);
+  assert.deepEqual(plan.changes.map(change => change.mode), ["rotate"]);
+  await sender.applyAccess(plan);
+  await alice.refresh();
+  assert.throws(() => alice.details(alice.catalog.files[1]), /not shared/);
+});
+
+test("resetting password links rotates only the selected file and preserves xID readers", async () => {
+  const { library, alice, bob, files } = await sharingFixture();
+  const policy = library.policy();
+  const group = Access.id(), folder = Access.id();
+  policy.groups.push({ id: group, name: "Editors", members: [reader] });
+  policy.folders.push({ id: folder, name: "Drafts", parent: null, groups: [group], people: [] });
+  await library.applyAccess(library.previewAccess(policy));
+  await library.upload(note, [], noop, { folder });
+  await library.upload(video, [], noop, { folder });
+  const { files: [original, other], access, memberships } = library.catalog;
+  const oldKey = library.fileKey(original);
+  const prior = library.policy();
+  const plan = library.previewLinkReset(original);
+  assert.equal(plan.units, 2);
+  assert.equal(plan.bytes, video.size);
+  assert.deepEqual(plan.changes.map(item => item.id), [original.id]);
+  // The reset must re-read the saved rule even if a caller edited the preview.
+  plan.policy.groups[0].members = [];
+  const progress = [];
+  await library.applyAccess(plan, (...step) => progress.push(step));
+  assert.deepEqual(progress, [[1, 2], [2, 2]]);
+  const [rotated, unchanged] = library.catalog.files;
+  assert.equal(rotated.id, original.id);
+  assert.notEqual(pathFor(rotated), pathFor(original));
+  assert.notDeepEqual(library.fileKey(rotated), oldKey);
+  assert.throws(() => cipher.decrypt(rotated.envelope, oldKey, 0, files.get(pathFor(rotated))));
+  assert.ok(!files.has(pathFor(original)) && !files.has(pathFor(original, 1)));
+  assert.deepEqual(unchanged, other);
+  assert.deepEqual(library.policy(), prior);
+  assert.deepEqual(library.catalog.access, access);
+  assert.deepEqual(library.catalog.memberships, memberships);
+  await alice.refresh();
+  assert.deepEqual(await (await alice.download(alice.catalog.files[0], noop)).arrayBuffer(), await video.arrayBuffer());
+  assert.throws(() => bob.details(rotated), /not shared/);
+  await assert.rejects(library.applyAccess(plan), /changed/);
+});
+
+test("resetting password links requires an unlocked owner, current file and valid reader pins", async () => {
+  const { library, alice, messages, calls } = await sharingFixture();
+  await library.upload(note, null, noop);
+  await library.upload(note, [library.contacts.find(person => person.author === reader)], noop);
+  const [file, publicFile] = library.catalog.files;
+  assert.throws(() => library.previewLinkReset(publicFile), /encrypted file/);
+  assert.throws(() => library.previewLinkReset(structuredClone(file)), /Reopen/);
+  const plan = library.previewLinkReset(file);
+  await alice.refresh();
+  assert.throws(() => alice.previewLinkReset(alice.catalog.files[0]), /owner/);
+  await assert.rejects(alice.applyAccess(plan), /owner/);
+  calls.length = 0;
+  messages.find(post => post.author === reader && post.room === KEY_ROOM).text = cipher.publicKey(cipher.newSeed());
+  await assert.rejects(library.applyAccess(plan), /key|fingerprint/i);
+  library.lock();
+  assert.throws(() => library.previewLinkReset(file), /Unlock/);
+  await assert.rejects(library.applyAccess(plan), /Unlock/);
+  assert.ok(!calls.some(([cmd]) => ["fileWrite", "fileDelete", "siteSign", "sitePublish"].includes(cmd)));
+});
+
+test("a video owner can link and unlink existing public subtitles and quality options from the file dialog", async () => {
+  const {entry, lib} = thumbnailLibrary();
+  const folder = Access.id();
+  Object.assign(entry, {folder, layout: 3, sha512: "a".repeat(64)});
+  const variant = {...entry, id:Access.id(), name:"small.mp4", sha512:"b".repeat(64)};
+  const caption = {...entry, id:Access.id(), name:"public.vtt", type:"application/octet-stream", layout:4, sha512:"c".repeat(64)};
+  const outside = {...variant, id:Access.id(), name:"other.mp4", folder:Access.id()};
+  lib.catalog.files.push(variant, caption, outside);
+  lib.catalog.folders = [folder, outside.folder].map(id => ({ id, name:id, parent:null }));
+  lib.details = file => file;
+  lib.publicFolders = () => ({path: () => []});
+  const saved = [];
+  lib.setPlayback = async (original, tracks) => {
+    assert.equal(original, entry);
+    entry.playback = tracks;
+    saved.push(tracks);
+  };
+  const {buttons, elements} = await libraryView(lib, null, true, {LockrPlayback: require("../playback.js")});
+  await buttons.get("All files").onclick();
+  async function open() {
+    await buttons.get("Movie.mp4").onclick();
+    await buttons.get("Subtitles and quality").onclick();
+    return controls(elements["panel-body"]).find(node => node.tag === "form");
+  }
+  const form = await open();
+  const [subs, versions] = form.elements.filter(el => el.tag === "select");
+  assert.deepEqual(versions.children.map(el => el.textContent), ["small.mp4"]);
+  assert.deepEqual(subs.children.map(el => el.textContent), ["public.vtt"]);
+  versions.value = variant.id;
+  await buttons.get("Add quality").onclick();
+  subs.value = caption.id;
+  await buttons.get("Add subtitle").onclick();
+  const [label, lang, quality] = form.elements.filter(el => el.tag === "input");
+  label.value = " English ";
+  lang.value = "en";
+  quality.value = "360p";
+  form.onsubmit({ preventDefault:noop });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(saved[0], {
+    captions:[{id:caption.id, sha512:caption.sha512, label:"English", lang:"en"}],
+    sources:[{id:variant.id, sha512:variant.sha512, label:"360p"}]
+  });
+  const reopened = await open();
+  for (const button of reopened.elements.filter(el => el.children[0]?.textContent === "Unlink")) await button.onclick();
+  reopened.onsubmit({ preventDefault:noop });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(saved[1], { captions:[], sources:[] });
 });

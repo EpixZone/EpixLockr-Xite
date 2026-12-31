@@ -14,6 +14,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = "content.json"
+CLONE_TEMPLATE = "content.json-default"
 CHILD = "data/users/content.json"
 
 
@@ -36,22 +37,42 @@ def default_destination(relative, sources):
     return name
 
 
-def validate_sources(sources):
-    for asset in ("crypto.js", "pdf.js", "pdf-worker.js", "pdf-LICENSE.txt"):
+def validate_vendor_assets(sources):
+    for asset in ("crypto.js", "pdf.js", "pdf-worker.js", "pdf-LICENSE.txt",
+                  "RemovalRegistry.js", "RemovalRegistry-LICENSE.txt"):
         if "vendor/" + asset not in sources:
             raise ValueError(f"Missing vendor/{asset}. Run npm ci and npm run build first.")
+    if "vendor/epix-save.js" not in sources:
+        raise ValueError("Missing vendor/epix-save.js. Restore the matching EpixFrame download helper.")
+    for asset in ("epix-playback.js", "epix-files.css"):
+        if "vendor/" + asset not in sources:
+            raise ValueError(f"Restore vendor/{asset} from the matching EpixFrame build.")
+
+
+def validate_sources(sources):
+    validate_vendor_assets(sources)
     if CHILD not in sources:
         raise ValueError("Missing data-default/users/content.json-default")
     for src in sources.values():
         if src.is_symlink() or not src.is_file():
             raise ValueError(f"Missing or invalid public asset {src}")
+    manager = json.loads(sources[MANIFEST].read_bytes())
+    clone = json.loads(sources[CLONE_TEMPLATE].read_bytes())
+    if manager.get("lockr_manager") is not True or "merged_type" in manager:
+        raise ValueError("The main Lockr must manage spaces without joining them")
+    if clone.get("merged_type") != "EpixLockr" or clone.get("lockr_manager"):
+        raise ValueError("The clone template must create an EpixLockr space")
+    if clone.get("autodownloadoptional_default") is not False:
+        raise ValueError("Personal Lockrs must default to on-demand file downloads")
 
 
 def public_sources():
     """Map public output names to sources. Only the two public trees recurse."""
     root_files = (
-        "index.html", "favicon.svg", "app.js", "access.js", "library.js", "frame.js", "style.css",
-        "preview.js", "preview-worker.js", "pdf-viewer.js", MANIFEST,
+        "index.html", "favicon.svg", "app.js", "access.js", "identity.js", "library.js", "frame.js", "style.css",
+        "attachment-picker.js", "spaces.js", "index-policy.js", "public-catalog.js", "recipient-picker.js", "public-folders.js", "object-store.js", "collection.js",
+        "thumbnails.js", "thumbnail-store.js", "playback.js", "bulk-zip.js", "bulk.js", "upload-queue.js",
+        "folder-shares.js", "folder-store.js", "preview.js", "preview-worker.js", "pdf-viewer.js", MANIFEST, CLONE_TEMPLATE,
     )
     sources = {name: ROOT / name for name in root_files}
     for folder in ("vendor", "data-default"):
@@ -75,13 +96,25 @@ def command(server, profile, action, *args):
     return result.stdout.strip()
 
 
+def manager_page(source, address):
+    """Keep the home link pointed at this manager across generations of clones."""
+    html = source.read_text(encoding="utf-8")
+    page, count = re.subn(r'(<a id="home"[^>]* href="/)epix1[a-z0-9]+(/")',
+                          rf'\g<1>{address}\g<2>', html)
+    if count != 1:
+        raise ValueError("Expected one Epix Lockr home link")
+    return page
+
+
 def stage_files(xite, sources, manifests):
-    """Replace the two template manifests while staging public assets."""
+    """Stage the live manifests and copy the personal clone template unchanged."""
     for name, src in sources.items():
         dest = xite / name
         dest.parent.mkdir(parents=True, exist_ok=True)
         if name in manifests:
             dest.write_text(json.dumps(manifests[name], indent=1) + "\n", encoding="utf-8")
+        elif name == "index.html":
+            dest.write_text(manager_page(src, xite.name), encoding="utf-8")
         else:
             shutil.copyfile(src, dest)
 
@@ -162,12 +195,29 @@ def package(server, xite, sources, output, work):
     print(output / archive.name)
 
 
+def starter(work, sources):
+    """Reconstruct the signed shared viewer release without the signing key."""
+    official = ROOT / "scripts" / "starter"
+    address = json.loads((official / MANIFEST).read_bytes())["address"]
+    if not re.fullmatch(r"epix1[a-z0-9]{58}", address):
+        raise ValueError("Unexpected starter address")
+    xite = work / address
+    for name, path in sources.items():
+        dest = xite / name
+        dest.parent.mkdir(exist_ok=True, parents=True)
+        shutil.copyfile(official / name if name in (MANIFEST, CHILD) else path, dest)
+    return xite
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--server", default="epix-server", help="Path to the epix-server binary")
+    parser.add_argument("--starter", action="store_true", help="Repackage the signed shared viewer release")
     parser.add_argument("--data-dir", type=Path, help="New private authoring directory to retain the signing key. By default the key is discarded.")
     parser.add_argument("--output-dir", type=Path, default=ROOT / "dist", help="Public output (default dist/)")
     args = parser.parse_args()
+    if args.starter and args.data_dir:
+        parser.error("The existing starter needs no private profile")
     server = shutil.which(args.server)
     if not server:
         parser.error("Cannot find epix-server. Supply --server /path/to/epix-server")
@@ -176,6 +226,9 @@ def main():
         sources = public_sources()
         with tempfile.TemporaryDirectory(prefix="epix-lockr-") as scratch:
             work = Path(scratch)
+            if args.starter:
+                package(server, starter(work, sources), sources, output, work)
+                return
             profile = args.data_dir.resolve() if args.data_dir else work / "author"
             if profile == output or output in profile.parents or profile in output.parents:
                 raise ValueError("Keep the private authoring directory separate from public output")

@@ -1,0 +1,212 @@
+"use strict";
+
+const { test } = require("node:test");
+const assert = require("node:assert/strict");
+const { randomBytes } = require("node:crypto");
+const identity = require("../identity.js");
+const cipher = require("../vendor/crypto.js");
+const { legacy: first, hybrid: address } = require("./lockrs.cjs");
+
+const second = "epix1dashanwfts3qcflekhmkvcz66ss4kxz2tr2k6g";
+const name = "alice.epix";
+const directory = "data/users/" + name + "/";
+const manifest = directory + "content.json";
+const data = directory + "data.json";
+const site = { address, xid_directory: name, auth_address: first, cert_user_id: "alice@xid.epix" };
+const other = { ...site, auth_address: second };
+const comment = {
+  room: "epix-files/1/comment",
+  text: JSON.stringify({ hub: address, file: "ab".repeat(16), text: "Nice photo 🌑" })
+};
+
+// Model the node's selected xID and exact signed bytes. A user file cannot
+// replace another revision unless both sides still have the same bytes.
+function wrapper() {
+  const signatures = new Map();
+  const node = {
+    current: site, calls: [], raw: null, root: null, publish: "ok",
+    rules: { user_address: name, signers: [name], cert_signers: { "xid.epix": ["chain"] } },
+    entries: [{ name, is_dir: true }],
+    snapshot: { name: "alice", tld: "epix", identities: [first, second].map(key =>
+      ({ address: key, active: true, revoked_at: 0, revoked_at_time: 0 })) }
+  };
+  node.sign = () => {
+    const bytes = Buffer.from(node.raw);
+    node.root = JSON.stringify({
+      address, inner_path: manifest, cert_user_id: site.cert_user_id, cert_auth_type: "xid",
+      files: { "data.json": { sha512: cipher.sha512(bytes), size: bytes.length } }
+    });
+  };
+  node.cmd = async (command, params) => {
+    node.calls.push(command);
+    switch (command) {
+      case "siteInfo": return node.current;
+      case "dirList":
+        assert.deepEqual(params, { inner_path: "data/users", stats: true });
+        return node.entries;
+      case "fileRules":
+        assert.deepEqual(params, [manifest]);
+        return node.rules;
+      case "fileGet":
+        assert.equal(params.required, false);
+        assert.equal(params.max_bytes, 1024 * 1024);
+        assert.ok([data, manifest].includes(params.inner_path));
+        return params.inner_path === data ? node.raw : node.root;
+      case "xidResolveName":
+        assert.deepEqual(params, [name]);
+        return node.snapshot;
+      case "ecdsaSign": {
+        assert.equal(params.length, 1);
+        const signature = randomBytes(65).toString("base64");
+        signatures.set(signature, [params[0], node.current.auth_address]);
+        return signature;
+      }
+      case "ecdsaVerify": {
+        const [payload, signer, signature] = params;
+        const pair = signatures.get(signature);
+        return pair?.[0] === payload && pair[1] === signer;
+      }
+      case "fileWrite":
+        assert.equal(params[0], data);
+        assert.equal(node.raw, null);
+        node.raw = Buffer.from(params[1], "base64").toString();
+        return "ok";
+      case "siteSign":
+        assert.deepEqual(params, { inner_path: manifest, privatekey: null });
+        node.sign();
+        return "ok";
+      case "fileWriteSign":
+        assert.equal(params.inner_path, data);
+        assert.equal(params.privatekey, undefined);
+        if (Buffer.from(params.expected_base64, "base64").toString() !== node.raw) throw new Error("Concurrent edit");
+        node.raw = Buffer.from(params.content_base64, "base64").toString();
+        node.sign();
+        return "ok";
+      case "sitePublish":
+        assert.deepEqual(params, { inner_path: manifest, sign: false });
+        return node.publish;
+      default: assert.fail("Unexpected command " + command);
+    }
+  };
+  return node;
+}
+
+test("a selected linked signer needs no prior post or local profile", async () => {
+  const node = wrapper();
+  node.entries = [{ name: "../bob.epix", is_dir: true }, { name: "content.json", is_dir: false }];
+  const view = await identity.read(node.cmd, address, site);
+  assert.deepEqual(view, {
+    profiles: [{ author: first, display_name: name, own: true, xid: { name, status: "verified" } }],
+    public_messages: [], truncated: false
+  });
+  assert.equal(node.calls.filter(c => c === "fileRules").length, 1);
+  assert.equal(node.calls.includes("ecdsaSign"), false);
+});
+
+test("two active signers on one xID keep separate keys and histories", async () => {
+  const node = wrapper();
+  const key = { room: "epix-files/1/x-wing", text: cipher.publicKey(cipher.newSeed()) };
+  const posted = await identity.post(node.cmd, address, site, key);
+  assert.equal(posted.publish.status, "published");
+  const previous = JSON.parse(node.raw).messages[0];
+  node.current = other;
+  node.publish = "no peers";
+  const next = await identity.post(node.cmd, address, other, comment);
+  assert.equal(next.publish.status, "local_only");
+  assert.deepEqual(JSON.parse(node.raw).messages[0], previous);
+  assert.equal(node.calls.filter(c => c === "fileWriteSign").length, 1);
+  const view = await identity.read(node.cmd, address, other);
+  assert.equal(view.truncated, false);
+  assert.deepEqual(view.profiles.map(p => [p.author, p.own]), [[second, true], [first, false]]);
+  assert.deepEqual(view.public_messages.map(m => [m.author, m.text, m.own]), [
+    [first, key.text, false], [second, comment.text, true]
+  ]);
+  assert.match(view.public_messages[0].id, /^[a-f0-9]{64}$/);
+  const anonymous = await identity.read(node.cmd, address, { address });
+  assert.equal(anonymous.profiles.length, 2);
+  assert.ok(anonymous.profiles.every(p => !p.own));
+});
+
+test("inactive and revoked signers lose their profiles and cannot publish", async () => {
+  for (const revoked of [{ active: false }, { revoked_at: 1 }, { revoked_at_time: 1 }]) {
+    const node = wrapper();
+    await identity.post(node.cmd, address, site, comment);
+    Object.assign(node.snapshot.identities[0], revoked);
+    node.calls.length = 0;
+    const view = await identity.read(node.cmd, address, site);
+    assert.deepEqual(view.profiles, []);
+    assert.deepEqual(view.public_messages, []);
+    await assert.rejects(identity.post(node.cmd, address, site, comment), /active/);
+    assert.equal(node.calls.includes("ecdsaSign"), false);
+    node.current = other;
+    await identity.post(node.cmd, address, other, comment);
+    assert.equal(JSON.parse(node.raw).messages.length, 2);
+    assert.deepEqual((await identity.read(node.cmd, address, other)).public_messages.map(m => m.author), [second]);
+  }
+});
+
+test("a valid file digest cannot authenticate altered or foreign records", async () => {
+  for (const change of [
+    doc => { doc.lockr = first; },
+    doc => { doc.xid = "mallory.epix"; },
+    doc => { doc.messages[0].author = second; },
+    doc => { doc.messages[0].sent_at++; },
+    doc => { doc.messages[0].text = comment.text.replace("Nice", "Bad"); },
+    doc => { doc.messages.push(doc.messages[0]); },
+    doc => { doc.secret = "other application"; }
+  ]) {
+    const node = wrapper();
+    await identity.post(node.cmd, address, site, comment);
+    const doc = JSON.parse(node.raw);
+    change(doc);
+    node.raw = JSON.stringify(doc);
+    node.sign();
+    node.calls.length = 0;
+    const view = await identity.read(node.cmd, address, site);
+    assert.equal(view.truncated, true);
+    assert.deepEqual(view.public_messages, []);
+    await assert.rejects(identity.post(node.cmd, address, site, comment));
+    assert.equal(node.calls.includes("ecdsaSign"), false);
+  }
+});
+
+test("wrong authority, mismatched proof or an unsigned draft prevent signing", async () => {
+  for (const edit of [
+    node => { node.rules.user_address = "mallory.epix"; },
+    node => { node.rules.cert_signers = {}; },
+    node => { node.snapshot.name = "mallory"; },
+    node => { node.raw = "{}"; }
+  ]) {
+    const node = wrapper();
+    edit(node);
+    await assert.rejects(identity.post(node.cmd, address, site, comment));
+    assert.equal(node.calls.includes("ecdsaSign"), false);
+  }
+});
+
+test("switching xID interrupts signing, writing and publishing", async () => {
+  for (const [after, forbidden] of [["xidResolveName", "ecdsaSign"], ["ecdsaVerify", "fileWrite"], ["fileWrite", "siteSign"]]) {
+    const node = wrapper();
+    const cmd = async (command, params) => {
+      const result = await node.cmd(command, params);
+      if (command === after) node.current = other;
+      return result;
+    };
+    await assert.rejects(identity.post(cmd, address, site, comment), /changed/);
+    assert.equal(node.calls.includes(forbidden), false);
+    assert.equal(node.calls.includes("sitePublish"), false);
+  }
+});
+
+test("a concurrent replacement is preserved and never published by a stale page", async () => {
+  const node = wrapper();
+  await identity.post(node.cmd, address, site, comment);
+  node.calls.length = 0;
+  const cmd = (command, params) => {
+    if (command === "fileWriteSign") node.raw = "newer";
+    return node.cmd(command, params);
+  };
+  await assert.rejects(identity.post(cmd, address, site, comment), /Concurrent/);
+  assert.equal(node.raw, "newer");
+  assert.equal(node.calls.includes("sitePublish"), false);
+});
