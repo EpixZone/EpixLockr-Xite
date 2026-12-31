@@ -58,6 +58,11 @@ const FilePreview = (() => {
 
   const reconnecting = "Waiting for a peer. Playback will retry automatically…";
 
+  function finishMediaWait(session, request) {
+    session.waiting.delete(request);
+    if (!session.waiting.size && session.info.textContent === reconnecting) session.info.textContent = "";
+  }
+
   // Keep the same worker response and playback position. Only retry a
   // missing verified range, never a changed file or failed access check.
   // Sleeping outside reader.read leaves its serial queue free for seeks.
@@ -81,8 +86,7 @@ const FilePreview = (() => {
         }
       }
     } finally {
-      session.waiting.delete(request);
-      if (!session.waiting.size && session.info.textContent === reconnecting) session.info.textContent = "";
+      finishMediaWait(session, request);
     }
   }
 
