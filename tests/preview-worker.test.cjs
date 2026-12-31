@@ -49,7 +49,7 @@ test("preview workers start only on isolated origins for both Lockr address form
 
 // Simulate a paused player with a full buffer. Advance the polling timer by
 // hand to exercise cancellation and seeks without a real-time delay.
-async function bufferedPreview(playError) {
+async function bufferedPreview(playError, failures = []) {
   const location = new URL("https://lockr.content.epix/");
   const serviceWorker = {
     addEventListener(event, listener) { this[event] = listener; },
@@ -78,6 +78,7 @@ async function bufferedPreview(playError) {
     signal: stop.signal, close: () => stop.abort(),
     read(start, end) {
       reads.push([start, end]);
+      if (failures.length) return Promise.reject(failures.shift());
       return Promise.resolve(Uint8Array.of(42));
     }
   };
@@ -85,7 +86,16 @@ async function bufferedPreview(playError) {
     URL, location, self: { origin: location.origin }, isSecureContext: true,
     Access: { id: () => token }, navigator: { serviceWorker }, HTMLMediaElement: Media,
     document: { createElement: tag => tag === "audio" ? player : info },
-    performance: { now: () => now }, setTimeout: callback => ticks.push(callback)
+    performance: { now: () => now },
+    setTimeout(callback, delay) {
+      const timer = { callback, delay };
+      ticks.push(timer);
+      return timer;
+    },
+    clearTimeout(timer) {
+      const index = ticks.indexOf(timer);
+      if (index !== -1) ticks.splice(index, 1);
+    }
   });
   preview.open({ openReader: () => reader }, {}, { type: "audio/mpeg" }, { replaceChildren() {} });
   await new Promise(resolve => setImmediate(resolve));
@@ -94,12 +104,14 @@ async function bufferedPreview(playError) {
     source: serviceWorker.controller, origin: location.origin, ports: [port],
     data: { channel: "epix-files/preview/1", token, range: { start: 2, end: 3, first } }
   });
-  function tick() {
-    now += 15000;
+  function tick(elapsed) {
     assert.equal(ticks.length, 1);
-    ticks.shift()();
+    const { callback, delay } = ticks.shift();
+    now += elapsed ?? delay;
+    callback();
+    return delay;
   }
-  return { preview, player, info, signal: stop.signal, request, reads, replies, port, tick };
+  return { preview, player, info, signal: stop.signal, request, reads, replies, port, tick, stop, ticks };
 }
 
 test("blocked autoplay leaves the preview ready for manual playback", async () => {
@@ -119,7 +131,7 @@ test("paused previews keep a live request open and stop reads on cancellation or
   for (const end of ["cancel", "close"]) {
     const { preview, port, request, reads, replies, tick } = await bufferedPreview();
     const waiting = request(false);
-    tick();
+    tick(15000);
     await new Promise(resolve => setImmediate(resolve));
     assert.deepEqual(replies, ["buffered"]);
     if (end === "cancel") port.onmessage();
@@ -140,6 +152,94 @@ test("a new range starts immediately and seeking releases a buffered read", asyn
   tick();
   await waiting;
   assert.deepEqual(reads, [[2, 3], [2, 3]]);
+});
+
+const unavailable = new Error("Verified file range unavailable");
+const flush = () => new Promise(resolve => setImmediate(resolve));
+
+test("a missing media range retries in place through a minute-long peer outage", async () => {
+  const { request, info, signal, reads, replies, tick, ticks } =
+    await bufferedPreview(null, Array(16).fill(unavailable));
+  const waiting = request(true);
+  const delays = [];
+  for (let step = 0; step < 16; step++) {
+    await flush();
+    assert.match(info.textContent, /retry automatically/);
+    assert.equal(signal.aborted, false);
+    delays.push(tick());
+  }
+  await waiting;
+  assert.deepEqual(delays, [500, 1000, 2000, 4000, ...Array(12).fill(5000)]);
+  assert.deepEqual(reads, Array(17).fill([2, 3]));
+  assert.deepEqual(replies, [...Array(16).fill("buffered"), Uint8Array.of(42)]);
+  assert.equal(info.textContent, "");
+  assert.equal(ticks.length, 0);
+});
+
+test("a persistent outage stops within the retry window and reports the original error", async () => {
+  const { request, info, signal, reads, replies, tick, ticks } =
+    await bufferedPreview(null, Array(100).fill(unavailable));
+  const waiting = request(true);
+  await flush();
+  let elapsed = 0;
+  while (ticks.length) {
+    elapsed += tick();
+    assert.ok(elapsed < 90000);
+    await flush();
+  }
+  await waiting;
+  assert.ok(elapsed > 85000);
+  assert.equal(reads.length, 21);
+  assert.equal(signal.aborted, true);
+  assert.equal(replies.at(-1), null);
+  assert.equal(info.textContent, unavailable.message);
+});
+
+test("a timer delayed in the background never starts a read after the deadline", async () => {
+  const { request, tick, reads, signal } = await bufferedPreview(null, [unavailable]);
+  const waiting = request(true);
+  await flush();
+  tick(90000);
+  await waiting;
+  assert.equal(reads.length, 1);
+  assert.equal(signal.aborted, true);
+});
+
+test("cancelling a range, closing the preview or losing access clears the pending retry", async () => {
+  for (const end of ["seek", "close", "revocation"]) {
+    const { request, reads, preview, port, ticks, replies, stop, signal } = await bufferedPreview(null, [unavailable]);
+    const waiting = request(true);
+    await flush();
+    assert.equal(ticks.length, 1);
+    if (end === "seek") port.onmessage();
+    if (end === "close") preview.close();
+    if (end === "revocation") stop.abort(new DOMException("Access revoked", "NotAllowedError"));
+    await waiting;
+    assert.equal(ticks.length, 0);
+    assert.deepEqual(replies, [null]);
+    assert.equal(reads.length, 1);
+    if (end === "revocation") assert.equal(signal.reason.name, "NotAllowedError");
+    if (end === "seek") {
+      assert.equal(signal.aborted, false);
+      await request(true);
+      assert.deepEqual(replies.at(-1), Uint8Array.of(42));
+    }
+  }
+});
+
+test("changed, unverified or unauthorized data fails immediately even during recovery", async () => {
+  for (const message of ["Signed file revision changed", "Incomplete public file range.",
+    "File has no signed optional declaration", "Failed verification", "Access revoked"]) {
+    const { request, signal, tick, ticks, info, reads } = await bufferedPreview(null, [unavailable, new Error(message)]);
+    const waiting = request(true);
+    await flush();
+    tick();
+    await waiting;
+    assert.equal(signal.aborted, true);
+    assert.equal(ticks.length, 0);
+    assert.equal(reads.length, 2);
+    assert.equal(info.textContent, message);
+  }
 });
 
 test("native preview ranges use an exclusive end and reject invalid or multipart requests", () => {

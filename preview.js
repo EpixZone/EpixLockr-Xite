@@ -56,6 +56,66 @@ const FilePreview = (() => {
     }
   }
 
+  const reconnecting = "Waiting for a peer. Playback will retry automatically…";
+
+  // Keep the same worker response and playback position. Only retry a
+  // missing verified range, never a changed file or failed access check.
+  // Sleeping outside reader.read leaves its serial queue free for seeks.
+  async function readMedia(session, reader, { start, end }, request) {
+    let delay = 500;
+    let deadline;
+    try {
+      while (!request.closed()) {
+        try {
+          return await reader.read(start, end);
+        } catch (error) {
+          if (error?.message !== "Verified file range unavailable") throw error;
+          if (request.closed()) return;
+          deadline ??= performance.now() + 90000;
+          if (performance.now() + delay >= deadline) throw error;
+          session.waiting.add(request);
+          session.info.textContent = reconnecting;
+          await request.wait(delay);
+          if (performance.now() >= deadline) throw error;
+          delay = Math.min(5000, delay * 2);
+        }
+      }
+    } finally {
+      session.waiting.delete(request);
+      if (!session.waiting.size && session.info.textContent === reconnecting) session.info.textContent = "";
+    }
+  }
+
+  function rangeRequest(session, active, port) {
+    let cancelled = false, wake;
+    function closed() {
+      return cancelled || !active || current !== session || active.reader.signal.aborted ||
+        active.player.src !== active.src;
+    }
+    function cancel() {
+      cancelled = true;
+      wake?.();
+    }
+    port.onmessage = cancel;
+    function wait(delay) {
+      const { signal } = active.reader;
+      return new Promise(resolve => {
+        function resume() {
+          clearTimeout(timer);
+          signal.removeEventListener("abort", resume);
+          wake = null;
+          // Renew the worker timeout before another node read.
+          if (!closed()) port.postMessage("buffered");
+          resolve();
+        }
+        const timer = setTimeout(resume, delay);
+        wake = resume;
+        signal.addEventListener("abort", resume, { once: true });
+      });
+    }
+    return { cancel, closed, wait };
+  }
+
   async function answer(event) {
     if (event.data?.channel !== CHANNEL || event.origin !== location.origin ||
         event.source !== navigator.serviceWorker.controller || event.source?.scriptURL !== script.href) return;
@@ -64,10 +124,8 @@ const FilePreview = (() => {
     const session = current;
     const token = event.data.token;
     const active = session?.token === token ? session : session?.alternates.get(token);
-    let cancelled = false;
-    const closed = () => cancelled || !active || current !== session || active.reader.signal.aborted ||
-      active.player.src !== active.src;
-    port.onmessage = () => { cancelled = true; };
+    const request = rangeRequest(session, active, port);
+    const { closed } = request;
     try {
       if (closed()) return port.postMessage(null);
       const { reader, player, type } = active;
@@ -76,9 +134,11 @@ const FilePreview = (() => {
       const { start, end, first } = range;
       if (!first && player instanceof HTMLMediaElement) await waitForPlayback(player, port, closed);
       if (closed()) return port.postMessage(null);
-      const bytes = await reader.read(start, end);
+      const bytes = player instanceof HTMLMediaElement
+        ? await readMedia(session, reader, range, request)
+        : await reader.read(start, end);
       if (closed()) {
-        bytes.fill(0);
+        bytes?.fill(0);
         return port.postMessage(null);
       }
       port.postMessage(bytes, [bytes.buffer]);
@@ -139,6 +199,7 @@ const FilePreview = (() => {
       shell.append(controls, notice);
     }
     const onSource = file => {
+      for (const request of session.waiting) request.cancel();
       if (!reader.signal.aborted) EpixPlayback.switchTransfer?.(player, file.transfer);
       container.dispatchEvent(new CustomEvent("playbacksource", { detail: file.entry || entry }));
     };
@@ -178,7 +239,9 @@ const FilePreview = (() => {
       container.replaceChildren();
       throw error;
     }
-    const active = current = { ...mediaSource(reader, type, player, fail), alternates: new Map() };
+    const active = current = {
+      ...mediaSource(reader, type, player, fail), alternates: new Map(), waiting: new Set(), info
+    };
     function fail(error) {
       if (current !== active) return;
       close();

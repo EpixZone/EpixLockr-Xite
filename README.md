@@ -330,6 +330,12 @@ Open **Transfer details** with the signal bars to inspect chunks, buffer
 health and peers for the selected source. Closing the panel keeps playback
 running. **Peer availability** remains available before playback starts.
 
+If a peer disconnects, Lockr keeps the player open and retries the missing
+audio or video range for up to 90 seconds. Playback continues from the same
+position when the data arrives. A paused player stays paused. Closing the
+preview, switching quality or losing access cancels pending retries.
+Lockr still checks access and the signed revision on every range.
+
 | Format | What the preview reads |
 | --- | --- |
 | MP3, M4A, AAC, Ogg, Opus, WebM audio, WAV, FLAC | The player requests audio as it plays. Seeking can skip chunks. |
