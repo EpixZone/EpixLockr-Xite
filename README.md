@@ -420,6 +420,29 @@ The manager and regular personal Lockr views require **xID** at startup. If xID
 is missing, EpixNet asks before downloading it. You can decline and try
 again later. The public Lockr index stays optional.
 
+## Verify a file creator
+
+Open a file in your Lockr and choose **Sign as creator**. Check the name,
+digest and selected xID before signing. Lockr publishes the signature with
+the file listing. No wallet transaction or new copy of the file is required.
+Choose **Remove signature** to withdraw the attribution from the current
+listing. People can keep earlier versions.
+
+On public files, anyone can see the signature. In the file dialog, Lockr
+checks the signature and confirms the signing address is still actively
+linked to that xID. Explore and Epix Discover check the creator separately
+from the person who submitted a listing. The badge verifies which xID
+signed this revision. It establishes neither copyright ownership nor
+authorization to receive payments.
+
+For encrypted files, unlock the file first. The signature stays inside
+the encrypted metadata. Lockr checks it for signed-in readers who can
+decrypt the file. Password guests do not perform identity lookups.
+Changing access without changing the bytes keeps the signature. Replacing
+the file, renaming it or rotating its encryption clears the signature.
+Older chunk-only files need to be uploaded in the current storage format
+before signing.
+
 ## Send a password link
 
 1. As the owner, unlock an encrypted file and choose **Share** and

@@ -1835,7 +1835,9 @@
     }
     const files = lockr.catalog.files.map(entry => {
       if (entry.envelope || !chosen.has(entry.id)) return entry;
-      return { ...entry, folder, name: name ?? entry.name };
+      const moved = { ...entry, folder, name: name ?? entry.name };
+      if (moved.name !== entry.name) delete moved.creator;
+      return moved;
     });
     return updatePublicLocation(lockr, { files }, folder);
   }
@@ -1846,6 +1848,7 @@
     const save = () => savePublicFiles(lockr, new Set([entry.id]), destination, name.value.trim());
     show("Move or rename public file", form("Save changes", save,
       field("File name", name), field("Public folder", destination),
+      ...(entry.creator ? [node("small", "Renaming clears the creator signature. Moving keeps it.")] : []),
       node("small", "This file stays public. To restrict future access, choose Encrypt file instead.")));
   }
 
@@ -2346,6 +2349,55 @@
       button("Remove", () => removeFile(lockr, entry), "danger"));
   }
 
+  function creatorStatus(verify) {
+    const status = node("small", "Checking creator signature…", "creator-status");
+    status.setAttribute("role", "status");
+    verify().then(xid => {
+      if (!xid) {
+        status.textContent = "No creator signature";
+        return;
+      }
+      status.replaceChildren(icon("moderation"), node("strong", "Verified creator · " + xid));
+      status.title = "This xID signed this file revision. Check usage rights separately.";
+    }).catch(() => { status.textContent = "Creator unverified. Reopen the file to check again."; });
+    return status;
+  }
+
+  function confirmCreator(lockr, entry, details, sign) {
+    const audience = entry.envelope
+      ? "The signature stays encrypted with the file details. Readers can see your xID."
+      : "Your xID and signature will be public. Anyone can check them against this revision.";
+    const description = sign ? audience : "This removes the signature from the current listing. Earlier copies may still show it.";
+    const submit = async () => {
+      if (library !== lockr) throw new Error("Reopen the file in your Lockr.");
+      const result = await lockr.setCreator(entry, sign);
+      if (library === lockr) {
+        close();
+        render();
+      }
+      return result;
+    };
+    show(sign ? "Sign as creator?" : "Remove creator signature?", node("strong", details.name),
+      node("small", size(entry.size) + " · File digest"), node("code", entry.sha512),
+      node("p", description), group("actions",
+        button(sign ? "Sign as " + lockr.xid : "Remove signature", submit, sign ? "primary" : "danger"),
+        button("Cancel", () => filePanel(lockr, entry))));
+  }
+
+  function creatorPanel(lockr, entry, details) {
+    if (picker || ![3, 4].includes(entry.layout)) return [];
+    const present = (entry.envelope ? details : entry).creator !== undefined;
+    const status = present ? creatorStatus(() => lockr.verifyCreator(entry)) : node("small", "No creator signature");
+    const row = group("actions creator", status);
+    if (lockr.own && present) {
+      row.append(button("Remove signature", () => confirmCreator(lockr, entry, details, false), "plain"));
+    } else if (lockr.own) {
+      row.append(lockr.usingXid ? button("Sign as creator", () => confirmCreator(lockr, entry, details, true), "plain")
+        : button("Select xID to sign", profile, "plain"));
+    }
+    return [row];
+  }
+
   function viewFile(lockr, entry, details) {
     const title = details.name;
     const peers = lockr !== guest && [3, 4].includes(entry.layout) ? peerPanel(lockr, entry) : null;
@@ -2363,7 +2415,7 @@
     else actions.append(button("Share", () => share(lockr, entry)));
     if (!picker && lockr.own) appendOwnerActions(actions, lockr, entry, details);
     show(title, node("p", lockrName(lockr) + " · " + size(entry.size) + (entry.envelope ? " · Encrypted" : " · Public")),
-      node("code", lockr.address), ...(details.path?.length ? [button(details.path.map(f => f.name).join(" / "), () => {
+      node("code", lockr.address), ...creatorPanel(lockr, entry, details), ...(details.path?.length ? [button(details.path.map(f => f.name).join(" / "), () => {
         if (entry.envelope) rememberName(entry, details);
         close();
         return select("folder", details.path.at(-1).id, entry.envelope ? "encrypted" : "public");
@@ -2927,7 +2979,7 @@
       close();
       return chooseXid();
     }));
-    show("Open public file", details, node("p", warning +
+    show("Open public file", details, creatorStatus(() => manager.fileCreator(file)), node("p", warning +
       "Only continue if you trust this source. Open in Lockr visits the source in a new tab.", "note"), content, actions);
   }
 

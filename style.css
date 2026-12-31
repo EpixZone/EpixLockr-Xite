@@ -126,6 +126,9 @@ dialog { width: min(540px, 94vw); max-height: 90dvh; color: inherit; border: 0; 
 dialog::backdrop { background: #092b2566 }
 dialog .heading { flex-wrap: nowrap; margin-bottom: 18px }
 #close { font-size: 26px; line-height: 1; border: none; color: var(--muted); padding: 4px 8px }
+.creator { justify-content: space-between; gap: 6px }
+.creator-status { display: flex; align-items: center; gap: 6px; overflow-wrap: anywhere }
+.creator-status strong, .creator-status .icon { color: var(--green) }
 #panel-body, form { display: grid; gap: 16px; grid-template-columns: minmax(0,1fr) }
 dialog input:not([type=checkbox]), #body input[type=search], select { width: 100%; padding: 11px; border-radius: 8px; background: white; border: 1px solid #bdcdc5 }
 label { display: grid; gap: 6px; font-weight: 550; font-size: 14px }

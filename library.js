@@ -1053,6 +1053,7 @@ const Files = (() => {
       const site = await this.cmd("siteInfo");
       check(this.own && site.settings?.own === true && site.privatekey === true &&
         (site.content?.address || site.address) === this.address, "Lockr owner required.");
+      return site;
     }
 
     async publish(report = skipReport) {
@@ -1466,6 +1467,8 @@ const Files = (() => {
         let { object, envelope } = entry;
         let storage = isObject(entry) ? { layout: entry.layout, sha512: entry.sha512 } : {};
         if (mode === "rotate") {
+          // A fresh ciphertext has a new digest and needs a new signature.
+          delete details.creator;
           const readers = this.recipients(policy, rule, fresh, view);
           ({ envelope, key } = cipher.sealV2({ hub: this.address, id, size, author: this.activeAuthor }, readers));
           object = batch.replacements.get(id);
@@ -1761,6 +1764,60 @@ const Files = (() => {
         check(catalog === this.catalog, "This listing changed. Reopen the file.");
         check(attempt === this.#unlockAttempt && seed === this.seed, changedIdentity);
       };
+    }
+
+    #creatorFile(entry) {
+      check(isObject(entry), "Choose a file with a signed revision.");
+      if (!entry.envelope) return entry;
+      const { name, type, creator } = this.details(entry);
+      return { ...entry, name, type, creator };
+    }
+
+    async verifyCreator(entry) {
+      const active = this.#entrySession(entry);
+      const xid = await identities.verifyCreator(this.cmd, this.address, this.#creatorFile(entry));
+      await objects.open(this.cmd, objects.path(this.publicFolders(), entry), entry);
+      if (!this.own) {
+        const current = await this.#currentFile(entry.id);
+        check(JSON.stringify(current) === JSON.stringify(entry), "Reopen the current version of this file.");
+      }
+      active();
+      return xid;
+    }
+
+    #withCreator(entry, creator) {
+      const key = this.fileKey(entry);
+      try {
+        const next = entry.envelope ? this.metadata(entry, key) : { ...entry };
+        if (creator) next.creator = creator;
+        else delete next.creator;
+        return entry.envelope ? thumbnailFields(entry, next, key, next.thumbnail) : next;
+      } finally { key?.fill(0); }
+    }
+
+    async setCreator(entry, publishClaim) {
+      this.requireClean();
+      const active = this.#entrySession(entry);
+      const site = this.site;
+      const guard = async () => {
+        const now = await this.owner();
+        check(now.auth_address === site.auth_address && selectedXid(now) === this.xid, changedIdentity);
+        active();
+      };
+      await guard();
+      const file = this.#creatorFile(entry);
+      check(publishClaim === true || (publishClaim === false && file.creator !== undefined));
+      let proof;
+      if (publishClaim) {
+        await objects.open(this.cmd, objects.path(this.publicFolders(), entry), entry);
+        await guard();
+        proof = await identities.signCreator(this.cmd, this.address, site, file);
+      }
+      active();
+      const catalog = { ...this.catalog, files: [...this.catalog.files] };
+      catalog.files[catalog.files.indexOf(entry)] = this.#withCreator(entry, proof);
+      await this.writeCatalog(catalog, guard);
+      return this.sign(catalog);
     }
 
     async setPlayback(entry, tracks) {
@@ -2226,6 +2283,7 @@ const Files = (() => {
       }
       const raw = JSON.parse(decoder.decode(cipher.decrypt(entry.envelope, key, -1, decode(entry.sealed))));
       const details = metadata(raw);
+      if (Object.hasOwn(raw, "creator")) details.creator = raw.creator;
       if (raw.thumbnail && entry.auxiliary) {
         details.thumbnail = pictures.descriptor(raw.thumbnail, true);
         check(details.thumbnail.id === entry.auxiliary);

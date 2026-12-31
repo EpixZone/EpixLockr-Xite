@@ -91,6 +91,7 @@ function uploadNode(files) {
 async function fixture(resumable = false) {
   const photos = folder("Photos"), archives = folder("Archives");
   const directory = { ...template, indexed: true, pages: [], folders: [photos, archives] };
+  const signatures = new Map();
   const files = new Map([[catalogPath, Buffer.from(JSON.stringify(directory))]]);
   const root = { address, files: {}, files_optional: {}, includes: {} };
   const uploads = uploadNode(files);
@@ -134,6 +135,18 @@ async function fixture(resumable = false) {
       calls.push({ cmd, path });
       switch (cmd) {
         case "serverInfo": return { file_upload: resumable };
+        case "xidResolveName":
+          return { name: "owner", tld: "epix", identities: [
+            { address: owner, active: true, revoked_at: 0, revoked_at_time: 0 }] };
+        case "ecdsaSign": {
+          assert.ok(own);
+          const signature = Buffer.alloc(65, signatures.size).toString("base64");
+          signatures.set(signature, args[0]);
+          return signature;
+        }
+        case "ecdsaVerify":
+          assert.equal(args[1], owner);
+          return signatures.get(args[2]) === args[0];
         case "fileUpload": {
           assert.ok(resumable && own && published.has(disk.pageFor(path)));
           return uploads.request(args);
@@ -185,6 +198,55 @@ async function fixture(resumable = false) {
   }
   return { ...await client(owner), uploads, files, root, sign, client, photos: photos.id, archives: archives.id };
 }
+
+test("creator signatures persist across owner and visitor sessions without fetching the payload", async () => {
+  const { library, client, photos, uploads } = await fixture(true);
+  await library.upload(note, null, noop, { folder: photos });
+  const [original] = library.catalog.files;
+  uploads.events.length = 0;
+  await library.setCreator(original, true);
+  assert.deepEqual(uploads.events, []);
+  await assert.rejects(library.setCreator(original, true), /changed/);
+  const visitor = await client();
+  const file = await visitor.library.findFile(original.id);
+  assert.equal(await visitor.library.verifyCreator(file), "owner.epix");
+  assert.deepEqual(visitor.paths("fileReadRange"), []);
+  await assert.rejects(visitor.library.setCreator(file, false), /owner/);
+  const reopened = (await client(owner)).library;
+  const entry = await reopened.findFile(file.id);
+  assert.equal(await reopened.verifyCreator(entry), "owner.epix");
+  await reopened.setCreator(entry, false);
+  assert.equal(reopened.catalog.files[0].creator, undefined);
+  await assert.rejects(visitor.library.verifyCreator(file), /current version/);
+});
+
+test("private creator signatures stay encrypted and expire with the ciphertext", async () => {
+  const { library, client, files, calls } = await fixture(true);
+  const visitor = await client();
+  await announceKeys(visitor.library, library);
+  const secret = await privateFolder(library, [reader]);
+  await library.upload(note, [], noop, { folder: secret });
+  const [entry] = library.catalog.files;
+  await library.setCreator(entry, true);
+  const [signed] = library.catalog.files;
+  assert.equal(signed.sha512, entry.sha512);
+  const proof = library.details(signed).creator;
+  assert.equal(proof.xid, "owner.epix");
+  for (const bytes of files.values()) {
+    assert.ok(!bytes.includes(proof.xid) && !bytes.includes(proof.signature));
+  }
+  const payload = calls.find(call => call.cmd === "ecdsaSign").path;
+  assert.ok(!payload.includes(note.name) && !payload.includes(note.type));
+  await visitor.library.refresh();
+  const shared = await visitor.library.findFile(entry.id);
+  assert.equal(await visitor.library.verifyCreator(shared), proof.xid);
+  const policy = library.policy();
+  policy.folders[0].people = [];
+  await library.applyAccess(library.previewAccess(policy));
+  const [rotated] = library.catalog.files;
+  assert.notEqual(rotated.sha512, entry.sha512);
+  assert.equal(library.details(rotated).creator, undefined);
+});
 
 test("opening a Lockr, browsing a folder and following a link read only their own indexes", async () => {
   const { library, client, photos, archives, files, root } = await fixture();

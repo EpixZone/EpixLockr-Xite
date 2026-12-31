@@ -258,7 +258,48 @@ const LockrIdentity = (() => {
     return { publish: { status: result === "ok" ? "published" : "local_only" } };
   }
 
-  return { read, post, isName, lookup, directory };
+  // A creator signs one revision, independently of anyone listing the file.
+  // Never pass private names or types to the signing or verification command.
+  function creatorPayload(address, file, { xid, author }) {
+    check(cipher.isLockrAddress(address) && [3, 4].includes(file.layout));
+    check(typeof file.id === "string" && /^[a-f0-9]{32}$/.test(file.id));
+    check(typeof file.sha512 === "string" && /^[a-f0-9]{64}$/.test(file.sha512));
+    check(Number.isSafeInteger(file.size) && file.size > 0 && acl.validLabel(file.name, 255));
+    check(file.type === undefined || (typeof file.type === "string" && file.type.length <= 160));
+    const revision = [1, address, file.id, file.sha512, file.size];
+    const labels = [file.name, file.type || ""];
+    if (file.envelope) {
+      return JSON.stringify(["Epix Lockr private file creator", ...revision,
+        cipher.digest(JSON.stringify(labels)), xid, author]);
+    }
+    return JSON.stringify(["Epix Lockr file creator", ...revision, ...labels, xid, author]);
+  }
+
+  async function verifyCreator(cmd, address, file) {
+    const proof = file.creator;
+    check(fields(proof, ["v", "xid", "author", "signature"]) && proof.v === 1);
+    const { xid, author, signature } = proof;
+    check(isName(xid) && isSigner(author) && typeof signature === "string" && /^[A-Za-z0-9+/]{87}=$/.test(signature));
+    const data = creatorPayload(address, file, proof);
+    check(await cmd("ecdsaVerify", [data, author, signature]) === true, "The file signature did not match.");
+    check((await linkedKeys(cmd, xid)).get(author), "The creator needs an active linked identity.");
+    return xid;
+  }
+
+  async function signCreator(cmd, address, site, file) {
+    const selectedKey = selected(site, address);
+    check(selectedKey, "Select a linked xID first.");
+    const { name: xid, author } = selectedKey;
+    check((await linkedKeys(cmd, xid)).get(author), "Select an active xID signer.");
+    const proof = { v: 1, xid, author };
+    const current = selected(await cmd("siteInfo"), address);
+    check(current?.name === xid && current.author === author, changed);
+    proof.signature = await cmd("ecdsaSign", [creatorPayload(address, file, proof)]);
+    await verifyCreator(cmd, address, { ...file, creator: proof });
+    return proof;
+  }
+
+  return { read, post, isName, lookup, directory, verifyCreator, signCreator };
 })();
 
 if (typeof module !== "undefined") module.exports = LockrIdentity;

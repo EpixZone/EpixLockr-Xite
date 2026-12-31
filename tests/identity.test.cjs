@@ -210,3 +210,37 @@ test("a concurrent replacement is preserved and never published by a stale page"
   assert.equal(node.raw, "newer");
   assert.equal(node.calls.includes("sitePublish"), false);
 });
+
+const revision = { id: "ab".repeat(16), layout: 3, sha512: "cd".repeat(32), size: 89,
+  name: "My drawing.png", type: "image/png" };
+
+test("a creator proof belongs to a specific file, Lockr, signer and active xID", async () => {
+  const node = wrapper();
+  const creator = await identity.signCreator(node.cmd, address, site, revision);
+  const file = { ...revision, creator };
+  const verify = (row, source = address) => identity.verifyCreator(node.cmd, source, row);
+  assert.equal(await verify(file), name);
+  await assert.rejects(verify(file, first));
+  for (const change of [{ id: "12".repeat(16) }, { sha512: "34".repeat(32) }, { size: 90 },
+    { name: "Copy.png" }, { type: "text/plain" }, { layout: 2 }, { envelope: {} }]) {
+    await assert.rejects(verify({ ...file, ...change }));
+  }
+  for (const change of [{ v: 2 }, { author: second }, { xid: "other.epix" }, { signature: "" }, { extra: true }]) {
+    await assert.rejects(verify({ ...file, creator: { ...creator, ...change } }));
+  }
+  const key = node.snapshot.identities[0];
+  for (const change of [{ active: false }, { revoked_at: 1 }, { revoked_at_time: 1 }, { active: undefined }]) {
+    node.snapshot.identities = [{ ...key, ...change }];
+    await assert.rejects(verify(file));
+    await assert.rejects(identity.signCreator(node.cmd, address, site, file));
+  }
+  node.snapshot.identities = [key, key];
+  await assert.rejects(verify(file));
+});
+
+test("a switched xID cannot authorize a creator signature", async () => {
+  const node = wrapper();
+  node.current = other;
+  await assert.rejects(identity.signCreator(node.cmd, address, site, revision), /changed/);
+  assert.ok(!node.calls.includes("ecdsaSign"));
+});
