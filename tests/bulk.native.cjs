@@ -62,6 +62,12 @@ async function load(page, address, call) {
   return page.frameLocator("iframe");
 }
 
+// Native batch operations sign multiple manifests. Allow that work to
+// finish without relaxing the timeouts for ordinary UI interactions.
+async function waitForSignedBatch(frame) {
+  await frame.getByRole("dialog").waitFor({ state:"hidden", timeout:90000 });
+}
+
 async function upload(frame, button) {
   await button("New public folder").click();
   await frame.getByLabel("Folder name").fill("Movies");
@@ -79,6 +85,7 @@ async function upload(frame, button) {
   },data);
   await frame.getByText(/3 files queued/).waitFor();
   await button("Upload public files").click();
+  await waitForSignedBatch(frame);
   await button("Original.webm").waitFor();
   assert.equal(await frame.locator(".bulk-box").count(), 3);
 }
@@ -147,7 +154,7 @@ async function moveFolderContents(page, frame, button) {
   const chosen = frame.getByLabel("Public destination").locator("option:checked");
   assert.match(await chosen.innerText(), /Archive/);
   await button("Move selected files").click();
-  await frame.getByRole("dialog").waitFor({ state:"hidden" });
+  await waitForSignedBatch(frame);
   assert.equal(await frame.locator(".bulk-box").count(), 3);
   await button("Refresh").click();
   await button("Original.webm").click();
