@@ -180,6 +180,37 @@ copies can retain earlier results.
   covers the exact text, author, display name, timestamp, Lockr address,
   room and message ID.
 
+## Add or remove files with a file manager
+
+1. In your own indexed Lockr, open a folder and choose **Explorer folder**.
+   Copy the displayed path, relative to your EpixNet profile. Use the same
+   manager and local profile for later edits. The folder picker needs a
+   local EpixNet node with `fileImport` support.
+2. Add, replace or remove individual files in that directory. Create
+   subfolders in Lockr. Use **Upload** for public formats that Lockr
+   stores under opaque names. Each folder holds up to 4,096 files.
+3. Return to **Folders** or the open folder. **Open folder** takes you to
+   pending changes. Choose **Review changes**, check the names and select
+   **Sign & Publish**. To check even files with preserved timestamps and
+   sizes, choose **Explorer folder** and **Check now**.
+4. Confirm removals separately. An absent optional file might only have
+   been evicted from this device. A missing directory or a partial preview
+   does not remove anything. A rename in the file manager appears as a
+   removal and an addition. Use Lockr to move files and preserve links.
+
+**Public folders** use the real `data/public/<folder>` directory under
+your Lockr. Only put files intended for public access here. Lockr hashes
+the files in place and publishes optional declarations. Replacing a file
+at the same path keeps its link.
+
+**Encrypted folders** use a local inbox outside every Xite. Unlock the
+folder with your linked identity first. New files inherit its readers
+and groups. Replacements keep their individual access rules and get new
+encrypted objects. **The originals remain on disk in plaintext** until
+you remove them. Removing an inbox original alone does not revoke access.
+If you only wanted to clear a local copy, leave its removal unchecked.
+Never put private originals in `data/public/` or any Xite directory.
+
 ## Work with several files
 
 - Drop local files into an open folder or choose multiple files in **Upload**.

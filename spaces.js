@@ -62,6 +62,9 @@ const Spaces = (() => {
       fileGet: root || catalog || chunk || ((page || data || manifest) && params.required === false),
       fileNeed: chunk || page || named,
       fileReadRange: named,
+      fileImport: objects.importFolder(path, params.source) &&
+        ["list", "prepare", "hash", "read"].includes(params.action) &&
+        (params.action !== "read" || params.source === "inbox"),
       fileUpload: named && ["begin", "append", "read", "finish", "cancel"].includes(params.action),
       fileTransferStats: named || (typeof path === "string" && CHUNK.test(path)),
       fileJoin: validJoin(named, params),

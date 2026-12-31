@@ -1153,6 +1153,8 @@ const Files = (() => {
       const moves = this.catalog.files.filter(file => previous.has(file.id) && next.get(file.id) !== previous.get(file.id));
       const sources = moves.map(file => previous.get(file.id));
       const copies = moves.filter(file => next.has(file.id));
+      const affected = [...sources, ...copies.map(file => next.get(file.id))];
+      await objects.checkPublic(this.cmd, affected, this.catalog, this.publicFolders());
       check(moves.every(file => next.has(file.id) || file === remove), "Remove one file at a time.");
       const written = [];
       try {
@@ -1173,9 +1175,9 @@ const Files = (() => {
     }
 
     async sign(catalog, publish = true, edits = []) {
-      await objects.seal(this.cmd, this.address, edits);
+      if (edits.length) await objects.seal(this.cmd, this.address, edits, catalog, publicTree.index(catalog));
       await this.store?.removeObsolete();
-      await objects.sign(this.cmd, "content.json");
+      await objects.sign(this.cmd, "content.json", this.store && this.address);
       this.catalog = this.store ? { ...catalog, pages: this.store.directory.pages,
         protected: this.store.directory.protected, revision: this.store.directory.revision } : catalog;
       this.raw = this.pending || JSON.stringify(catalog);
@@ -1615,6 +1617,7 @@ const Files = (() => {
       validateCatalog(catalog, this.address);
       entry.layout = 3;
       const target = objects.paths(catalog, this.publicFolders()).get(entry.id);
+      await objects.checkPublic(this.cmd, [target], this.catalog, this.publicFolders());
       await objects.prepare(this.cmd, this.address, [target]);
       const parts = [];
       try {
@@ -1812,6 +1815,7 @@ const Files = (() => {
       };
       active();
       const target = objects.paths(catalog, this.publicFolders()).get(entry.id);
+      await objects.checkPublic(this.cmd, [target], this.catalog, this.publicFolders(), target);
       await objects.prepare(this.cmd, this.address, [target]);
       const edits = [target];
       const transfer = new objects.Transfer(this.cmd, target, draft.upload, objects.storedSize(entry));
@@ -1852,6 +1856,125 @@ const Files = (() => {
       await transfer.cancel().catch(() => {});
       return result;
     }
+
+    // Explorer changes form a single reviewed folder update. Keep the public
+    // payloads in place. Private inputs never enter the Xite unencrypted.
+    async importFolder(plan, report, removeMissing = false) {
+      const { folder, changes, verify } = plan;
+      this.requireClean();
+      check(this.store && folder.lockr === this && changes.length, "Reopen this folder.");
+      await this.owner();
+      await verify();
+      const selected = changes.filter(change => change.row || removeMissing);
+      check(selected.length, "Select changes to publish.");
+      const removing = new Set(selected.filter(change => change.entry).map(change => change.entry.id));
+      const existing = this.catalog.files.filter(entry => !removing.has(entry.id));
+      const incoming = selected.filter(change => change.row);
+      check(existing.length + incoming.length <= MAX_FILES, capacityError);
+      const retired = [], edits = [], staged = [];
+      const catalog = { ...this.catalog, files: existing };
+      for (const { entry } of selected) {
+        if (!entry) continue;
+        const thumb = thumbnailOf(entry);
+        if (thumb) retired.push(pictures.retired(thumb));
+        if (entry.envelope) {
+          check(entry.layout === 4);
+          retired.push({ id: entry.object ?? entry.id, count: 1, publicFile: objects.path(null, entry) });
+        }
+      }
+      if (retired.length) catalog.retired = retired;
+      try {
+        if (folder.encrypted) {
+          await this.#importPrivate({ folder, incoming, removing, catalog, edits, staged, report });
+        } else {
+          for (const change of selected) edits.push(folder.path + "/" + change.name);
+          await this.#importPublic(folder, incoming, catalog, report);
+          await verify();
+          await objects.prepare(this.cmd, this.address, edits);
+        }
+        await report(incoming.length, incoming.length, "finishing");
+        await this.writeCatalog(catalog, verify);
+      } catch (error) {
+        // Roll back only new ciphertext objects. Never delete an Explorer input.
+        for (const path of staged) await this.cmd("fileDelete", [path]).catch(() => null);
+        throw error;
+      }
+      if (!folder.encrypted) {
+        for (const item of selected) {
+          if (item.row) continue;
+          const inner_path = folder.path + "/" + item.name;
+          check(await this.cmd("fileDelete", { inner_path, only_if_missing: true }) === "ok",
+            "Check the missing file before signing.");
+        }
+      }
+      return this.sign(catalog, true, edits);
+    }
+
+    async #importPublic(folder, incoming, catalog, report) {
+      const added = [];
+      for (const { entry, row } of incoming) {
+        await report(added.length, incoming.length, "files", row.name);
+        const sha512 = await folder.hash(row);
+        added.push({
+          id: entry?.id ?? acl.id(), created: Date.now(), ...metadata(row),
+          folder: folder.folder, size: row.size, layout: 3, sha512
+        });
+      }
+      catalog.files = [...added, ...catalog.files];
+      acl.checkFolderCounts(catalog.files.filter(file => !file.envelope));
+      validateCatalog(catalog, this.address);
+    }
+
+    async #importPrivate({ folder, incoming, removing, catalog, edits, staged, report }) {
+      const policy = this.policy();
+      const byId = new Map(policy.files.map(rule => [rule.id, rule]));
+      const rules = incoming.map(({ entry, source }) => {
+        const previous = entry ? byId.get(entry.id) : null;
+        // A replacement keeps its file-specific restrictions. New files
+        // inherit exactly the same folder grants as a normal private upload.
+        if (entry) check(previous?.folder === folder.folder && previous.source?.directory === source.directory);
+        const base = previous || { id: acl.id(), folder: folder.folder, groups: [], people: [] };
+        return { ...base, source };
+      });
+      policy.files = [...policy.files.filter(rule => !removing.has(rule.id)), ...rules];
+      const next = acl.validate(acl.pin(policy, []), this.activeAuthor);
+      catalog.access = this.sealPolicy(next);
+      const view = acl.resolve(next);
+      const fresh = await this.freshContacts(next);
+      const entries = rules.map((rule, index) => ({
+        id: rule.id, size: incoming[index].row.size, created: Date.now(), layout: 4, object: acl.id()
+      }));
+      for (const entry of entries) edits.push(objects.path(null, entry));
+      await objects.prepare(this.cmd, this.address, edits);
+      for (const [i, entry] of entries.entries()) {
+        const file = folder.file(incoming[i].row);
+        const rule = rules[i];
+        const readers = this.recipients(next, rule, fresh, view);
+        const details = { ...metadata(file), path: view.path(rule.folder) };
+        const caption = file.name + " · " + (i + 1) + " of " + entries.length;
+        const progress = (done, total) => report(done, total, "encrypting", caption);
+        const transfer = new objects.Transfer(this.cmd, edits[i], entry.object, file.size + chunks(file.size) * cipher.OVERHEAD);
+        const { key, envelope } = cipher.sealV2({
+          hub: this.address, id: entry.id, size: entry.size, author: this.activeAuthor
+        }, readers);
+        try {
+          entry.envelope = envelope;
+          entry.sealed = encode(cipher.encrypt(envelope, key, -1, encoder.encode(JSON.stringify(details))));
+          await transfer.begin("{}");
+          await this.#transferFile(transfer, file, progress, entry, key, () => folder.active());
+          entry.sha512 = await transfer.finish();
+          staged.push(edits[i]);
+        } finally {
+          key.fill(0);
+          transfer.close();
+          await transfer.cancel().catch(() => {});
+        }
+      }
+      catalog.files = [...entries, ...catalog.files];
+      const verified = await this.freshContacts(next);
+      for (const rule of rules) this.recipients(next, rule, verified, view);
+    }
+
 
     async #checkUpload(file, recipients, options) {
       this.requireClean();

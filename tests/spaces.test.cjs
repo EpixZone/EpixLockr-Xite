@@ -331,3 +331,20 @@ test("bulk pins target only payload paths in the managed personal Lockr", async 
     assert.deepEqual(paramsFor(action), [request]);
   }
 });
+
+test("Explorer access stays inside the active personal Lockr and its own import folders", async () => {
+  const { manager, paramsFor } = fixture();
+  const run = manager.forOwner(legacy);
+  await run("siteInfo");
+  const prefix = "merged-EpixLockr/" + legacy + "/";
+  const inbox = "imports/" + "a".repeat(32);
+  for (const [source, inner_path] of [["inbox", inbox], ["public", "data/public/Albums"]]) {
+    await run("fileImport", { action: "list", source, inner_path });
+    assert.equal(paramsFor("fileImport").at(-1).inner_path, prefix + inner_path);
+  }
+  for (const inner_path of [inbox, "data/public/objects/aa", "data/users/keys", "data/public/../private", "../x", prefix + inbox]) {
+    await assert.rejects(run("fileImport", { action: "list", source: "public", inner_path }));
+  }
+  await assert.rejects(run("fileImport", { action: "read", source: "public", inner_path: "data/public/Albums" }));
+  await assert.rejects(run("fileImport", { action: "list", source: "inbox", inner_path: inbox + "/../private" }));
+});

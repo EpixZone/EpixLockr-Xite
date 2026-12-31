@@ -238,6 +238,14 @@ Its `access` field holds a single encrypted box. Each box contains at most
 larger policies or more than 4,096 file rules. Only the owner loads these
 documents, from local storage. Readers receive file and folder grants separately.
 
+Files imported from a local inbox have an optional `source` in the
+encrypted owner rule. It contains the original `name`, an opaque local
+`directory` ID and a `revision` token. No absolute path or import record
+is added to a reader grant. An edit only replaces a file with a matching
+source in the same folder. It retains the rule's grants and exclusions,
+generates a fresh file key and retires the old object. Local originals
+remain unencrypted outside the Xite.
+
 Version 2 holds a page count and encrypted header. The header authenticates
 the ordered list of SHA-256 hashes of the pages’ base64 ciphertext strings.
 The header scope is the JSON serialization of `["owner-policy-index",scope]`.

@@ -396,3 +396,10 @@ dialog .file-thumbnail {
   .bulk-tools button { padding: 6px 8px; font-size: 13px }
   .bulk-tools:has(.primary) { width: 100% }
 }
+
+.explorer:not(:empty) { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin-top: 10px }
+.explorer .actions:not(:empty) { padding: 6px 8px 6px 14px; border-radius: 12px; background: #e1f0e7; color: var(--dark) }
+.explorer-path { display: block; border-radius: 9px; background: #edf4ee; padding: 12px; user-select: all }
+.explorer-list { max-height: min(36vh, 360px); overflow: auto }
+.explorer-list strong { overflow-wrap: anywhere; min-width: 0 }
+.explorer-list small { flex: none }

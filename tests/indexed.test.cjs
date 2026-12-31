@@ -1506,3 +1506,175 @@ test("large private policies stay optional across group edits, rollback, reopeni
   assert.equal(reopened.catalog.files[0].id, entry.id);
   assert.throws(() => visitor.library.details(reopened.catalog.files[0]), /not shared/);
 });
+
+// Use the real catalog and crypto. Only the host directory calls are faked.
+function explorer(node, encrypted = false) {
+  const { library, files, photos } = node;
+  const originals = encrypted ? new Map() : files;
+  const prefix = encrypted ? "" : "data/public/Photos/";
+  const command = library.cmd;
+  const state = { exists: true, directory_id: "f".repeat(64), partial: false };
+  const widths = [];
+  library.cmd = async (name, params) => {
+    if (name === "fileDelete" && params.only_if_missing) {
+      assert(!files.has(params.inner_path));
+      return "ok";
+    }
+    if (name !== "fileImport") return command(name, params);
+    const { action, revision } = params;
+    assert.equal(params.source, encrypted ? "inbox" : "public");
+    assert.equal(params.inner_path, encrypted ? "imports/" + photos : prefix.slice(0, -1));
+    if (action === "list") {
+      const rows = [];
+      for (const [path, data] of originals) {
+        if (!path.startsWith(prefix) || path.endsWith("content.json")) continue;
+        rows.push({ name: path.slice(prefix.length), size: data.length, revision: declaration(data).sha512,
+          modified: 2, partial: state.partial });
+      }
+      return { ...state, files: rows, manifest_modified: 1 };
+    }
+    const data = originals.get(prefix + params.name);
+    assert.equal(revision, declaration(data).sha512);
+    if (action === "hash") return declaration(data);
+    assert.equal(action, "read");
+    assert(encrypted);
+    widths.push(params.length);
+    return data.subarray(params.offset, params.offset + params.length).toString("base64");
+  };
+  const { FolderImport } = require("../upload-queue.js");
+  return { state, widths, put: (name, data) => originals.set(prefix + name, Buffer.from(data)),
+    drop: name => originals.delete(prefix + name),
+    open: () => new FolderImport(library, photos, encrypted, encrypted && library.policy()) };
+}
+
+test("Explorer updates a public folder in place and never removes a file without approval", async () => {
+  const node = await fixture(true);
+  const { library, photos, client, files, uploads } = node;
+  const diskView = explorer(node);
+  diskView.put("one.txt", "one");
+  diskView.put("two.txt", "two");
+  const first = await diskView.open().scan();
+  assert.equal(first.changes.length, 2);
+  assert.equal(node.paths("siteSign").length, 0);
+  diskView.put("one.txt", "new");
+  await assert.rejects(library.importFolder(first, noop), /changed during review/);
+  await library.importFolder(await diskView.open().scan(), noop);
+  const [entry] = library.catalog.files;
+  assert.equal(entry.folder, photos);
+  assert.equal(entry.layout, 3);
+  assert.equal(uploads.events.length, 0);
+  const viewer = (await client()).library;
+  assert.equal((await viewer.findFile(entry.id)).name, "one.txt");
+  const watch = diskView.open();
+  assert.deepEqual((await watch.scan()).changes, []);
+  diskView.put("one.txt", "abc");
+  diskView.drop("two.txt");
+  const next = await watch.scan();
+  assert.deepEqual(next.changes.map(item => item.kind), ["Modified", "Missing"]);
+  await library.importFolder(next, noop, true);
+  assert.equal(library.catalog.files.length, 1);
+  assert.equal(library.catalog.files[0].id, entry.id);
+  assert.equal(library.catalog.files[0].sha512, declaration(Buffer.from("abc")).sha512);
+  diskView.drop("one.txt");
+  const removal = await diskView.open().scan();
+  await assert.rejects(library.importFolder(removal, noop), /Select changes/);
+  diskView.put("one.txt", "restored");
+  await assert.rejects(library.importFolder(removal, noop, true), /changed during review/);
+  assert.equal(files.get("data/public/Photos/one.txt").toString(), "restored");
+  diskView.state.partial = true;
+  assert.deepEqual((await diskView.open().scan()).changes, []);
+  diskView.state.exists = false;
+  assert.equal(await diskView.open().scan(), null);
+});
+
+test("private Explorer imports stream chunks, inherit group grants and remember only their source directory", async () => {
+  const node = await fixture(true);
+  const { library, photos, client, files } = node;
+  const visitor = (await client()).library;
+  await announceKeys(visitor, library);
+  const team = Access.id();
+  const policy = library.policy();
+  policy.groups.push({ id: team, name: "Editors", members: [reader] });
+  policy.folders.push({ ...folder("Private"), id: photos, groups: [team], people: [] });
+  await library.applyAccess(library.previewAccess(policy));
+  const source = explorer(node, true);
+  const file = "Only here.txt";
+  const secret = "private document body";
+  const data = Buffer.concat([Buffer.alloc(1048576, 97), Buffer.from(secret)]);
+  source.put(file, data);
+  const progress = [];
+  await library.importFolder(await source.open().scan(), (done, total, phase) => progress.push(phase));
+  const [entry] = library.catalog.files;
+  assert.equal(entry.layout, 4);
+  assert.equal(entry.envelope.boxes.length, 2);
+  assert.deepEqual(source.widths, [1048576, secret.length]);
+  assert(progress.includes("encrypting"));
+  assert.deepEqual((await source.open().scan()).changes, []);
+  for (const raw of files.values()) {
+    assert(!raw.includes(secret));
+    assert(!raw.includes(file));
+  }
+  await visitor.refresh();
+  const shared = await visitor.findFile(entry.id);
+  assert.deepEqual(Buffer.from(await (await visitor.download(shared, noop)).arrayBuffer()), data);
+  const oldPath = disk.path(null, entry);
+  source.put(file, "replacement");
+  const changes = await source.open().scan();
+  assert.equal(changes.changes[0].kind, "Modified");
+  await library.importFolder(changes, noop);
+  assert.equal(library.catalog.files[0].id, entry.id);
+  assert.equal(files.has(oldPath), false);
+  await visitor.refresh();
+  assert.equal(await (await visitor.download(await visitor.findFile(entry.id), noop)).text(), "replacement");
+  source.drop(file);
+  source.state.directory_id = "e".repeat(64);
+  assert.deepEqual((await source.open().scan()).changes, []);
+  source.state.directory_id = "f".repeat(64);
+  await library.importFolder(await source.open().scan(), noop, true);
+  assert.equal(library.catalog.files.length, 0);
+  assert.equal(library.policy().files.length, 0);
+});
+
+test("a normal upload cannot silently publish other files dropped in Explorer", async () => {
+  const node = await fixture(true);
+  const { library, photos } = node;
+  const diskView = explorer(node);
+  const command = library.cmd;
+  library.cmd = (name, params) => name === "serverInfo"
+    ? Promise.resolve({ file_import: true, file_upload: true }) : command(name, params);
+  diskView.put("review.txt", "not approved");
+  const overview = require("../upload-queue.js").FolderImport.overview(library);
+  const { watch } = overview.find(({ watch }) => watch.folder === photos);
+  assert.equal((await watch.scan()).changes[0].name, "review.txt");
+  await assert.rejects(library.upload(note, null, noop, { folder: photos }), /Review local changes/);
+  assert.equal(node.paths("siteSign").length, 0);
+  await library.importFolder(await watch.scan(), noop);
+  await library.upload(note, null, noop, { folder: photos });
+  assert.equal(library.catalog.files.length, 2);
+});
+
+test("a late Explorer addition cannot enter a pinned folder page", async () => {
+  const node = await fixture(true);
+  const { library, photos } = node;
+  const diskView = explorer(node);
+  const command = library.cmd;
+  library.cmd = (name, params) => {
+    if (name === "siteSign" && params.inner_path.endsWith("/Photos/content.json")) {
+      diskView.put("late.txt", "not reviewed");
+    }
+    return command(name, params);
+  };
+  await assert.rejects(library.upload(note, null, noop, { folder: photos }), /Review local changes/);
+  assert.equal(node.paths("sitePublish").length, 0);
+});
+
+test("a new Lockr cannot sign loose Explorer files as required root files", () => {
+  const source = require("node:fs");
+  for (const file of ["content.json", "content.json-default"]) {
+    const root = JSON.parse(source.readFileSync(require("node:path").join(__dirname, "..", file)));
+    const ignore = new RegExp(root.ignore);
+    assert.match("data/public/Empty/copied.txt", ignore);
+    assert.match("data/staging/part.bin", ignore);
+    assert.doesNotMatch("data/catalog.json", ignore);
+  }
+});

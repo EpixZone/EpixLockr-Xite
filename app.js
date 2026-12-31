@@ -156,6 +156,12 @@
     return (done, total, phase, caption = "") => {
       const prefix = caption ? caption + " · " : "";
       control.hidden = !stop || phase === "finishing";
+      if (phase === "encrypting") {
+        bar.max = total;
+        bar.value = done;
+        text.textContent = prefix + "Encrypting · " + Math.floor(100 * done / total) + "%";
+        return;
+      }
       if (phase === "files") {
         bar.max = total;
         bar.value = done;
@@ -1239,6 +1245,147 @@
     return library.own ? "Create a folder to upload your first file." : "No folders to show yet.";
   }
 
+  function reviewExplorer(plan) {
+    if (!plan) throw new Error("The local folder is unavailable.");
+    const { folder, changes } = plan;
+    if (!changes.length) return "No local changes found.";
+    const missing = changes.filter(item => !item.row).length;
+    const rows = group("rows explorer-list");
+    for (const item of changes) {
+      rows.append(group("row", node("small", item.kind), node("strong", item.name, "grow"),
+        node("small", size((item.row || item.entry).size))));
+    }
+    const title = folder.encrypted ? "Encrypt, sign and publish" : "Sign and publish public files";
+    const details = [node("strong", fileCount(changes.length) + " to review"), rows];
+    if (folder.encrypted) {
+      const policy = library.policy();
+      const readers = Access.resolve(policy).people(policy.folders.find(f => f.id === folder.folder));
+      details.push(node("p", "New files inherit folder access. " + grantSummary(readers) +
+        ". Replacements keep their individual permissions. Originals stay on this device in plaintext."));
+    } else {
+      details.push(node("p", "Anyone with the link can read these files. Each file downloads on demand."));
+    }
+    const confirm = Object.assign(node("input"), { type: "checkbox" });
+    const approve = button("Sign & Publish", async () => {
+      const lockr = folder.lockr;
+      if (lockr !== library) throw new Error("Open the folder again.");
+      approve.disabled = true;
+      confirm.disabled = true;
+      try {
+        return await lockr.importFolder(plan, transferMeter(), confirm.checked);
+      } finally {
+        close();
+        render();
+      }
+    }, "primary");
+    if (missing) {
+      details.push(node("p", "A missing local copy can still be shared by peers. Leave this unchecked to keep its listing."),
+        group("choice", field("Confirm removal of " + fileCount(missing) + " from this Lockr", confirm)));
+      approve.disabled = missing === changes.length;
+      confirm.onchange = () => { approve.disabled = missing === changes.length && !confirm.checked; };
+    }
+    show(title, ...details, group("actions", approve, button("Cancel", close)));
+  }
+
+  async function explorerPath(folder) {
+    const path = await folder.prepare();
+    const location = node("code", path, "explorer-path");
+    const instructions = folder.encrypted
+      ? "This local folder is outside your Xite. Originals stay here in plaintext. Lockr encrypts them before publishing."
+      : "Only put public files here. Use Upload for other formats or for private files.";
+    show("Explorer folder", node("p", "Open this path inside your EpixNet profile folder."), location,
+      node("p", instructions, "note"),
+      node("p", "Copy files here, then return to this folder in Lockr to review changes. Removing a local file also requires confirmation."),
+      group("actions", button("Copy path", async () => {
+        await navigator.clipboard.writeText(path);
+        return "Path copied.";
+      }), button("Check now", async () => reviewExplorer(await folder.scan(true)), "primary")));
+  }
+
+  async function canImport(lockr) {
+    try { return (await lockr.cmd("serverInfo"))?.file_import === true; }
+    catch { return false; }
+  }
+
+  // Tie polling to the current view. A detached panel or an identity
+  // change cannot display results belonging to the previous owner.
+  async function watchExplorer(body, policy) {
+    const lockr = library, id = folderId, encrypted = folderType === "encrypted";
+    if (!lockr.indexed || lockr.catalog.retired) return;
+    const strip = group("explorer");
+    const banner = group("actions");
+    banner.setAttribute("role", "status");
+    body.append(strip);
+    let folder;
+    try {
+      if (!await canImport(lockr) || !strip.isConnected) return;
+      folder = new UploadQueue.FolderImport(lockr, id, encrypted, policy);
+    } catch { return; }
+    strip.append(button("Explorer folder", () => explorerPath(folder), "plain", "folder"), banner);
+    const review = button("Review changes", async () => reviewExplorer(await folder.scan()), "primary");
+    let last;
+    async function scan() {
+      if (!strip.isConnected || library !== lockr) return;
+      if (!busy && !panel.open && !document.hidden) {
+        try {
+          const plan = await folder.scan();
+          const count = plan?.changes.length || 0;
+          if (count !== last) {
+            banner.replaceChildren();
+            if (count) banner.append(node("strong", countText(count) + " local change" + (count === 1 ? "" : "s")), review);
+            last = count;
+          }
+        } catch (error) {
+          last = null;
+          banner.replaceChildren(node("small", error.message));
+        }
+      }
+      if (strip.isConnected) setTimeout(scan, 4500);
+    }
+    setTimeout(scan, 200);
+  }
+
+
+  // Walk the overview one folder at a time. Never poll in the
+  // background or when the owner is already reviewing an operation.
+  async function watchOverview(body, policy) {
+    const lockr = library;
+    if (!lockr.own || !lockr.indexed || lockr.catalog.retired) return;
+    const area = node("div");
+    area.hidden = true;
+    body.append(area);
+    if (!await canImport(lockr) || !area.isConnected) return;
+    const folders = UploadQueue.FolderImport.overview(lockr, policy);
+    if (!folders.length) return;
+    const notices = new Map();
+    let i = 0;
+    async function scan() {
+      if (!area.isConnected || library !== lockr) return;
+      if (!busy && !panel.open && !document.hidden) {
+        const { name, watch } = folders[i];
+        i = (i + 1) % folders.length;
+        // A failed scan cannot establish that a file went missing.
+        const plan = await watch.scan().catch(() => null);
+        if (!area.isConnected || library !== lockr) return;
+        const count = plan?.changes.length || 0;
+        if (count !== (notices.get(watch)?.count || 0)) {
+          notices.get(watch)?.row.remove();
+          notices.delete(watch);
+          if (count) {
+            const open = () => select("folder", watch.folder, watch.encrypted ? "encrypted" : "public");
+            const label = name + " · " + countText(count) + " local change" + (count === 1 ? "" : "s");
+            const row = group("explorer", node("strong", label), button("Open folder", open, "plain", "folder"));
+            notices.set(watch, { count, row });
+            area.append(row);
+          }
+          area.hidden = !notices.size;
+        }
+      }
+      if (area.isConnected) setTimeout(scan, i ? 200 : 4500);
+    }
+    setTimeout(scan, 200);
+  }
+
   function folderList(body, text) {
     const policy = folderPolicy(body);
     const privateFolders = indexedVisitor(library) && library.seed ? library.sharedFolders() : policy?.folders || [];
@@ -1251,7 +1398,9 @@
     if (folderId && !tree.has(folderId)) return showView("folder");
     const resolved = policy && Access.resolve(policy);
     folderHeader(body, tree, policy, resolved);
+    if (!picker && !folderType) void watchOverview(body, policy);
     if (!picker && canUpload(library)) {
+      void watchExplorer(body, policy);
       body.append(node("small", "Drop files here or choose Upload. Review the queue before sharing.", "drop-hint"));
     }
     const unfiled = indexedVisitor(library) && library.hasUnfiled && !folderType;
