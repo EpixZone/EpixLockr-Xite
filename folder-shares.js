@@ -18,7 +18,6 @@ const FolderShares = (() => {
   // Include empty shared folders and the paths of individual file grants.
   // A file grant exposes its path without extending access to its siblings.
   function grants(policy) {
-    check(Array.isArray(policy?.folders) && policy.folders.length <= 100000);
     const view = acl.resolve(policy);
     const readers = new Map();
     for (const folder of policy.folders) {

@@ -19,21 +19,21 @@ function catalog(count, offset = 0) {
   return { ...template, folders, files };
 }
 
-test("file limits apply separately to each public folder, encrypted folder and the root", () => {
+test("public, encrypted and unfiled collections can cross the old folder boundary", () => {
   const data = catalog(8192);
   const parse = () => parseCatalog(JSON.stringify(data), hybrid);
   assert.equal(parse().files.length, 8192);
   data.files[4096].folder = id(1);
-  assert.throws(parse, /4,096/);
+  assert.equal(parse().files.length, 8192);
   for (const file of data.files.slice(0, 4097)) delete file.folder;
-  assert.throws(parse, /4,096/);
+  assert.equal(parse().files.length, 8192);
   data.files[4096].folder = id(2);
   assert.equal(parse().files.length, 8192);
   const rules = data.files.map(({ id, folder }) => ({ id, folder: folder ?? null, groups: [], people: [] }));
   const policy = { ...Access.empty(), folders: folders.map(f => ({ ...f, groups: [], people: [] })), files: rules };
   assert.ok(Access.resolve(policy));
   rules[0].folder = id(2);
-  assert.throws(() => Access.resolve(policy), /4,096/);
+  assert.ok(Access.resolve(policy));
 });
 
 test("100,000 public files across owned catalogs can be located by folder, name or Lockr", async () => {

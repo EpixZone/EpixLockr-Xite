@@ -46,21 +46,6 @@ const Access = (() => {
     return ids;
   }
 
-  function checkFolderSize(count) {
-    check(count <= 4096, "This folder is full. Choose another folder or create one. Each holds up to 4,096 files.");
-  }
-
-  function checkFolderCounts(items) {
-    if (items.length <= 4096) return;
-    const counts = new Map();
-    for (const item of items) {
-      const folder = item.folder ?? null;
-      const total = (counts.get(folder) || 0) + 1;
-      checkFolderSize(total);
-      counts.set(folder, total);
-    }
-  }
-
   // Only the owner can read these names. A pin without a directory name
   // refers to a key announced on this Lockr, as in older policies.
   function checkPins(policy) {
@@ -81,8 +66,6 @@ const Access = (() => {
     fields(policy, ["v", "groups", "folders", "files", "pins"], "directory");
     check(policy.v === 1);
     checkPins(policy);
-    check(Array.isArray(policy.files) && policy.files.length <= 100000, "Too many file rules.");
-    checkFolderCounts(policy.files);
     const ids = new Set();
     const authors = new Set();
     function collect(items, keys, ...optional) {
@@ -276,7 +259,7 @@ const Access = (() => {
 
   const people = (policy, grant) => effective(index(policy), grant);
   const path = (policy, folderId) => route(index(policy), folderId);
-  return { empty, id, isName, matchesPin, validLabel, checkFolderSize, checkFolderCounts,
+  return { empty, id, isName, matchesPin, validLabel,
     validate, resolve, people, path, changes, pin };
 })();
 

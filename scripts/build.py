@@ -72,7 +72,7 @@ def public_sources():
         "index.html", "favicon.svg", "app.js", "access.js", "identity.js", "sales.js", "library.js", "frame.js", "style.css",
         "attachment-picker.js", "spaces.js", "index-policy.js", "public-catalog.js", "recipient-picker.js", "public-folders.js", "object-store.js", "collection.js",
         "thumbnails.js", "thumbnail-store.js", "playback.js", "bulk-zip.js", "bulk.js", "upload-queue.js",
-        "folder-shares.js", "folder-store.js", "preview.js", "preview-worker.js", "pdf-viewer.js", MANIFEST, CLONE_TEMPLATE,
+        "folder-shares.js", "catalog-tree.js", "folder-store.js", "preview.js", "preview-worker.js", "pdf-viewer.js", MANIFEST, CLONE_TEMPLATE,
     )
     sources = {name: ROOT / name for name in root_files}
     for folder in ("vendor", "data-default", "evx"):

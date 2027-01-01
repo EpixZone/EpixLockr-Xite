@@ -3,13 +3,16 @@
 // Files stay in the browser. Commit one at a time so only the current
 // transfer needs a buffer, and a retry never replays completed uploads.
 const UploadQueue = (() => {
-  const access = typeof Access !== "undefined" ? Access : require("./access.js");
+  const storage = typeof FolderStore !== "undefined" ? FolderStore : require("./folder-store.js");
   const objects = typeof ObjectStore !== "undefined" ? ObjectStore : require("./object-store.js");
   const key = name => name.normalize("NFC").toLowerCase();
   const changed = "The Lockr, folder or xID changed. Choose the files again.";
 
-  function publicNames(catalog, here, folder) {
-    const names = new Set(here.map(item => key(item.name)));
+  function publicNames(catalog, folder) {
+    const names = new Set();
+    for (const file of catalog.files) {
+      if (!file.envelope && file.folder === folder) names.add(key(file.name));
+    }
     for (const child of catalog.folders || []) {
       if (child.parent === folder) names.add(key(child.name));
     }
@@ -25,12 +28,7 @@ const UploadQueue = (() => {
 
   function validate(lockr, folder, encrypted, files) {
     if (!files.length) throw new Error("Choose a file first.");
-    const existing = lockr.catalog.files;
-    if (existing.length + files.length > 100000) throw new Error("This Lockr can hold 100,000 files.");
-    const siblings = encrypted ? lockr.policy().files : existing.filter(entry => !entry.envelope);
-    const here = siblings.filter(item => item.folder === folder);
-    access.checkFolderSize(here.length + files.length);
-    const names = encrypted ? null : publicNames(lockr.catalog, here, folder);
+    const names = encrypted ? null : publicNames(lockr.catalog, folder);
     for (const file of files) {
       if (!Number.isSafeInteger(file.size) || file.size < 1) throw new Error("Choose a nonempty file. Check “" + file.name + "”.");
       if (names) checkPublic(file, names, lockr.indexed);
@@ -185,7 +183,7 @@ const UploadQueue = (() => {
       if (!objects.importFolder(this.path, this.source)) throw new Error("Choose a portable folder name for Explorer.");
     }
 
-    // Build one index for the overview, even with 100,000 files. Each
+    // Build one index for the overview, regardless of file count. Each
     // scan visits one directory and keeps only that folder's revisions.
     static overview(lockr, policy) {
       const index = { public: new Map(), private: new Map(), entries: new Map(), allowed: new Set() };
@@ -255,8 +253,8 @@ const UploadQueue = (() => {
       return different;
     }
 
-    async publicChanges(list, verifyAll) {
-      const existing = new Map(this.files.map(entry => [entry.name, entry]));
+    async publicChanges(list, verifyAll, files = this.files) {
+      const existing = new Map(files.map(entry => [entry.name, entry]));
       const changes = [];
       for (const row of list.files) {
         const { name, partial } = row;
@@ -311,19 +309,89 @@ const UploadQueue = (() => {
       return changes;
     }
 
-    async scan(verifyAll = false) {
-      const list = await this.request("list");
-      if (!list?.exists) return null;
-      for (const row of list.files) {
-        if (!objects.validName(row.name) || !Number.isSafeInteger(row.size) || row.size <= 0) {
-          throw new Error("Check for empty files or unsupported names in the Explorer folder.");
+    #listing() {
+      return objects.fileListing(fields => this.request("list", fields));
+    }
+
+    // Polling cannot use the visible page as the set of signed files. The
+    // overview skips quiet directories. An active folder or a possible edit
+    // compares only that folder's signed local blocks, never other folders.
+    async #references(list, overview) {
+      if (!this.lockr.partial) return this.files;
+      const store = this.lockr.store;
+      const token = storage.tokenFor(this.folder, "public");
+      const count = store.directory.windows[token]?.count ?? 0;
+      if (overview && list.files.length === count && list.manifest_modified != null &&
+        list.files.every(row => row.modified < list.manifest_modified)) return null;
+      if (this.referenceStore === store) return this.references;
+      const files = await this.#readFolder(store, token, count);
+      if (!overview) {
+        this.referenceStore = store;
+        this.references = files;
+      }
+      return files;
+    }
+
+    async #readFolder(store, token, count) {
+      const files = [], names = new Set();
+      for (let start = 0; start < count; start += 160) {
+        const rows = await store.window(token, start, 160, true);
+        this.active();
+        if (store !== this.lockr.store || rows.length !== Math.min(160, count - start)) throw new Error(changed);
+        for (const row of rows) {
+          if (row.envelope || row.folder !== this.folder || names.has(row.name)) throw new Error(changed);
+          names.add(row.name);
+          if (row.layout === 3) files.push(row);
         }
       }
+      return files;
+    }
+
+    async poll(overview = false) {
+      const list = await this.#listing();
+      if (!list) return 0;
+      if (this.encrypted) {
+        const pending = this.lockr.waitingInbox === this.path;
+        return this.privateChanges(list).filter(item => !pending || item.kind !== "Retry").length;
+      }
+      const files = await this.#references(list, overview);
+      return files ? (await this.publicChanges(list, false, files)).length : 0;
+    }
+
+    // Only an explicit review can hydrate the edit snapshot. Rebind this
+    // watcher to the verified catalog if the owner and path still match.
+    async #complete() {
+      this.active();
+      const { lockr, folder, encrypted } = this;
+      if (!lockr.partial) return;
+      const { raw, signer } = lockr;
+      await lockr.completeCatalog();
+      if (lockr.partial || lockr.raw !== raw || lockr.signer !== signer ||
+        (encrypted && this.seed !== lockr.seed)) throw new Error(changed);
+      const full = new FolderImport(lockr, folder, encrypted, encrypted && lockr.policy());
+      if (full.path !== this.path) throw new Error(changed);
+      this.catalog = full.catalog;
+      this.files = full.files;
+      this.rules = full.rules;
+      this.entries = null;
+      this.referenceStore = null;
+      this.references = null;
+    }
+
+    static #sameRow(row, other) {
+      return row.name === other.name && row.revision === other.revision &&
+        row.size === other.size && row.partial === other.partial && row.modified === other.modified;
+    }
+
+    async scan(verifyAll = false) {
+      await this.#complete();
+      const list = await this.#listing();
+      if (!list) return null;
       const changes = this.encrypted ? this.privateChanges(list) : await this.publicChanges(list, verifyAll);
       const verify = async () => {
-        const current = await this.request("list");
-        if (!current.exists || current.directory_id !== list.directory_id ||
-          JSON.stringify(current.files) !== JSON.stringify(list.files)) {
+        const current = await this.#listing();
+        if (current?.directory_id !== list.directory_id || current.files.length !== list.files.length ||
+          !current.files.every((row, index) => FolderImport.#sameRow(row, list.files[index]))) {
           throw new Error("Files changed during review. Check the folder again.");
         }
       };

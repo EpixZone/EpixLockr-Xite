@@ -188,12 +188,12 @@ test("folder routes and titles must come from an unambiguous public tree", async
   }
 });
 
-test("a public page rejects ambiguous IDs, misplaced files, unsafe names and oversized listings", async () => {
+test("a public page rejects ambiguous IDs, misplaced files and unsafe names even after row 4096", async () => {
   for (const rows of [
     [photo, photo], [{...photo, id: album.id}], [{...photo, id: "A".repeat(32)}],
     [{...photo, folder: sub.id}], [{...photo, name: "x\u202emp4"}], [{...photo, name: "<script>"}],
     [{...photo, name: "../other"}], [{...photo, size: 0}], [{...photo, path: "private.dat"}],
-    Array.from({length: 4097}, (_, i) => ({...photo, id: hex(i + 100)}))
+    [...Array.from({length: 4096}, (_, i) => ({...photo, id: hex(i + 100)})), {...photo, id: album.id}]
   ]) {
     const f = node();
     f.add(album.id, rows);
@@ -217,4 +217,63 @@ test("100,000 files across 25 signed folders require only one selected 4,000-row
   assert.equal(last.at(-1).id, hex(100099));
   assert.deepEqual(f.calls.filter(([cmd]) => cmd === "fileGet").map(([, path]) => path),
     ["content.json", catalog, location(folders[24].id)]);
+});
+
+function windowed() {
+  const cipher = require("../vendor/crypto.js");
+  const f = node();
+  const token = tokenFor(album.id, "public");
+  const rows = Array.from({ length: 5 }, (_, i) => ({ ...photo, id: hex(50 + i) }));
+  const block = n => n ? page(cipher.digest("lockr-files/" + token + "/" + n).slice(0, 32)) : page(token);
+  function setBlock(n, entries) {
+    const raw = JSON.stringify({ version: 1, files: entries });
+    f.raw.set(block(n), raw);
+    f.root.files_optional[block(n)] = declaration(raw);
+  }
+  setBlock(0, rows.slice(3));
+  setBlock(1, rows.slice(1, 3));
+  setBlock(2, rows.slice(0, 1));
+  Object.assign(f.directory, { pages: [token], total: 5, privateCount: 0, windows: { [token]: { count: 5, width: 2 } } });
+  f.sign();
+  return { ...f, block, rows, setBlock };
+}
+
+test("Explore reads only the blocks intersecting a requested window and verifies repeated IDs", async () => {
+  const f = windowed();
+  const view = await f.open();
+  assert.equal(view.count(album.id), 5);
+  assert.equal(view.count(empty.id), 0);
+  assert.throws(() => view.count(hex(90)), /Unknown public folder/);
+  await assert.rejects(view.files(album.id, 0, 161));
+  f.calls.length = 0;
+  assert.deepEqual(await view.files(album.id, 3, 2), f.rows.slice(3));
+  assert.deepEqual(f.calls, [["fileNeed", f.block(0), undefined], ["fileGet", f.block(0), false]]);
+  assert.deepEqual(await view.files(album.id, 2, 2), f.rows.slice(2, 4));
+  assert.deepEqual(await view.files(empty.id), []);
+  f.setBlock(2, [f.rows.at(-1)]);
+  const changed = await f.open();
+  await changed.files(album.id, 0, 1);
+  await assert.rejects(changed.files(album.id, 4, 1));
+});
+
+test("Explore follows only a signed tree route and rejects a direct logical override", async () => {
+  const cipher = require("../vendor/crypto.js");
+  const f = windowed();
+  const logical = f.block(0);
+  const physical = "pages/lockr-" + cipher.digest(logical)[0] + ".json";
+  const raw = JSON.stringify({ [logical]: { count: 1, text: f.raw.get(logical) } });
+  f.raw.set(physical, raw);
+  f.root.files_optional = { [physical]: { ...declaration(raw), b3: cipher.blake3(Buffer.from(raw)) } };
+  f.root.optional_tree = 1;
+  f.directory.tree = 1;
+  f.sign();
+  const view = await f.open(false);
+  f.calls.length = 0;
+  assert.deepEqual(await view.files(album.id, 3, 2), f.rows.slice(3));
+  assert.deepEqual(f.calls, [["fileGet", physical, false]]);
+  f.root.files_optional[logical] = declaration(f.raw.get(logical));
+  await assert.rejects(f.open());
+  delete f.root.files_optional[logical];
+  f.root.files_optional[physical].b3 = "0".repeat(64);
+  await assert.rejects((await f.open()).files(album.id, 3, 2));
 });

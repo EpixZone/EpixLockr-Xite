@@ -39,7 +39,10 @@ const BulkFiles = (() => {
     }
 
     bind(lockr, view, folder, type) {
-      const context = [lockr, lockr.catalog.files, lockr.signer, !!lockr.seed, view, folder, type];
+      // A paged catalog replaces its visible array on every turn. The
+      // signed store stays the same until the next verified reload.
+      const snapshot = lockr.partial && lockr.window ? lockr.store : lockr.catalog.files;
+      const context = [lockr, snapshot, lockr.raw, lockr.signer, lockr.activeAuthor, !!lockr.seed, view, folder, type];
       if (!this.context?.every((value, i) => value === context[i])) this.clear();
       this.context = context;
     }
@@ -115,7 +118,8 @@ const BulkFiles = (() => {
         box.checked = chosen.has(entry);
         if (box.checked) visible++;
       }
-      checkPage.checked = visible === boxes.size;
+      checkPage.disabled = boxes.size === 0;
+      checkPage.checked = !checkPage.disabled && visible === boxes.size;
       checkPage.indeterminate = visible > 0 && visible < boxes.size;
       const controls = group("actions bulk-tools");
       const selectionText = node("strong", chosen.size ? summary() : "Select page", "bulk-count");
@@ -136,9 +140,9 @@ const BulkFiles = (() => {
         button("Clear", () => { selection.clear(); refresh(); }, "plain"));
     }
 
-    function draw(body, all) {
+    function draw(body, all, retained = all) {
       matches = all;
-      selection.retain(matches);
+      selection.retain(retained);
       toolbar = group("bulk-bar");
       toolbar.setAttribute("role", "group");
       toolbar.setAttribute("aria-label", "File selection");

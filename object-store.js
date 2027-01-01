@@ -127,7 +127,7 @@ const ObjectStore = (() => {
       check(validPath(name, true) && includes[name]?.optional_page && hash.test(digest));
       includes[name] = { ...includes[name], page_sha512: digest };
     }
-    const after = { ...site, includes };
+    const after = { ...site, includes, optional_tree: 1 };
     if (!site.ignore?.includes(ignore)) after.ignore = site.ignore ? ignore + "|(?:" + site.ignore + ")" : ignore;
     return encoded(after);
   }
@@ -150,7 +150,7 @@ const ObjectStore = (() => {
     // child page is touched. Loose files must never enter a root signature.
     if (inner_path === root && address) {
       const site = await readRoot(cmd, address);
-      if (!site.ignore?.includes(ignore)) check(await cmd("fileWrite", [root, edit(site, [], [])]) === "ok");
+      if (!site.ignore?.includes(ignore) || site.optional_tree !== 1) check(await cmd("fileWrite", [root, edit(site, [], [])]) === "ok");
     }
     const signed = await cmd("siteSign", { inner_path, privatekey: "stored", keep_missing: true });
     check(signed === "ok", "Signing failed. Check the drafts in your Lockr.");
@@ -207,12 +207,59 @@ const ObjectStore = (() => {
     return { folders, entries };
   }
 
+  const listingSize = 4096;
+  const incomplete = "The folder listing is incomplete or changed. Review it again.";
+
+  function checkPage(page, first, offset) {
+    check(page?.exists === true && page.directory_id === first.directory_id &&
+      page.manifest_modified === first.manifest_modified && page.total === first.total &&
+      page.offset === offset && Array.isArray(page.files), incomplete);
+    const count = Math.min(listingSize, first.total - offset);
+    const more = offset + count < first.total;
+    check(page.files.length === count && (more ? typeof page.next === "string" && hash.test(page.next) : page.next === null), incomplete);
+  }
+
+  function checkRow(row, names) {
+    check(validName(row?.name) && !names.has(row.name) && typeof row.revision === "string" &&
+      hash.test(row.revision) && typeof row.partial === "boolean" && Number.isSafeInteger(row.modified), incomplete);
+    check(Number.isSafeInteger(row.size) && row.size > 0, "Check for empty files in the Explorer folder.");
+    names.add(row.name);
+  }
+
+  // Only a complete snapshot can authorize a signature or suggest removals.
+  // Read all continuations before handing any rows to the calling code.
+  async function fileListing(read) {
+    const first = await read({ page_size: listingSize });
+    if (first?.exists === false) {
+      check(first.total === 0 && first.offset === 0 && first.next === null &&
+        Array.isArray(first.files) && !first.files.length, incomplete);
+      return null;
+    }
+    check(typeof first?.directory_id === "string" && hash.test(first.directory_id) &&
+      Number.isSafeInteger(first.total) && first.total >= 0 &&
+      (first.manifest_modified === null || Number.isSafeInteger(first.manifest_modified)), incomplete);
+    const files = [], names = new Set(), cursors = new Set();
+    let page = first;
+    for (;;) {
+      checkPage(page, first, files.length);
+      for (const row of page.files) {
+        checkRow(row, names);
+        files.push(row);
+      }
+      if (page.next === null) return { files, directory_id: first.directory_id, manifest_modified: first.manifest_modified };
+      check(!cursors.has(page.next), incomplete);
+      cursors.add(page.next);
+      page = await read({ page_size: listingSize, cursor: page.next });
+    }
+  }
+
   async function checkPublic(cmd, files, catalog, tree, resuming) {
     const { folders, entries } = approvedFiles(files, catalog, tree);
     if (!folders.size || !(await cmd("serverInfo"))?.file_import) return;
     for (const inner_path of folders) {
       const args = { inner_path, source: "public" };
-      const snapshot = await cmd("fileImport", { ...args, action: "list" });
+      const snapshot = await fileListing(fields => cmd("fileImport", { ...args, action: "list", ...fields }));
+      if (!snapshot) continue;
       for (const { name, size, modified, partial, revision } of snapshot.files) {
         // fileUpload itself refuses occupied targets unless it can
         // verify a completed receipt and the caller replays the bytes.
@@ -228,6 +275,38 @@ const ObjectStore = (() => {
     }
   }
 
+  function checkListing(folder, entries, files) {
+    for (const [file, info] of Object.entries(files)) {
+      const entry = entries.get(folder + "/" + file);
+      check(entry && entry.size === info.size && entry.sha512 === info.sha512, review);
+    }
+  }
+
+  // Inspect the exact pages signed by the child before pinning it. The old
+  // parent remains authoritative on the network until this succeeds.
+  async function reviewListing(cmd, folder, entries, manifest) {
+    check(!Object.keys(manifest.files || {}).length, review);
+    const files = manifest.files_optional || {};
+    if (manifest.file_tree !== 1) return checkListing(folder, entries, files);
+    const pending = [[files, ""]];
+    while (pending.length) {
+      const [children, prefix] = pending.pop();
+      check(Object.keys(children).length <= 16, review);
+      for (const [name, info] of Object.entries(children)) {
+        const digits = /^pages\/files-([0-9a-f]{1,64})\.json$/.exec(name)?.[1];
+        check(digits && digits.slice(0, -1) === prefix && Number.isSafeInteger(info.size) &&
+          info.size > 0 && info.size <= 524288, review);
+        const raw = await cmd("fileGet", { inner_path: folder + "/" + name, required: false,
+          draft: true, max_bytes: info.size });
+        const bytes = encoder.encode(raw);
+        check(bytes.length === info.size && cipher.sha512(bytes) === info.sha512, review);
+        const node = JSON.parse(raw);
+        if (node.epix_index === 1) pending.push([node.files_optional, digits]);
+        else checkListing(folder, entries, node);
+      }
+    }
+  }
+
   async function seal(cmd, address, files, catalog, tree) {
     const pages = new Set(files.map(pageFor));
     if (!pages.size) return;
@@ -238,14 +317,7 @@ const ObjectStore = (() => {
       const raw = await cmd("fileGet", { inner_path: name, required: false, max_bytes: limit });
       check(raw && encoder.encode(raw).length <= limit);
       const folder = name.slice(0, name.lastIndexOf("/"));
-      if (folders.has(folder)) {
-        const manifest = JSON.parse(raw);
-        check(!Object.keys(manifest.files || {}).length, review);
-        for (const [file, info] of Object.entries(manifest.files_optional || {})) {
-          const entry = entries.get(folder + "/" + file);
-          check(entry && entry.size === info.size && entry.sha512 === info.sha512, review);
-        }
-      }
+      if (folders.has(folder)) await reviewListing(cmd, folder, entries, JSON.parse(raw));
       pins.push([name, cipher.sha512(encoder.encode(raw))]);
     }
     const site = await readRoot(cmd, address);
@@ -265,7 +337,7 @@ const ObjectStore = (() => {
 
   async function open(cmd, file, entry) {
     check(await cmd("fileNeed", { inner_path: pageFor(file) }) === "ok", "Waiting for the signed folder listing.");
-    const info = await cmd("optionalFileInfo", { inner_path: file });
+    const info = await cmd("optionalFileInfo", { inner_path: file, need_proof: true });
     check(info?.sha512 === entry.sha512 && info.size === storedSize(entry), "The file changed. Refresh before continuing.");
     return info.is_downloaded === true;
   }
@@ -347,7 +419,7 @@ const ObjectStore = (() => {
   }
 
   return { Transfer, importFolder, storedSize, validName, supportsName, validPath, paths, path, pageFor,
-    prepare, checkPublic, seal, sign, join, open, staging, draft, checkEdit };
+    prepare, fileListing, checkPublic, seal, sign, join, open, staging, draft, checkEdit };
 })();
 
 if (typeof module !== "undefined") module.exports = ObjectStore;

@@ -244,7 +244,7 @@ async function verifyAudio(page) {
 }
 
 async function main() {
-  const scripts = ["vendor/crypto.js", "vendor/epix-playback.js", "access.js", "identity.js", "folder-store.js",
+  const scripts = ["vendor/crypto.js", "vendor/epix-playback.js", "access.js", "identity.js", "catalog-tree.js", "folder-store.js",
     "folder-shares.js", "public-folders.js", "object-store.js", "thumbnails.js", "thumbnail-store.js",
     "playback.js", "library.js", "preview.js"];
   const index = fs.readFileSync(path.join(__dirname, "..", "index.html"), "utf8");

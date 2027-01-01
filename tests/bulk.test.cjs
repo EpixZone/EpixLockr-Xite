@@ -74,7 +74,7 @@ test("a pin request never splits a file across batches and cancellation stops su
   assert.deepEqual(calls, [255,255,2]);
 });
 
-test("upload review rejects duplicates, empty files, full folders and changed signers before writing", async () => {
+test("upload review rejects duplicates, empty files and changed signers before writing", async () => {
   const owner = lockr([file(1)]);
   const queue = new Queue(owner, "images", false);
   const write = () => queue.run(new AbortController().signal, () => assert.fail("unexpected transfer"));
@@ -84,8 +84,10 @@ test("upload review rejects duplicates, empty files, full folders and changed si
   await assert.rejects(write(), /duplicate/);
   queue.files = [file(2),file(3,0)];
   await assert.rejects(write(), /nonempty/);
-  queue.files = Array(4096).fill(file(2));
-  await assert.rejects(write(), /4,096/);
+  queue.files = Array.from({length: 4097}, (_, i) => file(i + 2));
+  queue.check();
+  queue.files.push(file(2));
+  await assert.rejects(write(), /duplicate/);
   queue.files = [file(2)];
   owner.signer = "new.epix";
   await assert.rejects(write(), /changed/);

@@ -67,12 +67,14 @@ const Spaces = (() => {
     const root = path === "content.json";
     const page = objects.validPath(path, true);
     const named = objects.validPath(path);
+    const draft = params.draft === true && /^data\/public\/.+\/pages\/files-[0-9a-f]{1,64}\.json$/.test(path) &&
+      objects.validPath(path.split("/pages/files-")[0] + "/content.json", true);
     const staged = objects.staging.test(path);
     const { data, manifest, self } = userScope(path, xid);
     const allowed = {
       dirList: path === "data/users" && params.stats === true,
       fileRules: manifest,
-      fileGet: root || catalog || chunk || ((page || data || manifest || sales) && params.required === false),
+      fileGet: root || catalog || chunk || ((page || draft || data || manifest || sales) && params.required === false),
       fileNeed: chunk || page || named,
       fileReadRange: named,
       fileImport: validImport(path, params),
@@ -178,7 +180,9 @@ const Spaces = (() => {
       check(root.address === site.address, "Wrong Lockr.");
       const store = new storage.Store(local, directory, root.files_optional || {});
       const files = [];
-      for (const token of directory.pages) files.push(...await store.load(token, true));
+      for (const token of directory.pages) {
+        for (const row of await store.load(token, true)) files.push(row);
+      }
       return files;
     }
 
@@ -344,9 +348,12 @@ const Spaces = (() => {
         folders: catalog.folders,
         modified: catalog.modified,
         hasUnfiled: catalog.hasUnfiled,
-        files: async (folder = null) => {
+        // A signed window count controls reads only. Display counts are
+        // always calculated from moderated public rows.
+        count: catalog.count,
+        files: async (folder = null, start = 0, length = 160) => {
           await this.#verifySource(source);
-          const rows = await catalog.files(folder);
+          const rows = await catalog.files(folder, start, length);
           await this.#verifySource(source);
           return this.#visibleFiles(source, rows);
         }

@@ -1713,7 +1713,11 @@ function explorer(node, encrypted = false) {
         rows.push({ name: path.slice(prefix.length), size: data.length, revision: declaration(data).sha512,
           modified: 2, partial: state.partial });
       }
-      return { ...state, files: rows, manifest_modified: 1 };
+      const visible = state.exists ? rows : [];
+      const offset = params.cursor ? Number.parseInt(params.cursor, 16) : 0;
+      const end = offset + params.page_size;
+      const next = end < visible.length ? end.toString(16).padStart(64, "0") : null;
+      return { ...state, files: visible.slice(offset, end), manifest_modified: 1, total: visible.length, offset, next };
     }
     const data = originals.get(prefix + params.name);
     assert.equal(revision, declaration(data).sha512);

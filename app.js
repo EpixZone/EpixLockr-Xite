@@ -216,6 +216,12 @@
     if (next === "folder" && (folder || type === "unfiled")) {
       await lockr.loadFolder(folder, folder ? type : null);
     }
+    if (lockr.partial && (next === "all" || next === "encrypted")) {
+      await lockr.showWindow(next, null, null);
+    }
+    if (lockr.partial && (next === "moderate" || Object.hasOwn(fileTypes, next))) {
+      await lockr.completeCatalog();
+    }
     if (next === "groups") await loadMemberships(next);
     if (lockr === library) showView(next, folder, type);
   }
@@ -469,7 +475,7 @@
       bulk ??= fileSelection();
       bulk.bind(lockr, view, folderId, folderType);
     }
-    if (fileIndex && fileIndex.files !== lockr.catalog.files) fileIndex = null;
+    if (fileIndex && fileIndex.files !== (currentWindow()?.rows ?? lockr.catalog.files)) fileIndex = null;
     renderNavigation(lockr);
     renderToolbar(lockr);
     picker?.draw();
@@ -534,14 +540,21 @@
     return matches;
   }
 
+  function currentWindow() {
+    const page = library.window;
+    return page?.view === view && page.folder === folderId && (view !== "folder" || folderType) &&
+      !$("query").value.trim() ? page : null;
+  }
+
   function filePageItems(entries) {
+    if (currentWindow()) return entries;
     filePage = Math.min(filePage, Math.max(0, Math.ceil(entries.length / pageSize) - 1));
     return entries.slice(filePage * pageSize, (filePage + 1) * pageSize);
   }
 
   function renderFiles(lockr, body, text) {
     body.append(group("owner", node("span", lockr.own ? "Your Lockr" : "Lockr address", "tag"), node("code", lockr.address)));
-    fileIndex ??= indexFiles(lockr.catalog.files);
+    fileIndex ??= indexFiles(currentWindow()?.rows ?? lockr.catalog.files);
     const matches = matchingFiles(fileIndex, text);
     const visible = filePageItems(matches);
     // Only a name or type filter needs private metadata from other pages.
@@ -700,10 +713,18 @@
   }
 
   function fileRows(body, visible, matches) {
-    const count = matches.length;
+    const page = currentWindow();
+    const count = page?.count ?? matches.length;
     const list = group("rows");
     for (const item of visible) list.append(fileRow(item));
-    const flip = next => {
+    const flip = async next => {
+      const lockr = library;
+      if (page) {
+        if (currentWindow() !== page) return;
+        const selected = bulk ? [...bulk.selection.entries] : [];
+        await lockr.showWindow(page.view, page.folder, page.type, next * pageSize, pageSize, selected);
+        if (lockr !== library) return;
+      }
       filePage = next;
       render();
       $("file-pager")?.scrollIntoView?.({ block: "nearest" });
@@ -715,7 +736,7 @@
       controls.setAttribute("role", "group");
       body.append(controls);
     } else if (view !== "folder" || !library.own || $("query").value.trim()) body.append(node("small", fileCount(count)));
-    if (!picker) bulk.draw(body, matches);
+    if (!picker) bulk.draw(body, matches, page ? library.catalog.files : matches);
     body.append(list);
     if (count > pageSize) body.append(pager(filePage, pageSize, count, flip));
   }
@@ -806,7 +827,8 @@
     value.select();
   }
 
-  function confirmLinkReset(lockr, entry) {
+  async function confirmLinkReset(lockr, entry) {
+    if (lockr.partial) await lockr.completeCatalog();
     const plan = lockr.previewLinkReset(entry);
     show("Reset all password links?", node("strong", lockr.details(entry).name),
       node("p", "All password links for this file will stop working on the updated Lockr. Existing xID readers keep access."),
@@ -1044,7 +1066,7 @@
     show("Manage Lockr", form("Save changes", () => update(lockr, { name: title.value.trim(), ...comments.value() }),
       field("Lockr name", title), comments.controls),
       group("note", node("strong", "Catalog · " + size(used) + " of 8 MiB"), meter,
-        node("small", countText(lockr.catalog.files.length) + " files in this Lockr. Each folder holds up to 4,096 files. Shared keys also use catalog space.")),
+        node("small", fileCount(lockr.catalog.total ?? lockr.catalog.files.length) + " in this Lockr.")),
       node("small", "Your files, Lockr name and moderation decisions stay with this address. Only the owner can change them."),
       group("actions", button("Publish again", retryPublish)));
   }
@@ -1135,10 +1157,10 @@
   // need to reconstruct the encrypted tree from individual file paths.
   function folderContents(policy, encrypted) {
     const files = [], candidates = [];
-    if (indexedVisitor(library) && !folderType) return { files, candidates };
+    if ((indexedVisitor(library) || library.partial) && !folderType) return { files, candidates };
     const parents = policy && new Map(policy.files.map(rule => [rule.id, rule.folder]));
     const discovered = policy || indexedVisitor(library) ? null : encrypted;
-    for (const entry of library.catalog.files) {
+    for (const entry of currentWindow()?.rows ?? library.catalog.files) {
       if (!entry.envelope) {
         addPublicFile(files, entry);
         continue;
@@ -1246,8 +1268,8 @@
     }
     // Only the unlocked policy tells us which encrypted files are at root.
     const exact = folderType === "public" || policy || !library.catalog.files.some(file => file.envelope);
-    const count = countText(publicFiles.length + candidates.length);
-    if (exact) body.append(node("small", count + " of 4,096 files directly in this folder.", "folder-count"));
+    const count = countText(currentWindow()?.count ?? (publicFiles.length + candidates.length));
+    if (exact) body.append(node("small", count + " files directly in this folder.", "folder-count"));
     else if (!folderId) body.append(node("small", fileCount(publicFiles.length) + " visible at the top level.", "folder-count"));
   }
 
@@ -1277,18 +1299,30 @@
     }, 4000);
   }
 
+  function explorerChanges(changes) {
+    const rows = group("rows explorer-list");
+    const controls = group("public-pages");
+    function draw(page) {
+      const start = page * pageSize;
+      rows.replaceChildren();
+      for (const item of changes.slice(start, start + pageSize)) {
+        rows.append(group("row", node("small", item.kind), node("strong", item.name, "grow"),
+          node("small", size((item.row || item.entry).size))));
+      }
+      rows.scrollTop = 0;
+      if (changes.length > pageSize) controls.replaceChildren(pager(page, pageSize, changes.length, draw, fileCount(changes.length), true));
+    }
+    draw(0);
+    return group("explorer-review", rows, controls);
+  }
+
   function reviewExplorer(plan) {
     if (!plan) throw new Error("The local folder is unavailable.");
     const { folder, changes } = plan;
     if (!changes.length) return "No local changes found.";
     const missing = changes.filter(item => !item.row).length;
-    const rows = group("rows explorer-list");
-    for (const item of changes) {
-      rows.append(group("row", node("small", item.kind), node("strong", item.name, "grow"),
-        node("small", size((item.row || item.entry).size))));
-    }
     const title = folder.encrypted ? "Encrypt, sign and publish" : "Sign and publish public files";
-    const details = [node("strong", fileCount(changes.length) + " to review"), rows];
+    const details = [node("strong", fileCount(changes.length) + " to review"), explorerChanges(changes)];
     if (folder.encrypted) {
       const policy = library.policy();
       const readers = Access.resolve(policy).people(policy.folders.find(f => f.id === folder.folder));
@@ -1347,8 +1381,7 @@
     return countText(count) + " local change" + (count === 1 ? "" : "s");
   }
 
-  function updateExplorerBanner(banner, review, plan, pending, last) {
-    const count = plan?.changes.filter(item => !pending || item.kind !== "Retry").length || 0;
+  function updateExplorerBanner(banner, review, count, pending, last) {
     const state = count + "/" + pending;
     if (state === last) return last;
     banner.replaceChildren();
@@ -1378,9 +1411,10 @@
       if (!strip.isConnected || library !== lockr) return;
       if (!busy && !panel.open && !document.hidden) {
         try {
-          const plan = await folder.scan();
+          const count = await folder.poll();
+          if (!strip.isConnected || library !== lockr) return;
           const pending = lockr.waitingInbox === folder.path;
-          last = updateExplorerBanner(banner, review, plan, pending, last);
+          last = updateExplorerBanner(banner, review, count, pending, last);
         } catch (error) {
           last = null;
           banner.replaceChildren(node("small", error.message));
@@ -1425,9 +1459,9 @@
         const current = folders[i];
         i = (i + 1) % folders.length;
         // A failed scan cannot establish that a file went missing.
-        const plan = await current.watch.scan().catch(() => null);
+        const count = await current.watch.poll(true).catch(() => 0);
         if (!area.isConnected || library !== lockr) return;
-        updateOverviewNotice(area, notices, current, plan?.changes.length || 0);
+        updateOverviewNotice(area, notices, current, count);
       }
       if (area.isConnected) setTimeout(scan, i ? 200 : 4500);
     }
@@ -1451,13 +1485,13 @@
       void watchExplorer(body, policy);
       body.append(node("small", "Drop files here or choose Upload. Review the queue before sharing.", "drop-hint"));
     }
-    const unfiled = indexedVisitor(library) && library.hasUnfiled && !folderType;
+    const unfiled = (indexedVisitor(library) || library.partial) && library.hasUnfiled && !folderType;
     if (unfiled) $("actions").append(button("Unfiled", () => select("folder", null, "unfiled"), "", "file"));
     if (library.own) ownerFolderSummary(body, files, candidates, folders, policy);
     const hasFolders = subfolderRows(body, folders, text, resolved);
     const scanning = scanNames(body, candidates);
     const items = files.filter(item => item.label.toLowerCase().includes(text));
-    if (items.length) {
+    if (items.length || currentWindow()?.count > pageSize) {
       items.sort((a, b) => b.entry.created - a.entry.created);
       return fileRows(body, filePageItems(items), items.map(item => item.entry));
     }
@@ -1711,7 +1745,8 @@
     }
   }
 
-  function reviewAccess(next, title) {
+  async function reviewAccess(next, title) {
+    if (library.partial) await library.completeCatalog();
     const plan = library.previewAccess(next);
     const view = Access.resolve(plan.policy);
     const files = new Map(plan.policy.files.map(rule => [rule.id, rule]));
@@ -2102,6 +2137,7 @@
     const isPublic = type === "public";
     const resumable = (await host("serverInfo"))?.file_upload === true;
     if (lockr !== library || !canUpload(lockr) || folder !== folderId || type !== folderType) return;
+    await lockr.completeCatalog?.();
     const queue = new UploadQueue.Queue(lockr, folder, !isPublic);
     const thumbnail = thumbnailChoice(!isPublic, true);
     thumbnail.label.hidden = true;
@@ -2595,9 +2631,13 @@
   async function refresh() {
     const previous = library.catalog;
     await library.refresh();
-    if (indexedVisitor(library) && view === "folder" && previous !== library.catalog && folderType) {
+    if (library.partial && previous !== library.catalog && ["all", "encrypted"].includes(view)) {
+      return select(view);
+    }
+    if ((indexedVisitor(library) || library.partial) && view === "folder" && previous !== library.catalog && folderType) {
       if (!folderId) return select("folder");
-      const folders = folderType === "public" ? library.catalog.folders : library.seed && library.sharedFolders();
+      const privateFolders = () => library.own ? library.policy().folders : library.sharedFolders();
+      const folders = folderType === "public" ? library.catalog.folders : library.seed && privateFolders();
       if (!folders?.some(folder => folder.id === folderId)) return select("folder");
       await library.loadFolder(folderId, folderType);
     }
@@ -2942,17 +2982,31 @@
     return group("row listing", group("tile", icon("lockr")), details, actions);
   }
 
+  function listingPages(catalog, folder) {
+    const count = catalog.count?.(folder) ?? 0;
+    let offset = 0;
+    return {
+      get more() { return offset < count; },
+      async read() {
+        const rows = await catalog.files(folder, offset, 160);
+        offset += 160;
+        return rows;
+      }
+    };
+  }
+
   async function browsePublicFiles(item, catalog, folder = null) {
     const body = managerPage("explore", "Public files", button("Back to Explore", explore));
     const scope = indexView;
     scope.source = item;
     scope.loading = true;
     body.append(node("p", "Verifying public listings…"));
-    let files;
+    let files, pages;
     const verified = await verifyIndex(scope, async () => {
       catalog ??= await manager.browseFiles(item);
       if (scope !== indexView) return;
-      files = await catalog.files(folder);
+      pages = listingPages(catalog, folder);
+      files = await pages.read();
     });
     if (!verified) return;
     scope.loading = false;
@@ -2965,7 +3019,7 @@
     const source = group("listing-details public-source", node("strong", item.name), node("code", item.address));
     if (!votingOn()) source.append(node("small", "Community voting is off for this index."));
     body.replaceChildren(source, publicPath(catalog.folders, folder, navigate));
-    publicResults(body, scope, folders, files, navigate);
+    publicResults(body, scope, folders, files, navigate, pages);
   }
 
   function publicPath(folders, folder, navigate) {
@@ -2986,9 +3040,22 @@
     return crumbs;
   }
 
+  // An unpublished or removed row never contributes to a displayed count.
+  function publicPager(page, count, draw, load, searching) {
+    const previous = button("Previous", () => draw(page - 1));
+    previous.disabled = page === 0;
+    const loaded = (page + 1) * pageSize < count;
+    const label = searching && !loaded ? "Search more" : "Next";
+    const next = button(label, loaded ? () => draw(page + 1) : () => load(Math.floor(count / pageSize)));
+    const start = page * pageSize;
+    const range = count ? countText(start + 1) + " to " + countText(Math.min(count, start + pageSize)) + " of " : "";
+    return group("pager", node("small", range + countText(count) + " loaded items"),
+      group("actions", previous, next));
+  }
+
   // Scope search and pagination to the single verified folder. No download
   // URLs, thumbnail requests or original file handles exist in these rows.
-  function publicResults(body, scope, folders, files, navigate) {
+  function publicResults(body, scope, folders, files, navigate, pages) {
     const search = input(255);
     search.type = "search";
     search.placeholder = "Folder or file name";
@@ -3000,6 +3067,23 @@
       if (ballot.removed) removed.add(key);
     }
     let page = 0;
+    const unchanged = () => {
+      for (const [key, ballot] of manager.moderation.counts) {
+        if (ballot.removed && !removed.has(key)) return false;
+      }
+      return true;
+    };
+    async function load(target) {
+      if (scope !== indexView || !pages.more) return;
+      const query = search.value;
+      scope.loading = true;
+      let next;
+      if (!await verifyIndex(scope, async () => { next = await pages.read(); })) return;
+      scope.loading = false;
+      if (manager.moderation?.itemVotes !== true || !unchanged()) return explore();
+      items.push(...next);
+      draw(query === search.value ? target : 0);
+    }
     function draw(nextPage) {
       if (scope !== indexView || manager.moderation?.itemVotes !== true) return;
       const text = search.value.trim().toLowerCase();
@@ -3010,9 +3094,14 @@
       for (const item of matches.slice(start, start + pageSize)) {
         list.append(item.address ? publicFileRow(scope, item) : publicFolderRow(item, navigate));
       }
-      if (!matches.length) list.append(node("p", text ? "No matches in this folder." : "No public listings here.", "row"));
+      if (!matches.length) {
+        const empty = text ? "No matches in this folder." : "No public listings here.";
+        list.append(node("p", pages.more ? "No matching public listings on the loaded pages." : empty, "row"));
+      }
       controls.replaceChildren();
-      if (matches.length > pageSize) {
+      if (pages.more) {
+        controls.append(publicPager(page, matches.length, draw, load, !!text));
+      } else if (matches.length > pageSize) {
         controls.append(pager(page, pageSize, matches.length, draw, countText(matches.length) + " items", true));
       }
     }
@@ -3020,13 +3109,11 @@
     scope.refresh = () => {
       // Checking one file can reveal a new removal elsewhere. Drop the
       // view on any new removal to avoid rehashing thousands of file IDs.
-      for (const [key, ballot] of manager.moderation.counts) {
-        if (ballot.removed && !removed.has(key)) return false;
-      }
+      if (!unchanged()) return false;
       draw(page);
       return true;
     };
-    body.append(field("Search this folder", search), list, controls);
+    body.append(field(pages.more ? "Search loaded names" : "Search this folder", search), list, controls);
     draw(0);
   }
 
@@ -3320,7 +3407,16 @@
   $("query").oninput = () => {
     bulk?.reset();
     filePage = folderPage = 0;
-    if (library) render();
+    if (!library?.partial || (view === "folder" && !folderType) || view === "groups") {
+      if (library) render();
+      return;
+    }
+    return run(async () => {
+      if (!$("query").value.trim()) await library.showWindow(view, folderId, folderType);
+      else if (library.own) await library.completeCatalog();
+      else await library.searchFolder(folderId, folderType);
+      render();
+    });
   };
   $("connect").onclick = () => run(start);
   $("refresh").onclick = () => run(refresh);

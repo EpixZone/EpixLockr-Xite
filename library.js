@@ -9,7 +9,6 @@ const Files = (() => {
   const upgrade = "Update EpixNet to upload and resume this file.";
   // fileWrite carries base64 in a single wrapper request.
   const CATALOG_LIMIT = 8 * CHUNK;
-  const MAX_FILES = 100000;
   const MODERATION_LIMIT = 1024;
   const capacityError = "This update exceeds the 8 MiB catalog. Use another Lockr or reduce sharing.";
   const cipher = typeof FileCrypto !== "undefined" ? FileCrypto : require("./vendor/crypto.js");
@@ -222,9 +221,8 @@ const Files = (() => {
         metadata(entry);
       }
     }
-    acl.checkFolderCounts(catalog.files.filter(file => !file.envelope));
     if (!Object.hasOwn(catalog, "retired")) return;
-    check(Array.isArray(catalog.retired) && catalog.retired.length <= 2 * MAX_FILES);
+    check(Array.isArray(catalog.retired));
     for (const item of catalog.retired) {
       registerId(objectIds, item?.id);
       if (item.publicFile) check(item.count === 1 && objects.validPath(item.publicFile));
@@ -255,7 +253,7 @@ const Files = (() => {
   function validateCatalog(catalog, lockrAddress) {
     check(catalog?.version === 1 && typeof catalog.comments === "boolean");
     if (Object.hasOwn(catalog, "requireCommentApproval")) check(typeof catalog.requireCommentApproval === "boolean");
-    check(Array.isArray(catalog.files) && catalog.files.length <= MAX_FILES, capacityError);
+    check(Array.isArray(catalog.files));
     check(catalog.name === "" || validLabel(catalog.name, 60));
     // Drop the retired public link list when an older catalog is upgraded.
     if (Object.hasOwn(catalog, "links")) delete catalog.links;
@@ -595,7 +593,10 @@ const Files = (() => {
       if (raw !== this.raw || this.loadedAsOwner !== this.own) {
         const directory = parseCatalog(raw, canonical);
         const store = directory.indexed ? new storage.Store(this.cmd, directory, snapshot.chunks) : null;
-        const catalog = store && this.own ? await store.openOwner() : { ...directory };
+        const partial = !!(store && directory.windows);
+        const catalog = store && this.own ? await store.openOwner(partial) : { ...directory };
+        this.partial = partial;
+        this.window = null;
         this.catalog = validateCatalog(catalog, canonical);
         this.store = store;
         this.loadedAsOwner = this.own;
@@ -621,16 +622,98 @@ const Files = (() => {
       this.catalog = validateCatalog(catalog, this.address);
     }
 
-    async loadFolder(folder, type) {
-      if (this.own || !this.store) return;
+    // A write must never sign just the visible rows and silently drop
+    // the other folders. Keep a separate, fully verified edit snapshot.
+    async completeCatalog() {
+      if (!this.partial || !this.own) return;
+      const previous = this.store;
+      const store = new storage.Store(this.cmd, previous.directory, previous.declarations);
+      const catalog = await store.openOwner();
+      check(this.store === previous && this.own, "This Lockr changed. Reopen it before editing.");
+      const known = new Map(this.catalog.files.map(file => [file.id, file]));
+      if (catalog.access) catalog.access = this.catalog.access;
+      catalog.files = catalog.files.map(file => known.get(file.id) || file);
+      this.catalog = validateCatalog(catalog, this.address);
+      this.store = store;
+      this.partial = false;
+      this.window = null;
+    }
+
+    async showWindow(view, folder, type, start = 0, length = 40, selected = []) {
+      if (!this.partial) return;
+      const { store, catalog, window: previous } = this;
+      const directory = store.directory;
+      const changed = "This Lockr changed. Reopen the folder.";
+      const retained = new Map();
+      if (selected.length) {
+        check(previous?.view === view && previous.folder === folder && previous.type === type, changed);
+        const current = new Set(catalog.files);
+        for (const entry of selected) {
+          check(current.has(entry), changed);
+          retained.set(entry.id, entry);
+        }
+      }
+      let files, count;
+      if (view === "folder") {
+        this.checkFolder(folder, type);
+        const token = storage.tokenFor(folder, type);
+        count = directory.windows[token]?.count ?? 0;
+        files = await store.window(token, start, length, this.own);
+      } else {
+        check(this.own && ["all", "encrypted"].includes(view));
+        count = view === "all" ? directory.total : directory.privateCount;
+        files = await store.ordered(view, start, length);
+      }
+      check(this.store === store && this.catalog === catalog, changed);
+      // Reuse the reviewed object when revisiting its page. Never carry
+      // a selection forward to a different revision with the same ID.
+      const rows = files.map(file => {
+        const entry = retained.get(file.id);
+        if (!entry) return file;
+        check(JSON.stringify(entry) === JSON.stringify(file), changed);
+        retained.delete(file.id);
+        return entry;
+      });
+      this.catalog = validateCatalog({ ...catalog, files: [...rows, ...retained.values()] }, this.address);
+      this.window = { view, folder, type, start, count, rows };
+    }
+
+    async searchFolder(folder, type) {
+      check(!this.own && this.partial);
+      this.checkFolder(folder, type);
+      const source = this.store;
+      const store = new storage.Store(this.cmd, source.directory, source.declarations);
+      const files = await store.load(storage.tokenFor(folder, type));
+      check(this.store === source, "Reopen this folder.");
+      this.catalog = validateCatalog({ ...this.catalog, files }, this.address);
+      this.window = null;
+    }
+
+    checkFolder(folder, type) {
       if (folder && type === "encrypted") {
-        check(this.sharedFolders().some(f => f.id === folder), "Unlock this folder first.");
+        check(this.own || this.sharedFolders().some(f => f.id === folder), "Unlock this folder first.");
       } else if (folder) this.publicFolders().path(folder);
+    }
+
+    async loadFolder(folder, type) {
+      if (!this.store) return;
+      if (this.partial) return this.showWindow("folder", folder, type);
+      this.checkFolder(folder, type);
       return this.loadPage(storage.tokenFor(folder, type));
     }
 
     async findFile(id) {
       check(matches(fileId, id));
+      const known = this.catalog.files.find(file => file.id === id);
+      if (known) return known;
+      if (this.partial) {
+        const store = this.store;
+        const files = await store.find(id, this.own);
+        check(this.store === store, "This Lockr changed. Reopen the link.");
+        this.catalog = validateCatalog({ ...this.catalog, files }, this.address);
+        this.window = null;
+        return files[0];
+      }
       if (this.store && !this.own) await this.loadPage(await this.store.locate(id));
       return this.catalog.files.find(file => file.id === id);
     }
@@ -761,9 +844,7 @@ const Files = (() => {
       const directory = parseCatalog(raw, this.address);
       if (!directory.indexed) return directory.files.find(file => file.id === id);
       const store = new storage.Store(this.cmd, directory, snapshot.chunks);
-      const token = await store.locate(id);
-      if (!token) return;
-      const files = await store.load(token);
+      const files = await store.find(id);
       validateCatalog({ ...directory, files }, this.address);
       return files.find(file => file.id === id);
     }
@@ -1079,21 +1160,6 @@ const Files = (() => {
       }
     }
 
-    // Only the owner knows which encrypted files sit at the root.
-    // A reader can validate the public tree without any decryption keys.
-    checkRoot(catalog, policy) {
-      if (catalog.files.length <= 4096) return;
-      if (!policy && catalog.access) {
-        if (catalog.files.filter(file => !file.folder).length <= 4096) return;
-        check(this.seed, "Unlock your key to check the remaining space at the root.");
-        policy = this.policy();
-      }
-      const destinations = new Map(policy?.files.map(rule => [rule.id, rule.folder]));
-      const roots = catalog.files.filter(file => destinations.has(file.id) ?
-        destinations.get(file.id) === null : !file.folder);
-      acl.checkFolderSize(roots.length);
-    }
-
     checkManifest(snapshot, added) {
       // Legacy objects and the folder and link indexes still use the root.
       // Leave space for signatures and the old chunks during a rotation.
@@ -1128,7 +1194,7 @@ const Files = (() => {
       check(await this.readCatalog(snapshot) === this.raw, "This Lockr changed. Refresh before editing.");
       if (snapshot.sales) await sales.guardChanges(this, this.catalog.files, catalog.files);
       if (next) {
-        this.checkManifest(snapshot, [...next.docs.keys()].filter(path => !this.store.docs.has(path)).length);
+        check(!this.partial, "Load the complete catalog before editing.");
         await this.store.checkDrafts(snapshot.chunks);
       }
       await beforeWrite();
@@ -1142,9 +1208,13 @@ const Files = (() => {
     }
 
     async save(catalog, remove = null) {
+      if (this.partial) {
+        const visible = new Set(this.catalog.files.map(file => file.id));
+        await this.completeCatalog();
+        const unseen = this.catalog.files.filter(file => !visible.has(file.id));
+        catalog = { ...catalog, files: [...catalog.files, ...unseen] };
+      }
       this.requireClean();
-      const unfiled = files => files.filter(f => !f.envelope && !f.folder).length;
-      if (unfiled(catalog.files) > unfiled(this.catalog.files)) this.checkRoot(catalog);
       if (remove?.envelope?.kind === "file-v2" && this.seed) {
         const policy = this.policy();
         policy.files = policy.files.filter(rule => rule.id !== remove.id);
@@ -1197,8 +1267,15 @@ const Files = (() => {
       if (edits.length) await objects.seal(this.cmd, this.address, edits, catalog, publicTree.index(catalog));
       await this.store?.removeObsolete();
       await objects.sign(this.cmd, "content.json", this.store && this.address);
-      this.catalog = this.store ? { ...catalog, pages: this.store.directory.pages,
-        protected: this.store.directory.protected, revision: this.store.directory.revision } : catalog;
+      // A smaller replacement can drop windows, tree routing or cleanup
+      // pages. Take those fields only from the newly signed directory.
+      this.catalog = catalog;
+      if (this.store) {
+        const live = { ...catalog };
+        for (const key of ["tree", "windows", "total", "privateCount", "cleanupPages"]) delete live[key];
+        this.catalog = { ...live, ...this.store.directory, files: catalog.files };
+        delete this.catalog.cleanupPages;
+      }
       this.raw = this.pending || JSON.stringify(catalog);
       this.pending = null;
       this.#closeReaders();
@@ -1258,6 +1335,7 @@ const Files = (() => {
 
     policy() {
       const { policy } = this.ownerAccess();
+      if (this.partial) return policy;
       // The owner can take down a listing even if the file key is locked.
       // Reconcile such removals before using or saving the private policy.
       const files = this.catalog.files.filter(f => f.envelope?.kind === "file-v2");
@@ -1496,6 +1574,7 @@ const Files = (() => {
     }
 
     async applyAccess(plan, progress = () => {}, report = skipReport) {
+      await this.completeCatalog();
       await report({ phase: "checking" });
       await this.owner();
       // Use one verified manifest for the whole batch. optionalFileInfo
@@ -1527,7 +1606,6 @@ const Files = (() => {
         }
         this.checkManifest(snapshot, parts);
       }
-      this.checkRoot(this.catalog, policy);
       const groups = reset ? {} : await this.groupNotices(policy, fresh, report);
       const catalog = { ...this.catalog, files: [...this.catalog.files], ...groups };
       const byId = new Map(catalog.files.map((file, index) => [file.id, index]));
@@ -1577,6 +1655,7 @@ const Files = (() => {
     }
 
     async finishCleanup(report, publish = true) {
+      await this.completeCatalog();
       check(this.raw === await this.readCatalog(), "This Lockr changed. Refresh before cleanup.");
       const { retired, ...clean } = this.catalog;
       // After a partial delete, optionalFileInfo can still describe the
@@ -1589,8 +1668,9 @@ const Files = (() => {
         const path = item.publicFile;
         const name = objects.pageFor(path);
         const raw = await this.cmd("fileGet", { inner_path: name, required: false, max_bytes: CATALOG_LIMIT });
-        const files = JSON.parse(raw).files_optional;
-        if (files?.[path.slice(path.lastIndexOf("/") + 1)]) {
+        const unit = JSON.parse(raw);
+        const file = path.slice(path.lastIndexOf("/") + 1);
+        if (unit.files_optional?.[file] || (unit.file_tree === 1 && !unit.file_tree_removed?.[file])) {
           check(await this.cmd("fileDelete", [path]) === "ok", "Check unfinished public file removal.");
         }
         edits.push(path);
@@ -1608,7 +1688,7 @@ const Files = (() => {
       if (publish) return this.publish(report);
     }
 
-    #preparePublicUpload(entry, details, options, catalog) {
+    #preparePublicUpload(entry, details, options) {
       check(!options.groups?.length && !options.people?.length && !Object.hasOwn(options, "exclude"),
         "Only encrypted files can have private grants.");
       if (options.folder != null) {
@@ -1616,7 +1696,6 @@ const Files = (() => {
         entry.folder = options.folder;
       }
       Object.assign(entry, details);
-      if (!entry.folder) this.checkRoot(catalog);
     }
 
     #uploadPolicy(id, recipients, options) {
@@ -1938,6 +2017,7 @@ const Files = (() => {
     }
 
     async setCreator(entry, kind) {
+      await this.completeCatalog();
       this.requireClean();
       const active = this.#entrySession(entry);
       const site = this.site;
@@ -1966,6 +2046,7 @@ const Files = (() => {
     }
 
     async setPlayback(entry, tracks) {
+      await this.completeCatalog();
       this.requireClean();
       const active = this.#entrySession(entry);
       await this.owner();
@@ -1992,6 +2073,7 @@ const Files = (() => {
     }
 
     async setThumbnail(entry, jpeg) {
+      await this.completeCatalog();
       this.requireClean();
       const active = this.#entrySession(entry);
       await this.owner();
@@ -2051,8 +2133,6 @@ const Files = (() => {
     }
 
     async #uploadObject(catalog, entry, file, progress, options, access, creator) {
-      check(catalog.files.length <= MAX_FILES, capacityError);
-      if (!access) acl.checkFolderCounts(catalog.files.filter(file => !file.envelope));
       const draft = this.#uploadDraft(entry, file, options, access);
       const active = () => {
         options.signal?.throwIfAborted();
@@ -2119,7 +2199,6 @@ const Files = (() => {
       const removing = new Set(selected.filter(change => change.entry).map(change => change.entry.id));
       const existing = this.catalog.files.filter(entry => !removing.has(entry.id));
       const incoming = selected.filter(change => change.row);
-      check(existing.length + incoming.length <= MAX_FILES, capacityError);
       const retired = [];
       const catalog = { ...this.catalog, files: existing };
       for (const { entry } of selected) {
@@ -2312,7 +2391,6 @@ const Files = (() => {
         });
       }
       catalog.files = [...added, ...catalog.files];
-      acl.checkFolderCounts(catalog.files.filter(file => !file.envelope));
       validateCatalog(catalog, this.address);
     }
 
@@ -2387,6 +2465,7 @@ const Files = (() => {
     }
 
     async upload(file, recipients, progress, options = {}) {
+      await this.completeCatalog();
       const { resumable, named, creator } = await this.#checkUpload(file, recipients, options);
       const id = acl.id();
       const entry = { id, created: Date.now(), size: file.size };
@@ -2396,10 +2475,9 @@ const Files = (() => {
       try {
         // null is the only public mode. An empty array is private to the sender.
         if (recipients === null) {
-          this.#preparePublicUpload(entry, details, options, catalog);
+          this.#preparePublicUpload(entry, details, options);
         } else {
           const { policy, rule } = this.#uploadPolicy(id, recipients, options);
-          if (!rule.folder) this.checkRoot(catalog, policy);
           const readers = this.recipients(policy, rule, await this.freshContacts(policy));
           catalog.access = this.sealPolicy(policy);
           if (rule.folder) details.path = acl.path(policy, rule.folder);

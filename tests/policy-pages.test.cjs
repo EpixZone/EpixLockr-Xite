@@ -91,6 +91,36 @@ test("private pages reject corruption, wrong scope, stale pages, reordering and 
   await assert.rejects(disk(directory, docs).openOwner(), /Invalid folder/);
 });
 
+test("large encrypted policies authenticate branch pages and reuse unaffected subtrees", async () => {
+  const data = policy(132000);
+  const first = storage.sealPolicy(seed, scope, data);
+  assert.equal(first.v, 3);
+  const store = new storage.Store(null, template, {});
+  const { directory, docs } = store.prepare({ ...template, access: first });
+  const [branches] = first.branches;
+  assert.ok(branches.length > 1);
+  assert.equal(docs.size, first.pages.length + branches.length + 1);
+  assert.deepEqual(directory.pages, []);
+  for (const [path, raw] of docs) {
+    const fields = path === ownerFile ? ["count", "header", "version"] : ["data", "v"];
+    assert.deepEqual(Object.keys(JSON.parse(raw)).sort(), fields);
+    assert.ok(Buffer.byteLength(raw) < 700 * 1024);
+  }
+  const { access } = await disk(directory, docs).openOwner();
+  assert.deepEqual(storage.openPolicy(seed, scope, access), data);
+  data.groups[0].name = "Changed";
+  const next = storage.sealPolicy(seed, scope, data, access);
+  assert.notDeepEqual(next.branches[0][0], branches[0]);
+  assert.deepEqual(next.branches[0].slice(1), branches.slice(1));
+  const open = change => storage.openPolicy(seed, scope, { ...next, ...change });
+  assert.throws(() => open({ branches: [] }), /Invalid folder/);
+  assert.throws(() => open({ branches: first.branches }), /private access index changed/);
+  assert.throws(() => open({ pages: first.pages }), /private access index changed/);
+  assert.throws(() => open({ pages: next.pages.slice(0, -1) }));
+  assert.throws(() => open({ v: 2, branches: undefined }));
+  assert.deepEqual(open({}), data);
+});
+
 test("metadata with multi-byte labels round trips even when the last page is full", () => {
   const data = policy(0);
   const width = 128 * 1024;
@@ -109,12 +139,15 @@ test("metadata with multi-byte labels round trips even when the last page is ful
 });
 
 test("large rotation cleanup is recoverable after restart and disappears on commit", async () => {
-  const retired = Array.from({ length: 100000 }, (_, i) =>
+  const retired = Array.from({ length: 201000 }, (_, i) =>
     ({ id: token(i), count: 1, publicFile: "data/public/objects/00/" + token(i) + ".bin" }));
   const store = new storage.Store(null, template, {});
   const { directory, docs } = store.prepare({ ...template, retired });
   assert.ok(JSON.stringify(directory).length < 1024);
+  assert.ok(directory.cleanupPages > Math.ceil(200000 / 512));
   assert.equal(directory.retired, undefined);
+  const truncated = { ...directory, cleanupPages: directory.cleanupPages + 1 };
+  await assert.rejects(disk(truncated, docs).openOwner(), /Invalid folder/);
   const reopened = disk(directory, docs);
   const restored = await reopened.openOwner();
   assert.deepEqual(restored.retired, retired);
