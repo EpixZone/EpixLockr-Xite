@@ -18,7 +18,13 @@ async fn main() {
         let mut manifest = state.content(&address).await.unwrap();
         let template: Value =
             serde_json::from_str(include_str!("../content.json-default")).unwrap();
-        for field in ["optional", "ignore", "distribution", "merged_type"] {
+        for field in [
+            "optional",
+            "optional_tree",
+            "ignore",
+            "distribution",
+            "merged_type",
+        ] {
             manifest[field] = template[field].clone();
         }
         manifest["includes"] = json!({});

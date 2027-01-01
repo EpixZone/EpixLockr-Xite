@@ -246,7 +246,7 @@ async function verifyAudio(page) {
 async function main() {
   const scripts = ["vendor/crypto.js", "vendor/epix-playback.js", "access.js", "identity.js", "catalog-tree.js", "folder-store.js",
     "folder-shares.js", "public-folders.js", "object-store.js", "thumbnails.js", "thumbnail-store.js",
-    "playback.js", "library.js", "preview.js"];
+    "playback.js", "sales.js", "library.js", "preview.js"];
   const index = fs.readFileSync(path.join(__dirname, "..", "index.html"), "utf8");
   const styles = index.match(/<link rel="stylesheet" [^>]*>/g).join("");
   const assets = new Map([...scripts, "preview-worker.js", "style.css", "vendor/epix-files.css"].map(name =>

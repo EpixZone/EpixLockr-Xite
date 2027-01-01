@@ -772,11 +772,14 @@ again. Changing a backup label alone will not migrate it.
 1. Back up the Lockr, private node profile and encrypted file key.
 2. Copy the new `index.html`, `favicon.svg`, `style.css`, `app.js`,
    `access.js`, `identity.js`, `attachment-picker.js`, `recipient-picker.js`, `folder-shares.js`,
-   `folder-store.js`, `public-folders.js`, `object-store.js`, `collection.js`, `library.js`,
-   `bulk.js`, `bulk-zip.js`, `upload-queue.js`, `playback.js`,
+   `catalog-tree.js`, `folder-store.js`, `public-folders.js`, `object-store.js`, `collection.js`, `library.js`,
+   `bulk.js`, `bulk-zip.js`, `upload-queue.js`, `playback.js`, `sales.js`,
+   `thumbnails.js`, `thumbnail-store.js`,
    `spaces.js`, `index-policy.js`, `public-catalog.js`, `frame.js`, `preview.js`,
    `preview-worker.js`, `pdf-viewer.js` and `vendor/` to the personal Xite.
 3. Edit its **own** root `content.json` to set `"merged_type": "EpixLockr"`.
+   Set `optional_tree` to `1` and include the `pages/lockr-` pattern from
+   the current template in the existing optional file rules.
    Keep its address, signing policy, include rules, `data/`, defaults
    and keys intact. Leave `lockr_manager` unset. Do not copy the manager's
    `content.json` or `content.json-default` onto the personal Xite.
