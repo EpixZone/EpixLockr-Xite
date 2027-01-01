@@ -503,10 +503,11 @@ EpixNet, retry with the same terms. Keep your original EpixNet profile,
 including its private purchase records.
 Stopping EVX pauses fulfillment without closing sales on the contract.
 
-Monitor the signed delivery ledger in your Lockr. The node pauses new
-checkouts at 63 MiB to leave room for pending orders under the 64 MiB
-transfer limit. Close offers before reaching this level. Someone calling
-the contract directly can still pay for an open offer.
+The signed purchase directory lists the pages that contain offers.
+EpixNet stores offers and encrypted grants in separate optional pages.
+Each offer page holds up to 256 listings and 512 KiB. When removing or
+replacing files, Lockr checks only the relevant local offer pages. If
+a page is missing, restore it before making the change.
 
 ### Buy a file
 

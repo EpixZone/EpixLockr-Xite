@@ -7,6 +7,8 @@ const LockrSales = (() => {
   const account = /^0x[\da-f]{40}$/;
   const zero = "0x" + "0".repeat(40);
   const digest = /^[\da-f]{64}$/;
+  const encoder = new TextEncoder();
+  const cipher = typeof FileCrypto !== "undefined" ? FileCrypto : require("./vendor/crypto.js");
   const identity = typeof LockrIdentity === "undefined" ? require("./identity.js") : LockrIdentity;
 
   function check(ok, message = "Invalid sale details. Reopen the file.") {
@@ -60,26 +62,82 @@ const LockrSales = (() => {
     return identity.verifySubject(cmd, subject, proof);
   }
 
-  // Check one local ledger per destructive edit, including Explorer batches.
-  // Only an affected seller needs a chain lookup. A manager cannot request
-  // purchaseInfo on behalf of a different Xite.
+  const refresh = "Refresh the sales directory before removing or replacing a file.";
+  const route = id => cipher.sha512(encoder.encode(id));
+
+  async function localSales(lockr, path, limit) {
+    const raw = await lockr.cmd("fileGet", {
+      inner_path: "data/purchases/" + path, required: false, max_bytes: limit
+    });
+    check(typeof raw === "string" && raw.length > 0 && raw.length <= limit && encoder.encode(raw).length <= limit, refresh);
+    let record;
+    try { record = JSON.parse(raw); }
+    catch (cause) { throw new Error(refresh, { cause }); }
+    check(record && typeof record === "object" && !Array.isArray(record), refresh);
+    return record;
+  }
+
+  // Split pages replace their parent. Reject duplicate or overlapping routes
+  // so one page cannot hide another. Group a whole batch before reading pages.
+  function offerPages(offers, files) {
+    check(Array.isArray(offers) && offers.every(p => typeof p === "string" && /^[0-9a-f]{1,64}$/.test(p)), refresh);
+    const pages = new Map();
+    if (!offers.length) return pages;
+    offers.sort();
+    check(offers.every((p, i) => !i || !p.startsWith(offers[i - 1])), refresh);
+    const occupied = new Set(offers);
+    const widths = [...new Set(offers.map(p => p.length))];
+    for (const file of files) {
+      const key = route(file.id);
+      const length = widths.find(size => occupied.has(key.slice(0, size)));
+      if (!length) continue;
+      const prefix = key.slice(0, length);
+      if (!pages.has(prefix)) pages.set(prefix, []);
+      pages.get(prefix).push(file);
+    }
+    return pages;
+  }
+
+  function checkPage(rows, prefix) {
+    const ids = Object.keys(rows);
+    check(ids.length > 0 && ids.length <= 256, refresh);
+    for (const id of ids) {
+      const listing = rows[id];
+      const offer = listing?.offer;
+      check(typeof offer?.id === "string" && /^0x[0-9a-f]{64}$/.test(offer.id), refresh);
+      check(route(id).startsWith(prefix) && (!offer.subject || offer.subject.id === id), refresh);
+      check(Number.isSafeInteger(listing.next) && listing.next >= 0, refresh);
+    }
+  }
+
+  // A manager cannot request purchaseInfo on behalf of another Xite.
+  async function guardOffers(lockr, files, rows) {
+    for (const file of files) {
+      if (!Object.hasOwn(rows, file.id)) continue;
+      check(!lockr.site.managedLockr, "This file has a sale. Open the personal Lockr directly to close the sale and make this change.");
+      const sale = await lockr.saleInfo(file);
+      const listing = rows[file.id];
+      check(sale && sale.id === listing.offer?.id && sale.closed, "Close the sale before removing or replacing this file.");
+      check(listing.next === sale.count, "Wait for delivery to all buyers before removing or replacing this file.");
+    }
+  }
+
   async function guardChanges(lockr, entries, next) {
     if (entries === next) return;
     const retained = new Map(next.map(file => [file.id, file.sha512]));
     const retired = entries.filter(file => file.envelope && file.sha512 && retained.get(file.id) !== file.sha512);
     if (!retired.length) return;
-    const raw = await lockr.cmd("fileGet", { inner_path: "data/purchases/ledger.json", required: false,
-      max_bytes: 64 * 1024 * 1024 });
-    check(typeof raw === "string" && raw.length > 0, "Refresh the sales directory before removing a file.");
-    const ledger = JSON.parse(raw);
-    check(ledger && typeof ledger === "object" && !Array.isArray(ledger));
-    for (const file of retired) {
-      if (!Object.hasOwn(ledger, file.id)) continue;
-      check(!lockr.site.managedLockr, "This file has a sale. Open the personal Lockr directly to close the sale and make this change.");
-      const sale = await lockr.saleInfo(file);
-      const listing = ledger[file.id];
-      check(sale && sale.id === listing.offer?.id && sale.closed, "Close the sale before removing or replacing this file.");
-      check(listing.next === sale.count, "Wait for delivery to all buyers before removing or replacing this file.");
+    const directory = await localSales(lockr, "ledger.json", 8 * 1024 * 1024);
+    if (!Object.hasOwn(directory, "version")) {
+      // Older personal clones keyed the whole ledger by Lockr item ID.
+      check(Object.keys(directory).every(id => /^[0-9a-f]{32}$/.test(id)), refresh);
+      return guardOffers(lockr, retired, directory);
+    }
+    check(directory.version === 2 && Object.keys(directory).length === 2, refresh);
+    for (const [prefix, files] of offerPages(directory.offers, retired)) {
+      const rows = await localSales(lockr, "pages/o-" + prefix + ".json", 512 * 1024);
+      checkPage(rows, prefix);
+      await guardOffers(lockr, files, rows);
     }
   }
 

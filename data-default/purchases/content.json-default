@@ -1,1 +1,1 @@
-{"files":{}}
+{"files":{},"optional":"^pages/[og]-[0-9a-f]{1,64}\\.json$"}

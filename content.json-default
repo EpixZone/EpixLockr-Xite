@@ -43,7 +43,13 @@
     }
   },
   "includes": {
-    "data/purchases/content.json": {"signers_required": 1, "hybrid_owner": true, "includes_allowed": false, "files_allowed": "^ledger\\.json$"},
+    "data/purchases/content.json": {
+      "signers_required": 1,
+      "hybrid_owner": true,
+      "includes_allowed": false,
+      "files_allowed": "^ledger\\.json$",
+      "files_allowed_optional": "^pages/[og]-[0-9a-f]{1,64}\\.json$"
+    },
     "data/users/content.json": { "signers_required": 1, "hybrid_owner": true }
   },
   "ignore": "^data/(?:staging|public)/.*$|(?:^(data/users/.*|tests/.*|scripts/.*|docs/.*|src/.*|node_modules/.*|dist/.*|package.*\\.json|README\\.md)$)",

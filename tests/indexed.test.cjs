@@ -2249,10 +2249,14 @@ test("open sales and outstanding deliveries block removal before a catalog chang
   const { library, entry, chain, sell, files, root } = await saleFixture();
   await sell();
   root.includes["data/purchases/content.json"] = {};
+  const prefix = createHash("sha512").update(entry.id).digest("hex").slice(0, 64);
+  const directory = { version: 2, offers: [prefix] };
+  files.set("data/purchases/ledger.json", Buffer.from(JSON.stringify(directory)));
   const ledger = { [entry.id]: { offer: chain.offer, next: 0 } };
-  const writeLedger = () => files.set("data/purchases/ledger.json", Buffer.from(JSON.stringify(ledger)));
-  writeLedger();
+  const writeLedger = () => files.set("data/purchases/pages/o-" + prefix + ".json", Buffer.from(JSON.stringify(ledger)));
   const remove = () => library.save({ ...library.catalog, files: [] }, entry);
+  await assert.rejects(remove(), /Refresh the sales directory/);
+  writeLedger();
   await assert.rejects(remove(), /Close the sale/);
   assert.ok(library.catalog.files.includes(entry));
   chain.offer.closed = true;
@@ -2262,4 +2266,16 @@ test("open sales and outstanding deliveries block removal before a catalog chang
   writeLedger();
   await remove();
   assert.equal(library.catalog.files.length, 0);
+});
+
+test("a personal clone requires only the sale directory and permits optional offers and grants", () => {
+  const source = require("node:fs");
+  const read = name => JSON.parse(source.readFileSync(require("node:path").join(__dirname, "..", name)));
+  const rules = read("content.json-default").includes["data/purchases/content.json"];
+  const child = read("data-default/purchases/content.json-default");
+  assert.deepEqual(read("data-default/purchases/ledger.json"), { version: 2, offers: [] });
+  assert.equal(rules.files_allowed, String.raw`^ledger\.json$`);
+  assert.equal(child.optional, String.raw`^pages/[og]-[0-9a-f]{1,64}\.json$`);
+  assert.equal(rules.files_allowed_optional, child.optional);
+  assert.equal(rules.includes_allowed, false);
 });

@@ -4,6 +4,7 @@ const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const { createHash } = require("node:crypto");
 const { Manager } = require("../spaces.js");
+const { guardChanges } = require("../sales.js");
 const { legacy, hybrid } = require("./lockrs.cjs");
 const { address: main } = require("../scripts/starter/content.json");
 const template = require("../content.json");
@@ -394,20 +395,81 @@ test("creator approvals stay scoped to the managed Lockr and its selected signer
   assert.deepEqual(paramsFor("creatorVerify"), [verify]);
 });
 
-test("managed batch deletion checks the local sales ledger once without allowing changes to it", async () => {
+const directoryPath = "data/purchases/ledger.json";
+const offerPage = prefix => "data/purchases/pages/o-" + prefix + ".json";
+const item = n => ({ id: n.toString(16).padStart(32, "0"), sha512: "abc", envelope: {} });
+const listing = { offer: { id: "0x" + "2".repeat(64) }, next: 0 };
+
+async function managedSales() {
   const { manager, files, paramsFor } = fixture();
-  const { guardChanges } = require("../sales.js");
   await manager.connect();
   const cmd = manager.forOwner(legacy);
   const site = await cmd("siteInfo");
-  const path = "data/purchases/ledger.json";
-  const prefix = "merged-EpixLockr/" + legacy + "/" + path;
-  const batch = ["first", "second"].map(id => ({ id, sha512: "abc", envelope: {} }));
-  files[prefix] = JSON.stringify({ second: {} });
-  await guardChanges({ cmd, site }, batch, [...batch]);
-  await assert.rejects(guardChanges({ cmd, site }, batch, []), /personal Lockr/);
-  assert.equal(paramsFor("fileGet").length, 1);
-  assert.equal(paramsFor("fileGet")[0].inner_path, prefix);
-  await assert.rejects(cmd("fileGet", { inner_path: path, required: true }));
-  await assert.rejects(cmd("fileWrite", [path, "e30="]));
+  const target = path => "merged-EpixLockr/" + legacy + "/" + path;
+  const directory = offers => { files[target(directoryPath)] = JSON.stringify({ version: 2, offers }); };
+  const check = (batch, next = []) => guardChanges({ cmd, site }, batch, next);
+  return { cmd, files, paramsFor, target, directory, check };
+}
+
+test("managed replacements read each matching local offer page once and stop at a listed file", async () => {
+  const { files, paramsFor, target, directory, check } = await managedSales();
+  // Truncated SHA-512 routes are 98b6, 9f7d, 1b4a and 520a respectively.
+  const batch = [item(0), item(1), item(3), item(2)];
+  directory(["d4", "1b", "9", "520a"]);
+  files[target(offerPage("9"))] = JSON.stringify({ [item(8).id]: listing });
+  files[target(offerPage("1b"))] = JSON.stringify({ [item(7).id]: listing });
+  files[target(offerPage("520a"))] = JSON.stringify({ [item(2).id]: listing });
+  await check(batch, [...batch]);
+  assert.deepEqual(paramsFor("fileGet"), []);
+  await assert.rejects(check(batch, [{ ...item(2), sha512: "changed" }]), /personal Lockr/);
+  const reads = paramsFor("fileGet");
+  assert.deepEqual(reads.map(row => row.inner_path), [directoryPath, ...["9", "1b", "520a"].map(offerPage)].map(target));
+  assert.ok(reads.every(row => row.required === false));
+  assert.ok(reads.slice(1).every(row => row.max_bytes === 512 * 1024));
+});
+
+test("a manager can only read local sale directories and offer pages", async () => {
+  const { cmd } = await managedSales();
+  for (const path of [directoryPath, offerPage("9")]) {
+    await assert.rejects(cmd("fileGet", { inner_path: path, required: true }));
+    await assert.rejects(cmd("fileNeed", [path]));
+    await assert.rejects(cmd("fileWrite", [path, "e30="]));
+    await assert.rejects(cmd("fileDelete", [path]));
+  }
+  for (const path of ["data/purchases/pages/g-9.json", offerPage("A"), offerPage("a".repeat(65)), offerPage("../9")]) {
+    await assert.rejects(cmd("fileGet", { inner_path: path, required: false }));
+  }
+});
+
+test("empty directories and unmatched routes require no offer page and old listings remain protected", async () => {
+  const { files, paramsFor, target, directory, check } = await managedSales();
+  directory([]);
+  await check([item(0)]);
+  directory(["1b", "9f"]);
+  await check([item(0)]);
+  files[target(directoryPath)] = "{}";
+  await check([item(0)]);
+  files[target(directoryPath)] = JSON.stringify({ [item(0).id]: listing });
+  await assert.rejects(check([item(0)]), /personal Lockr/);
+  assert.deepEqual(paramsFor("fileGet").map(row => row.inner_path), Array(4).fill(target(directoryPath)));
+});
+
+test("broken sales routes or missing, oversized and misrouted pages prevent deletion", async () => {
+  const { files, target, directory, check } = await managedSales();
+  const reject = () => assert.rejects(check([item(0)]), /Refresh the sales directory/);
+  for (const routes of [null, ["9", "9"], ["98", "9"], ["9F"], [9], ["a".repeat(65)], ["../"]]) {
+    directory(routes);
+    await reject();
+  }
+  directory(["9"]);
+  await reject();
+  const oversized = { [item(8).id]: { ...listing, text: "é".repeat(262144) } };
+  const tooMany = Object.fromEntries(Array.from({ length: 257 }, (_, i) => [item(i).id, listing]));
+  const wrongItem = { [item(8).id]: { offer: { ...listing.offer, subject: { id: item(0).id } }, next: 0 } };
+  for (const page of [null, [], {}, { [item(2).id]: listing }, { [item(8).id]: {} }, oversized, tooMany, wrongItem]) {
+    files[target(offerPage("9"))] = JSON.stringify(page);
+    await reject();
+  }
+  files[target(offerPage("9"))] = "{";
+  await reject();
 });
