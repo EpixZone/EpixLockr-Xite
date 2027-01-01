@@ -46,10 +46,6 @@ const Access = (() => {
     return ids;
   }
 
-  function limit(count) {
-    check(count <= 7, "Share with at most seven people, including inherited access.");
-  }
-
   function checkFolderSize(count) {
     check(count <= 4096, "This folder is full. Choose another folder or create one. Each holds up to 4,096 files.");
   }
@@ -100,7 +96,6 @@ const Access = (() => {
         if (Object.hasOwn(item, "name")) name(item.name);
         const direct = Object.hasOwn(item, "members") ? item.members : item.people;
         unique(direct, address);
-        limit(direct.length);
         for (const author of direct) authors.add(author);
         if (Object.hasOwn(item, "groups")) unique(item.groups, hex);
       }
@@ -164,7 +159,6 @@ const Access = (() => {
       if (exclude?.groups.has(id)) continue;
       for (const author of group.members) recipients.add(author);
     }
-    limit(recipients.size);
   }
 
   // Grant may be a draft file or folder that has not been added to the policy.
@@ -268,8 +262,10 @@ const Access = (() => {
       const old = previous.files.get(file.id);
       const from = old ? previous.recipients.get(old) : [];
       const to = next.recipients.get(file);
-      const added = to.filter(author => !from.includes(author));
-      const removed = from.filter(author => !to.includes(author));
+      const current = new Set(from);
+      const retained = new Set(to);
+      const added = to.filter(author => !current.has(author));
+      const removed = from.filter(author => !retained.has(author));
       // New rules need encrypted metadata even for a private file at the root.
       const pathChanged = !old ||
         JSON.stringify(route(previous, old.folder)) !== JSON.stringify(route(next, file.folder));

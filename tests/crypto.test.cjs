@@ -53,9 +53,9 @@ test("browser bundle works offline without subtle crypto and refuses missing ran
 });
 
 test("only selected profiles recover the key and recipient details stay out of the envelope", () => {
-  const people = [..."qacdefgh"].map(person);
+  const people = [..."qacdefghjkr"].map(person);
   const { envelope, key } = FileCrypto.seal(header, people.map(p => p.contact));
-  assert.equal(envelope.boxes.length, 8);
+  assert.equal(envelope.boxes.length, people.length);
   assert.equal(key.length, 32);
   assert.equal(FileCrypto.validateEnvelope(envelope), envelope);
   const raw = JSON.stringify(envelope);
@@ -68,7 +68,14 @@ test("only selected profiles recover the key and recipient details stay out of t
   assert.throws(() => FileCrypto.recover(envelope, guest.contact.author, guest.seed));
   assert.throws(() => FileCrypto.recover(envelope, author, people[1].seed));
   assert.throws(() => FileCrypto.recover(envelope, guest.contact.author, people[1].seed));
-  assert.throws(() => FileCrypto.seal(header, [...people.map(p => p.contact), guest.contact]));
+});
+
+test("box sizing rejects impossible indexes before processing recipients", () => {
+  const boxes = new Array(6000);
+  for (const seal of [FileCrypto.seal, FileCrypto.sealV2]) {
+    assert.throws(() => seal(header, boxes), /8 MiB/);
+  }
+  assert.throws(() => FileCrypto.validateEnvelope({ ...header, kind: "file-v2", boxes }), /8 MiB/);
 });
 
 test("missing, repeated, malformed, noncanonical and low-order public keys fail closed", () => {

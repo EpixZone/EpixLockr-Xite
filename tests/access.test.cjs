@@ -261,19 +261,21 @@ test("exactly eight folder levels work, cycles and deeper nesting fail", () => {
   }
 });
 
-test("the recipient limit counts unique inherited readers on files and empty folders", () => {
+test("expanded grants deduplicate signers across groups, empty folders and file rules", () => {
   const policy = Access.empty();
-  policy.groups.push({ id: team, name: "Team", members: readers.slice(0, 7) });
-  policy.folders.push(folder(root, null, "Work", [alice], [team]), folder(leaf, root, "Drafts", [bob]));
-  policy.files.push(rule(first, root, [alice], [team]));
-  Access.validate(Access.pin(policy, contacts), owner);
-  assert.deepEqual(Access.people(policy, policy.files[0]), readers.slice(0, 7));
-  assert.throws(() => Access.people(policy, rule(second, leaf, [readers[7]])), /seven/);
-  for (const list of [policy.groups[0].members, policy.folders[1].people, policy.files[0].people]) {
-    list.push(readers[7]);
-    assert.throws(() => Access.pin(policy, contacts), /seven/);
-    list.pop();
-  }
+  policy.groups.push({ id: team, name: "Team", members: [...readers] });
+  policy.folders.push(folder(root, null, "Work", [alice], [team]), folder(leaf, root, "Drafts", readers));
+  policy.files.push(rule(first, root, readers, [team]), rule(second, root));
+  const before = Access.validate(Access.pin(policy, contacts), owner);
+  const resolved = Access.resolve(before);
+  for (const grant of [...before.folders, ...before.files]) assert.deepEqual(resolved.people(grant), readers);
+  assert.deepEqual(resolved.people(rule(third, leaf, [readers.at(-1)])), readers);
+
+  const removed = policy.groups[0].members.pop();
+  const after = Access.validate(Access.pin(policy, contacts), owner);
+  assert.deepEqual(Access.changes(before, after), [
+    { id: second, added: [], removed: [removed], pathChanged: false }
+  ]);
 });
 
 test("invalid names, references, duplicate IDs, explicit owner grants and incomplete pins fail closed", () => {

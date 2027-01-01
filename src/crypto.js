@@ -373,11 +373,20 @@ function header({ kind, hub, id, size, author }) {
   return [kind, hub, id, size, author];
 }
 
+// Every key box occupies a base64 string, quotes and a separator in a
+// signed 8 MiB folder index. Reject impossible sizes before doing any KEM
+// work. The complete serialized page is checked independently at commit.
+const slotBytes = 4 * Math.ceil(BOX / 3) + 3;
+function checkSlots(items) {
+  check(Array.isArray(items) && items.length > 0, "Include the sender first.");
+  check(items.length * slotBytes <= 8 * 1024 * 1024, "File keys exceed the 8 MiB index budget.");
+}
+
 export function validateEnvelope(envelope) {
   check(fields(envelope, ["kind", "hub", "id", "size", "author", "boxes"]));
   header(envelope);
   const { boxes } = envelope;
-  check(Array.isArray(boxes) && boxes.length >= 1 && boxes.length <= 8);
+  checkSlots(boxes);
   for (const box of boxes) decode(box, BOX);
   check(new Set(boxes).size === boxes.length);
   return envelope;
@@ -474,8 +483,8 @@ export async function openDirectoryKeys(envelopes, open) {
 }
 
 function wrap(kind, { hub, id, size, author }, key, recipients) {
-  check(Array.isArray(recipients) && recipients.length >= 1 && recipients.length <= 8 &&
-    recipients[0]?.author === author, "Include the sender first and up to seven other recipients.");
+  checkSlots(recipients);
+  check(recipients[0]?.author === author, "Include the sender first.");
   const envelope = { kind, hub, id, size, author, boxes: new Array(recipients.length) };
   header(envelope);
   const authors = new Set();

@@ -609,7 +609,6 @@ can upload, organize, moderate or change permissions.
 
 1. In **Groups**, choose **New group**, name it and look up each member
    by xID. Verify the address and key before selecting the signer.
-   Each group supports up to seven readers with verified encryption keys.
    Choose **Review changes**, then **Apply changes**. You can also create an empty group.
 2. In **Folders**, choose **New encrypted folder**. Select a group or individual
    readers. Folders can be nested up to eight levels, and access flows
@@ -619,8 +618,8 @@ can upload, organize, moderate or change permissions.
    lists everyone who will still have access, including through other grants.
 3. To move an existing file, open it and choose **Manage access**. Choose
    the destination folder. You can also grant direct access on the file.
-   A file can have up to seven distinct readers in addition to its owner,
-   counting all direct, group and inherited grants together.
+   Each linked signer gets one encrypted copy of the file key, even if
+   several groups, folders and direct grants give them access.
 4. Use **Edit group** to change membership across the Lockr. Open a folder
    and choose **Manage access** to change readers, rename it or move it.
    Check the list of affected files and people before applying. Removing
@@ -642,6 +641,12 @@ every coach access to new and existing files under Workshop by default.
 If you uncheck Coaches on one file, later additions to the group also
 skip that file. A coach who received a separate direct grant keeps that
 access after leaving the group.
+
+There is no fixed number of readers per group or file. Each additional
+signer adds about 1.6 KB per file to the signed folder index. Each folder
+index and each set of group or folder notices must fit in 8 MiB. One
+Lockr can hold up to 4,096 distinct folder and signer pairs. For a large
+audience, split a full folder into smaller folders before sharing.
 
 When a reader joins, the xite wraps the file key for the expanded list.
 When a reader loses their last grant, the xite re-encrypts affected files

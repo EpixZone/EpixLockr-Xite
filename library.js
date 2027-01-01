@@ -1330,8 +1330,9 @@ const Files = (() => {
 
     recipients(policy, rule, fresh, view = acl.resolve(policy)) {
       const readers = [{ author: this.activeAuthor, key: cipher.publicKey(this.seed) }];
+      const byAuthor = new Map(fresh.map(user => [user.author, user]));
       for (const author of view.people(rule)) {
-        const user = fresh.find(c => c.author === author);
+        const user = byAuthor.get(author);
         check(acl.matchesPin(policy, user),
           "Missing or changed recipient key. Refresh and verify the fingerprint for " + author);
         readers.push({ author, key: user.key, ...(user.directory ? { directory: true } : {}) });
@@ -1619,8 +1620,8 @@ const Files = (() => {
     }
 
     #uploadPolicy(id, recipients, options) {
-      check(this.seed && this.activeAuthor === this.profile?.author && Array.isArray(recipients) &&
-        recipients.length <= 7, "Unlock your key and select up to seven people.");
+      check(this.seed && this.activeAuthor === this.profile?.author && Array.isArray(recipients),
+        "Unlock your key and check the selected readers.");
       const people = recipients.map(contact => {
         check(this.contacts.includes(contact), "Unknown recipient. Refresh before sharing.");
         return contact.author;
@@ -1699,7 +1700,8 @@ const Files = (() => {
       const envelope = cipher.openAccess(seed, draft.scope, JSON.parse(saved));
       cipher.validateEnvelope(envelope);
       check(envelope.hub === this.address && envelope.size === entry.size && envelope.author === this.signer &&
-        envelope.kind === "file-v2" && envelope.boxes.length === readers.length, "Invalid upload envelope.");
+        envelope.kind === "file-v2" && (envelope.boxes.length === 1 || envelope.boxes.length === readers.length),
+        "Invalid upload envelope.");
       entry.envelope = envelope;
       entry.id = envelope.id;
       rule.id = envelope.id;
@@ -1707,6 +1709,25 @@ const Files = (() => {
       const key = cipher.recover(envelope, this.signer, seed);
       try {
         entry.sealed = encode(cipher.encrypt(envelope, key, -1, encoder.encode(JSON.stringify(details))));
+        return key;
+      } catch (error) {
+        key.fill(0);
+        throw error;
+      }
+    }
+
+    // Only the owner box belongs in a checkpoint. The upload ID binds the
+    // complete verified reader list. Prior full-width checkpoints also work.
+    #transferKey(draft, saved, entry, catalog, access) {
+      if (!access) {
+        check(saved === draft.metadata, "Invalid public upload session.");
+        return null;
+      }
+      const key = saved === draft.metadata ? access.key : this.#resumeKey(draft, saved, entry, catalog, access);
+      try {
+        if (entry.envelope.boxes.length < access.readers.length) {
+          entry.envelope = cipher.rewrap(entry.envelope, key, access.readers);
+        }
         return key;
       } catch (error) {
         key.fill(0);
@@ -2049,8 +2070,7 @@ const Files = (() => {
         active();
         const saved = await transfer.begin(draft.metadata, options.restart === true);
         active();
-        if (access) key = saved === draft.metadata ? access.key : this.#resumeKey(draft, saved, entry, catalog, access);
-        else check(saved === draft.metadata, "Invalid public upload session.");
+        key = this.#transferKey(draft, saved, entry, catalog, access);
         await this.#transferFile(transfer, file, progress, entry, key, active);
         const total = chunks(file.size);
         entry.sha512 = await transfer.finish(async digest => {
@@ -2383,7 +2403,10 @@ const Files = (() => {
           const readers = this.recipients(policy, rule, await this.freshContacts(policy));
           catalog.access = this.sealPolicy(policy);
           if (rule.folder) details.path = acl.path(policy, rule.folder);
-          const sealed = cipher.sealV2({ hub: this.address, id, size: entry.size, author: this.activeAuthor }, readers);
+          // Keep resumable metadata below the node's 512 KiB limit. V2
+          // allows adding the readers without changing any encrypted bytes.
+          const header = { hub: this.address, id, size: entry.size, author: this.activeAuthor };
+          const sealed = cipher.sealV2(header, resumable ? [readers[0]] : readers);
           key = sealed.key;
           access = { policy, rule, readers, details, seed: this.seed, key };
           entry.envelope = sealed.envelope;
