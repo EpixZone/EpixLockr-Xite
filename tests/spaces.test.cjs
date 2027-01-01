@@ -408,7 +408,15 @@ async function managedSales() {
   const target = path => "merged-EpixLockr/" + legacy + "/" + path;
   const directory = offers => { files[target(directoryPath)] = JSON.stringify({ version: 2, offers }); };
   const check = (batch, next = []) => guardChanges({ cmd, site }, batch, next);
-  return { cmd, files, paramsFor, target, directory, check };
+  function page(prefix, value) {
+    const text = JSON.stringify(value);
+    files[target(offerPage(prefix))] = text;
+    return { ...declaration(text), b3: "b".repeat(64) };
+  }
+  function tree(offers) {
+    files[target(directoryPath)] = JSON.stringify({ version: 3, offers });
+  }
+  return { cmd, files, paramsFor, target, directory, check, page, tree };
 }
 
 test("managed replacements read each matching local offer page once and stop at a listed file", async () => {
@@ -472,4 +480,57 @@ test("broken sales routes or missing, oversized and misrouted pages prevent dele
   }
   files[target(offerPage("9"))] = "{";
   await reject();
+});
+
+function branch(children) {
+  return { epix_index: 1, files_optional: children };
+}
+
+test("managed edits follow only matching offer branches and read a shared index once", async () => {
+  const { target, page, tree, paramsFor, check } = await managedSales();
+  const leaf = page("98b", { [item(0).id]: listing });
+  const middle = page("98", branch({ "pages/o-98b.json": leaf }));
+  // Only 98b is listed. The 90 branch is absent on disk and must stay unread.
+  tree({ 9: page("9", branch({ "pages/o-98.json": middle, "pages/o-90.json": leaf })) });
+  await assert.rejects(check([item(1), item(0)]), /personal Lockr/);
+  const reads = paramsFor("fileGet");
+  assert.deepEqual(reads.map(row => row.inner_path), [directoryPath, ...["9", "98", "98b"].map(offerPage)].map(target));
+  assert.ok(reads.every(row => row.required === false));
+  await check([item(1)]);
+});
+
+test("a stale or missing offer branch blocks an edit even if the leaf still parses", async () => {
+  const { files, target, tree, page, check } = await managedSales();
+  const leaf = page("98", { [item(0).id]: listing });
+  const root = page("9", branch({ "pages/o-98.json": leaf }));
+  const reject = () => assert.rejects(check([item(0)]), /Refresh the sales directory/);
+  tree({ 9: { ...root, size: root.size + 1 } });
+  await reject();
+  tree({ 9: root });
+  page("98", { [item(0).id]: { ...listing, next: 1 } });
+  await reject();
+  delete files[target(offerPage("98"))];
+  await reject();
+  page("9", branch({ "pages/o-97.json": leaf }));
+  await reject();
+});
+
+test("a recursive offer index cannot point to a grant, skip a level or loop", async () => {
+  const { page, tree, check, paramsFor, target } = await managedSales();
+  const reject = () => assert.rejects(check([item(0)]), /Refresh the sales directory/);
+  const leaf = page("98", { [item(0).id]: listing });
+  for (const offers of [[], { 98: leaf }, { 9: { ...leaf, b3: "bad" } }, { 9: { ...leaf, size: 524289 } }]) {
+    tree(offers);
+    await reject();
+  }
+  for (const path of ["pages/g-98.json", "pages/o-98b.json", "pages/o-9.json", "pages/o-88.json", "../o-98.json"]) {
+    tree({ 9: page("9", branch({ [path]: leaf })) });
+    await reject();
+  }
+  for (const invalid of [branch({}), branch(null), { ...branch({ "pages/o-98.json": leaf }), other: 1 }]) {
+    tree({ 9: page("9", invalid) });
+    await reject();
+  }
+  const allowed = [directoryPath, offerPage("9")].map(target);
+  assert.ok(paramsFor("fileGet").every(row => allowed.includes(row.inner_path)));
 });

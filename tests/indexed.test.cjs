@@ -2249,11 +2249,14 @@ test("open sales and outstanding deliveries block removal before a catalog chang
   const { library, entry, chain, sell, files, root } = await saleFixture();
   await sell();
   root.includes["data/purchases/content.json"] = {};
-  const prefix = createHash("sha512").update(entry.id).digest("hex").slice(0, 64);
-  const directory = { version: 2, offers: [prefix] };
-  files.set("data/purchases/ledger.json", Buffer.from(JSON.stringify(directory)));
+  const prefix = createHash("sha512").update(entry.id).digest("hex")[0];
   const ledger = { [entry.id]: { offer: chain.offer, next: 0 } };
-  const writeLedger = () => files.set("data/purchases/pages/o-" + prefix + ".json", Buffer.from(JSON.stringify(ledger)));
+  const writeLedger = () => {
+    const bytes = Buffer.from(JSON.stringify(ledger));
+    const offers = { [prefix]: { ...declaration(bytes), b3: "b".repeat(64) } };
+    files.set("data/purchases/ledger.json", Buffer.from(JSON.stringify({ version: 3, offers })));
+    files.set("data/purchases/pages/o-" + prefix + ".json", bytes);
+  };
   const remove = () => library.save({ ...library.catalog, files: [] }, entry);
   await assert.rejects(remove(), /Refresh the sales directory/);
   writeLedger();
@@ -2273,7 +2276,8 @@ test("a personal clone requires only the sale directory and permits optional off
   const read = name => JSON.parse(source.readFileSync(require("node:path").join(__dirname, "..", name)));
   const rules = read("content.json-default").includes["data/purchases/content.json"];
   const child = read("data-default/purchases/content.json-default");
-  assert.deepEqual(read("data-default/purchases/ledger.json"), { version: 2, offers: [] });
+  assert.deepEqual(read("data-default/purchases/ledger.json"), { version: 3, offers: {} });
+  assert.equal(child.optional_tree, 1);
   assert.equal(rules.files_allowed, String.raw`^ledger\.json$`);
   assert.equal(child.optional, String.raw`^pages/[og]-[0-9a-f]{1,64}\.json$`);
   assert.equal(rules.files_allowed_optional, child.optional);

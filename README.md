@@ -503,11 +503,14 @@ EpixNet, retry with the same terms. Keep your original EpixNet profile,
 including its private purchase records.
 Stopping EVX pauses fulfillment without closing sales on the contract.
 
-The signed purchase directory lists the pages that contain offers.
-EpixNet stores offers and encrypted grants in separate optional pages.
-Each offer page holds up to 256 listings and 512 KiB. When removing or
-replacing files, Lockr checks only the relevant local offer pages. If
-a page is missing, restore it before making the change.
+EpixNet keeps offers and encrypted grants in separate trees of optional
+pages. Each offer page holds up to 256 listings and 512 KiB. When a page
+fills, EpixNet splits it into smaller pages and puts their hashes in an
+index. The signed directory only needs the top level of each tree.
+When removing or replacing files, Lockr follows the relevant offer
+branches and checks the size and hash of each local page. It never
+downloads buyer grants for this check. If a page is missing or has
+changed, restore the signed version before making the change.
 
 ### Buy a file
 

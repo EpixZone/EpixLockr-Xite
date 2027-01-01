@@ -65,11 +65,16 @@ const LockrSales = (() => {
   const refresh = "Refresh the sales directory before removing or replacing a file.";
   const route = id => cipher.sha512(encoder.encode(id));
 
-  async function localSales(lockr, path, limit) {
+  const pageLimit = 512 * 1024;
+
+  async function localSales(lockr, path, limit, expected) {
     const raw = await lockr.cmd("fileGet", {
       inner_path: "data/purchases/" + path, required: false, max_bytes: limit
     });
-    check(typeof raw === "string" && raw.length > 0 && raw.length <= limit && encoder.encode(raw).length <= limit, refresh);
+    check(typeof raw === "string" && raw.length > 0 && raw.length <= limit, refresh);
+    const bytes = encoder.encode(raw);
+    check(bytes.length <= limit, refresh);
+    if (expected) check(bytes.length === expected.size && cipher.sha512(bytes) === expected.sha512, refresh);
     let record;
     try { record = JSON.parse(raw); }
     catch (cause) { throw new Error(refresh, { cause }); }
@@ -77,23 +82,44 @@ const LockrSales = (() => {
     return record;
   }
 
-  // Split pages replace their parent. Reject duplicate or overlapping routes
-  // so one page cannot hide another. Group a whole batch before reading pages.
-  function offerPages(offers, files) {
+  // Version 2 lists all leaf prefixes in one directory. They cannot overlap.
+  function flatOffers(offers) {
     check(Array.isArray(offers) && offers.every(p => typeof p === "string" && /^[0-9a-f]{1,64}$/.test(p)), refresh);
-    const pages = new Map();
-    if (!offers.length) return pages;
     offers.sort();
     check(offers.every((p, i) => !i || !p.startsWith(offers[i - 1])), refresh);
-    const occupied = new Set(offers);
-    const widths = [...new Set(offers.map(p => p.length))];
-    for (const file of files) {
-      const key = route(file.id);
-      const length = widths.find(size => occupied.has(key.slice(0, size)));
+    return new Map(offers.map(prefix => [prefix, null]));
+  }
+
+  function descriptor(entry) {
+    check(Number.isSafeInteger(entry?.size) && entry.size > 0 && entry.size <= pageLimit, refresh);
+    check(typeof entry.sha512 === "string" && digest.test(entry.sha512), refresh);
+    check(typeof entry.b3 === "string" && digest.test(entry.b3) && Object.keys(entry).length === 3, refresh);
+    return entry;
+  }
+
+  // A branch adds one hex digit. Never use an untrusted path for fileGet.
+  function offerIndex(entries, parent = "") {
+    check(entries && typeof entries === "object" && !Array.isArray(entries), refresh);
+    const pages = new Map();
+    for (const [name, entry] of Object.entries(entries)) {
+      const prefix = parent ? /^pages\/o-([0-9a-f]{2,64})\.json$/.exec(name)?.[1] : name;
+      check(prefix?.length === parent.length + 1 && prefix.startsWith(parent) && /^[0-9a-f]$/.test(prefix.at(-1)), refresh);
+      pages.set(prefix, descriptor(entry));
+    }
+    check(!parent || pages.size > 0, refresh);
+    return pages;
+  }
+
+  // Group an edit batch once per level so shared branches are read only once.
+  function groupOffers(offers, batch) {
+    const pages = new Map();
+    const widths = [...new Set(Array.from(offers.keys(), prefix => prefix.length))];
+    for (const item of batch) {
+      const length = widths.find(size => offers.has(item.key.slice(0, size)));
       if (!length) continue;
-      const prefix = key.slice(0, length);
+      const prefix = item.key.slice(0, length);
       if (!pages.has(prefix)) pages.set(prefix, []);
-      pages.get(prefix).push(file);
+      pages.get(prefix).push(item);
     }
     return pages;
   }
@@ -122,6 +148,20 @@ const LockrSales = (() => {
     }
   }
 
+  async function guardPages(lockr, offers, batch) {
+    for (const [prefix, items] of groupOffers(offers, batch)) {
+      const expected = offers.get(prefix);
+      const rows = await localSales(lockr, "pages/o-" + prefix + ".json", pageLimit, expected);
+      if (Object.hasOwn(rows, "epix_index")) {
+        check(expected && rows.epix_index === 1 && Object.keys(rows).length === 2, refresh);
+        await guardPages(lockr, offerIndex(rows.files_optional, prefix), items);
+      } else {
+        checkPage(rows, prefix);
+        await guardOffers(lockr, items.map(item => item.file), rows);
+      }
+    }
+  }
+
   async function guardChanges(lockr, entries, next) {
     if (entries === next) return;
     const retained = new Map(next.map(file => [file.id, file.sha512]));
@@ -133,12 +173,9 @@ const LockrSales = (() => {
       check(Object.keys(directory).every(id => /^[0-9a-f]{32}$/.test(id)), refresh);
       return guardOffers(lockr, retired, directory);
     }
-    check(directory.version === 2 && Object.keys(directory).length === 2, refresh);
-    for (const [prefix, files] of offerPages(directory.offers, retired)) {
-      const rows = await localSales(lockr, "pages/o-" + prefix + ".json", 512 * 1024);
-      checkPage(rows, prefix);
-      await guardOffers(lockr, files, rows);
-    }
+    check([2, 3].includes(directory.version) && Object.keys(directory).length === 2, refresh);
+    const offers = directory.version === 3 ? offerIndex(directory.offers) : flatOffers(directory.offers);
+    if (offers.size) await guardPages(lockr, offers, retired.map(file => ({ file, key: route(file.id) })));
   }
 
   function purchaseLimit(single) {
