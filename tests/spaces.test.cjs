@@ -393,3 +393,21 @@ test("creator approvals stay scoped to the managed Lockr and its selected signer
   assert.deepEqual(paramsFor("wrapperCreatorSign"), [request, wallet]);
   assert.deepEqual(paramsFor("creatorVerify"), [verify]);
 });
+
+test("managed batch deletion checks the local sales ledger once without allowing changes to it", async () => {
+  const { manager, files, paramsFor } = fixture();
+  const { guardChanges } = require("../sales.js");
+  await manager.connect();
+  const cmd = manager.forOwner(legacy);
+  const site = await cmd("siteInfo");
+  const path = "data/purchases/ledger.json";
+  const prefix = "merged-EpixLockr/" + legacy + "/" + path;
+  const batch = ["first", "second"].map(id => ({ id, sha512: "abc", envelope: {} }));
+  files[prefix] = JSON.stringify({ second: {} });
+  await guardChanges({ cmd, site }, batch, [...batch]);
+  await assert.rejects(guardChanges({ cmd, site }, batch, []), /personal Lockr/);
+  assert.equal(paramsFor("fileGet").length, 1);
+  assert.equal(paramsFor("fileGet")[0].inner_path, prefix);
+  await assert.rejects(cmd("fileGet", { inner_path: path, required: true }));
+  await assert.rejects(cmd("fileWrite", [path, "e30="]));
+});

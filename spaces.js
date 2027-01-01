@@ -70,7 +70,7 @@ const Spaces = (() => {
     const allowed = {
       dirList: path === "data/users" && params.stats === true,
       fileRules: manifest,
-      fileGet: root || catalog || chunk || ((page || data || manifest) && params.required === false),
+      fileGet: root || catalog || chunk || ((page || data || manifest || path === "data/purchases/ledger.json") && params.required === false),
       fileNeed: chunk || page || named,
       fileReadRange: named,
       fileImport: validImport(path, params),
