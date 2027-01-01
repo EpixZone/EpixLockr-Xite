@@ -156,3 +156,8 @@ test("owner changes cannot attach a partial folder review to a different catalog
   lockr.completeCatalog = async () => { lockr.partial = false; lockr.signer = "new.epix"; };
   await assert.rejects(new FolderImport(lockr, folder, false).scan(), /changed/);
 });
+
+test("the Explorer overview opens on a fresh clone before the first public folder", () => {
+  const catalog = require("../data-default/catalog.json");
+  assert.deepEqual(FolderImport.overview({ catalog, own: true, indexed: true }, null), []);
+});

@@ -197,7 +197,7 @@ const UploadQueue = (() => {
       }
       for (const rule of policy?.files || []) if (rule.source) add(index.private, rule);
       const folders = [];
-      for (const folder of [...lockr.catalog.folders, ...(policy?.folders || [])]) {
+      for (const folder of [...(lockr.catalog.folders || []), ...(policy?.folders || [])]) {
         const encrypted = Object.hasOwn(folder, "groups");
         if (encrypted) index.allowed.add(folder.id);
         try {
