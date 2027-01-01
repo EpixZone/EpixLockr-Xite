@@ -388,7 +388,7 @@ const FolderStore = (() => {
       if (!groups.has(key)) groups.set(key, {});
       groups.get(key)[file] = location;
     }
-    put(docs, lookupPath(prefix), { version: 2, children: [...groups.keys()].sort() });
+    put(docs, lookupPath(prefix), { version: 2, children: [...groups.keys()].sort((a, b) => a.localeCompare(b)) });
     for (const [key, values] of groups) storeLookup(docs, key, values);
   }
 

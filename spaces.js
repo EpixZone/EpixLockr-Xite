@@ -59,6 +59,12 @@ const Spaces = (() => {
     return { data: user?.[2] === "data", manifest: user?.[2] === "content", self: user && user[1] === xid };
   }
 
+  function fileIndexDraft(path, params) {
+    if (params?.draft !== true || typeof path !== "string") return false;
+    const match = /^(data\/public\/.+)\/pages\/files-[0-9a-f]{1,64}\.json$/.exec(path);
+    return !!match && objects.validPath(match[1] + "/content.json", true);
+  }
+
   function scopedParams(address, command, params, xid) {
     const path = Array.isArray(params) ? params[0] : params?.inner_path;
     const chunk = typeof path === "string" && (CHUNK.test(path) || storage.indexFile.test(path));
@@ -67,8 +73,7 @@ const Spaces = (() => {
     const root = path === "content.json";
     const page = objects.validPath(path, true);
     const named = objects.validPath(path);
-    const draft = params.draft === true && /^data\/public\/.+\/pages\/files-[0-9a-f]{1,64}\.json$/.test(path) &&
-      objects.validPath(path.split("/pages/files-")[0] + "/content.json", true);
+    const draft = fileIndexDraft(path, params);
     const staged = objects.staging.test(path);
     const { data, manifest, self } = userScope(path, xid);
     const allowed = {

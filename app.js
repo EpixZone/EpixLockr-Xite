@@ -1816,7 +1816,7 @@
       const updated = { ...item, name: name.value.trim(), members: people.values() };
       if (next.groups.some(g => g.id !== id && g.name === updated.name)) throw new Error("Choose a different group name.");
       next.groups = [...next.groups.filter(g => g.id !== id), updated];
-      reviewAccess(next, (id ? "Update " : "Create ") + updated.name);
+      return reviewAccess(next, (id ? "Update " : "Create ") + updated.name);
     }, field("Group name", name), node("strong", "Members"), people.list,
       node("small", "Members can see the group name. Only you can see the roster. " + verifyKeys));
     show(id ? "Edit group" : "New group", editor);
@@ -1829,7 +1829,7 @@
         grant.exclude.groups = grant.exclude.groups.filter(groupId => groupId !== id);
         if (!grant.exclude.groups.length && !grant.exclude.people.length) delete grant.exclude;
       }
-      reviewAccess(next, "Delete " + item.name + " from all files and folders");
+      return reviewAccess(next, "Delete " + item.name + " from all files and folders");
     }, "danger"));
   }
 
@@ -1948,13 +1948,13 @@
         throw new Error("A folder with that name already exists here.");
       }
       next.folders = [...next.folders.filter(f => f.id !== id), updated];
-      reviewAccess(next, (id ? "Update folder · " : "Create folder · ") + updated.name);
+      return reviewAccess(next, (id ? "Update folder · " : "Create folder · ") + updated.name);
     }, field("Folder name", name), picker.content);
     show(id ? "Manage encrypted folder" : "New encrypted folder", editor);
     if (id && !policy.files.some(f => f.folder === id) && !policy.folders.some(f => f.parent === id)) {
-      $("panel-body").append(button("Delete empty folder", () => {
-        reviewAccess({ ...policy, folders: policy.folders.filter(f => f.id !== id) }, "Delete " + folder.name);
-      }, "danger"));
+      const folders = policy.folders.filter(f => f.id !== id);
+      $("panel-body").append(button("Delete empty folder",
+        () => reviewAccess({ ...policy, folders }, "Delete " + folder.name), "danger"));
     }
   }
 
@@ -1965,7 +1965,7 @@
     const name = library.details(entry).name;
     const editor = form("Review changes", () => {
       const files = [...policy.files.filter(f => f.id !== entry.id), picker.value()];
-      reviewAccess({ ...policy, files }, "Update access to " + name);
+      return reviewAccess({ ...policy, files }, "Update access to " + name);
     }, node("strong", name), picker.content);
     if (!existing) editor.prepend(node("p", entry.envelope ?
       "This older file has no saved reader list. Select everyone who should keep access. The file will be encrypted again." :
