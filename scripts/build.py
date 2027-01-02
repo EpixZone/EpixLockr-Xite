@@ -67,19 +67,19 @@ def validate_sources(sources):
 
 
 def public_sources():
-    """Map public output names to sources. Only the two public trees recurse."""
+    """Map public output names to sources. Only public asset trees recurse."""
     root_files = (
-        "index.html", "favicon.svg", "app.js", "access.js", "identity.js", "library.js", "frame.js", "style.css",
+        "index.html", "favicon.svg", "app.js", "access.js", "identity.js", "sales.js", "library.js", "frame.js", "style.css",
         "attachment-picker.js", "spaces.js", "index-policy.js", "public-catalog.js", "recipient-picker.js", "public-folders.js", "object-store.js", "collection.js",
         "thumbnails.js", "thumbnail-store.js", "playback.js", "bulk-zip.js", "bulk.js", "upload-queue.js",
         "folder-shares.js", "folder-store.js", "preview.js", "preview-worker.js", "pdf-viewer.js", MANIFEST, CLONE_TEMPLATE,
     )
     sources = {name: ROOT / name for name in root_files}
-    for folder in ("vendor", "data-default"):
+    for folder in ("vendor", "data-default", "evx"):
         for src in public_assets(ROOT / folder):
             relative = src.relative_to(ROOT)
             sources[relative.as_posix()] = src
-            if folder == "data-default":
+            if folder == "data-default" and "purchases" not in relative.parts:
                 sources[default_destination(relative, sources)] = src
     validate_sources(sources)
     return sources

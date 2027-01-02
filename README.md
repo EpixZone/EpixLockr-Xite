@@ -466,6 +466,68 @@ digest of a UTF-8 JSON array containing the visibility (`public` or
 name and media type (empty if absent). Only the digest of that array goes
 into the subject. Existing version 1 xID proofs remain readable.
 
+## Sell access to an encrypted file
+
+The owner and buyer need the same [sales deployment and RPC configuration](https://github.com/EpixZone/EpixNet/tree/feat/xite-sales/examples/purchases).
+Fresh personal clones include the five-minute delivery job and a separate
+signed purchase ledger. Existing Lockrs need to install the program and
+add the owner-only ledger rules before selling. The main manager does
+not run delivery for other people's Lockrs. Open the file in your personal
+Lockr directly.
+If you're using the manager, choose **Open Lockr to sell access**.
+
+1. Unlock the file and sign the current version as creator. Keep the same
+   linked xID selected for an xID signature. For a wallet signature, use
+   the same wallet to create the offer.
+2. Choose **Sell access**. Enter a positive EPIX price and select
+   **One buyer** or **Unlimited buyers**. Leave the payout address blank
+   to use the connected wallet, or supply a hex address.
+3. Choose **Review sale**. Creating an offer makes the creator signature,
+   revision digest and sale terms public. The name stays encrypted, but
+   someone who guesses it can check their guess against the digest.
+   Allow background delivery in EpixNet, then review the transaction in
+   your wallet.
+4. Choose **View sale** and copy the file link. Keep the seller's EpixNet
+   node online to deliver access. To stop new purchases, reopen **Sell
+   access** and choose **Close sale**. Wait for outstanding deliveries.
+   Use the personal Lockr to replace or remove a listed file or change
+   its encryption once the sale is closed.
+
+With one buyer, the first successful payment closes the offer. Later
+attempts revert and can still cost network fees. Existing readers keep
+access. Unlimited sales stay open until closed. Each buyer purchases
+access to this version. They can keep any copy they download. The seller
+can close an offer but cannot reopen it. A new offer needs a new item ID.
+If you cancel creation in the wallet after approving the offer in
+EpixNet, retry with the same terms. Keep your original EpixNet profile,
+including its private purchase records.
+Stopping EVX pauses fulfillment without closing sales on the contract.
+
+EpixNet keeps offers and encrypted grants in separate trees of optional
+pages. Each offer page holds up to 256 listings and 512 KiB. When a page
+fills, EpixNet splits it into smaller pages and puts their hashes in an
+index. The signed directory only needs the top level of each tree.
+When removing or replacing files, Lockr follows the relevant offer
+branches and checks the size and hash of each local page. It never
+downloads buyer grants for this check. If a page is missing or has
+changed, restore the signed version before making the change.
+
+### Buy a file
+
+Open the file link directly, select your xID and unlock it. Check the
+creator, price and payout address. Buying exposes the paying wallet and
+the linked identity's public encryption key on chain. Payment goes to the
+payout address immediately. Delivery can be delayed while the seller is
+offline. There is no automatic refund for failed delivery.
+
+Lockr checks for delivery without resending your payment. You can reopen
+the link with the same linked identity. Keep that identity and its keys.
+EpixNet opens the delivered key for that identity and Lockr checks the
+decrypted revision before opening the viewer. The purchase grants access
+to one file without sharing the rest of its folder. A paid receipt still
+works if the creator unlinks the signing identity. New buyers need an
+active creator link for an xID signature.
+
 ## Send a password link
 
 1. As the owner, unlock an encrypted file and choose **Share** and

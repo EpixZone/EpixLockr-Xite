@@ -21,6 +21,7 @@ const Files = (() => {
   const playback = typeof LockrPlayback !== "undefined" ? LockrPlayback : require("./playback.js");
   const pictures = typeof ThumbnailStore !== "undefined" ? ThumbnailStore : require("./thumbnail-store.js");
   const identities = typeof LockrIdentity !== "undefined" ? LockrIdentity : require("./identity.js");
+  const sales = typeof LockrSales !== "undefined" ? LockrSales : require("./sales.js");
   const { validLabel } = acl;
   const sealedLength = bytes => 4 * Math.ceil((bytes + cipher.OVERHEAD) / 3);
   const METADATA_LIMIT = sealedLength(4096);
@@ -639,6 +640,10 @@ const Files = (() => {
     #prepared;
 
     clearPreparedKeys() {
+      if (this.#prepared) {
+        for (const key of this.#prepared.paid) key.fill(0);
+        this.#prepared.paid.clear();
+      }
       this.#prepared = null;
     }
 
@@ -649,7 +654,7 @@ const Files = (() => {
       const prior = this.#prepared;
       if (prior?.directoryKey === directoryKey && prior.seed === seed &&
           prior.address === address && prior.signer === signer && prior.xid === xid) return prior;
-      const reader = { address, signer, xid, directoryKey, seed, files: new WeakMap() };
+      const reader = { address, signer, xid, directoryKey, seed, files: new WeakMap(), paid: new Set() };
       reader.open = async boxes => {
         check(reader === this.#directoryReader(), changedIdentity);
         const values = await this.cmd("xidBoxOpen", { address, signer, boxes });
@@ -718,6 +723,7 @@ const Files = (() => {
       if (snapshot) {
         const bytes = encoder.encode(manifest);
         snapshot.manifestBytes = bytes.length;
+        snapshot.sales = !!root.includes?.["data/purchases/content.json"];
         if (snapshot.captureRoot) snapshot.rootHash = cipher.sha512(bytes);
       }
       const declared = root?.files?.[CATALOG];
@@ -1120,6 +1126,7 @@ const Files = (() => {
       parseCatalog(raw, this.address);
       const snapshot = {};
       check(await this.readCatalog(snapshot) === this.raw, "This Lockr changed. Refresh before editing.");
+      if (snapshot.sales) await sales.guardChanges(this, this.catalog.files, catalog.files);
       if (next) {
         this.checkManifest(snapshot, [...next.docs.keys()].filter(path => !this.store.docs.has(path)).length);
         await this.store.checkDrafts(snapshot.chunks);
@@ -1801,6 +1808,123 @@ const Files = (() => {
       check(current, "Reopen the current version of this file.");
       active();
       return creator;
+    }
+
+    async #saleTransaction(params) {
+      const result = await this.cmd("wrapperPurchase", params);
+      check(matches(/^0x[0-9a-fA-F]{64}$/, result?.hash),
+        "No transaction receipt. Check your wallet before retrying.");
+      return result;
+    }
+
+    // Only a direct, currently owned Lockr can hand an exact file key to
+    // EpixNet. The guest receives neither the owner's seed nor the file key.
+    async createOffer(entry, { price, single, payout }) {
+      this.requireClean();
+      check(this.own && entry.envelope && isObject(entry), "Choose an encrypted file you own.");
+      const active = this.#entrySession(entry);
+      await this.owner();
+      const file = this.#creatorFile(entry);
+      const proof = file.creator;
+      check(proof?.v === 2, "Sign this file as creator before selling access.");
+      if (proof.kind === "xid") {
+        check(proof.xid === this.xid && proof.author === this.signer, "Use the linked xID that signed this file.");
+      }
+      await this.verifyCreator(entry);
+      active();
+      const approval = await this.cmd("evxRequest", {});
+      check(approval?.granted === true && approval.mode === "enable", "Allow automatic delivery before creating a sale.");
+      await this.checkSelection();
+      await this.owner();
+      await this.verifyCreator(entry);
+      active();
+      const subject = identities.creatorSubject(this.address, file);
+      const key = this.fileKey(entry);
+      try {
+        return await this.#saleTransaction({ action: "create", subject, proof, digest: entry.sha512,
+          secret: encode(key), price, payout, single });
+      } finally { key.fill(0); }
+    }
+
+    #saleSessions = new WeakMap();
+
+    async saleInfo(entry) {
+      const active = this.#entrySession(entry);
+      check(entry.envelope && isObject(entry), "Only encrypted files support sales.");
+      const reader = this.#directoryReader();
+      const query = { item: entry.id };
+      if (!this.own) {
+        check(reader, "Unlock your linked xID to check purchases.");
+        query.recipient = reader.directoryKey.encryption_key;
+      }
+      const offer = await this.cmd("purchaseInfo", query);
+      if (!offer) return null;
+      const current = () => {
+        active();
+        check(reader === this.#directoryReader(), changedIdentity);
+      };
+      // Owners must be able to close a stale offer after a file replacement.
+      sales.validate(offer);
+      let creator;
+      if (!this.own) {
+        creator = await sales.verify(this.cmd, this.address, entry, offer);
+        check(typeof offer.paid === "boolean");
+      }
+      current();
+      const result = Object.freeze({ ...offer, creator });
+      this.#saleSessions.set(result, { entry, current });
+      return result;
+    }
+
+    async #checkOffer(entry, offer) {
+      const session = this.#saleSessions.get(offer);
+      check(session?.entry === entry, "Reopen the sale on this file.");
+      session.current();
+      await this.checkSelection();
+      session.current();
+      return session.current;
+    }
+
+    async closeOffer(entry, offer) {
+      check(this.own && !offer.closed, "This sale is closed.");
+      await this.owner();
+      await this.#checkOffer(entry, offer);
+      return this.#saleTransaction({ action: "close", item: entry.id, id: offer.id });
+    }
+
+    async buy(entry, offer) {
+      check(!this.own && !offer.closed && !offer.paid, "This sale is closed or already paid.");
+      const current = await this.#checkOffer(entry, offer);
+      check(JSON.stringify(await this.#currentFile(entry.id)) === JSON.stringify(entry),
+        "Reopen the current version of this file.");
+      await objects.open(this.cmd, objects.path(this.publicFolders(), entry), entry);
+      await sales.verify(this.cmd, this.address, entry, offer);
+      current();
+      return this.#saleTransaction({ action: "buy", item: entry.id, id: offer.id,
+        recipient: this.directoryKey.encryption_key });
+    }
+
+    async redeem(entry, offer) {
+      check(!this.own && offer.paid && offer.delivery, "Waiting for access.");
+      const current = await this.#checkOffer(entry, offer);
+      const reader = this.#directoryReader();
+      const [value] = await reader.open([offer.delivery]);
+      check(typeof value === "string" && value.length === 44, "Delivery belongs to another key.");
+      const key = decode(value);
+      try {
+        check(key.length === 32);
+        const details = this.metadata(entry, key);
+        const file = { ...entry, name: details.name, type: details.type };
+        const subject = identities.creatorSubject(this.address, file);
+        check(subject.revision === offer.subject.revision, "The delivered file does not match this purchase.");
+        await sales.verify(this.cmd, this.address, entry, offer);
+        current();
+        const digest = cipher.digest(JSON.stringify(entry.envelope));
+        const grant = key.slice();
+        reader.paid.add(grant);
+        reader.files.set(entry.envelope, { digest, key: grant });
+        return details;
+      } finally { key.fill(0); }
     }
 
     #withCreator(entry, creator) {

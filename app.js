@@ -749,7 +749,7 @@
     const link = "epix://" + lockr.address + "/" + (entry ? "?file=" + entry.id : "");
     const value = Object.assign(input(1024, link), { readOnly: true });
     const body = [field("Epix Lockr link", value),
-      node("small", entry?.envelope ? "This link works for existing readers. It does not grant access." :
+      node("small", entry?.envelope ? "Existing readers can open this link. Others can buy access if there is an open sale." :
         "Anyone can read public files in this Lockr."), copyField(value, "link", true)];
     if (lockr.own && entry?.envelope?.kind === "file-v2") {
       body.push(group("key-method", node("strong", "Share without an xID"),
@@ -2174,9 +2174,52 @@
       button("Remove file", () => update(lockr, { files: lockr.catalog.files.filter(f => f.id !== entry.id) }, entry), "danger"));
   }
 
+  function saleUI(lockr, entry) {
+    const { seed, signer } = lockr;
+    return {
+      node, group, button, show, size, form, field, input, copyField,
+      active: () => lockr === library && seed === lockr.seed && signer === lockr.signer,
+      sign: details => confirmCreator(lockr, entry, details, true),
+      later: (callback, delay) => setTimeout(callback, delay),
+      opened(details) {
+        rememberName(entry, details);
+        viewFile(lockr, entry, details);
+      }
+    };
+  }
+
+  function saleControl(lockr, entry, details) {
+    if (manager) {
+      const link = new URL("/" + lockr.address + "/", $("home").href);
+      link.searchParams.set("file", entry.id);
+      return Object.assign(node("a", "Open Lockr to sell access", "button"), { href: link.href, target: "_top" });
+    }
+    return button("Sell access", () => LockrSales.seller(saleUI(lockr, entry), lockr, entry, details));
+  }
+
+  function checkPurchase(lockr, entry) {
+    if (!lockr.directoryKey) {
+      show("Check purchases", node("p", "This file is not shared with your current key. Unlock your xID to check for an offer or a previous purchase."),
+        button("Use linked xID", () => {
+          lockr.lock();
+          syncNames(null);
+          return unlockKey(() => filePanel(lockr, entry), true);
+        }, "primary"));
+      return;
+    }
+    return LockrSales.buyer(saleUI(lockr, entry), lockr, entry);
+  }
+
   async function filePanel(lockr, entry) {
     await lockr.prepareKeys([entry]);
-    if (lockr === library) viewFile(lockr, entry, lockr.details(entry));
+    if (lockr !== library) return;
+    let details;
+    try { details = lockr.details(entry); }
+    catch (error) {
+      if (manager || lockr.own || !entry.envelope || ![3, 4].includes(entry.layout)) throw error;
+      return checkPurchase(lockr, entry);
+    }
+    viewFile(lockr, entry, details);
   }
 
   async function updateThumbnail(lockr, entry, bytes) {
@@ -2412,7 +2455,8 @@
     const audience = entry.envelope
       ? "Your xID or wallet address and signature stay encrypted with the file details. Readers can see them."
       : "Your xID or wallet address and signature will be public. Anyone can check them against this revision.";
-    const description = sign ? audience : "This removes the signature from the current listing. Earlier copies may still show it.";
+    const description = sign ? audience :
+      "This removes the signature from the current file. Earlier copies and any sale listing may still show it.";
     const { xid, signer } = lockr;
     const submit = async kind => {
       if (library !== lockr || xid !== lockr.xid || signer !== lockr.signer) {
@@ -2443,6 +2487,7 @@
     const present = (entry.envelope ? details : entry).creator !== undefined;
     const status = present ? creatorStatus(() => lockr.verifyCreator(entry)) : node("small", "No creator signature");
     const row = group("actions creator", status);
+    if (lockr.own && entry.envelope) row.append(saleControl(lockr, entry, details));
     if (lockr.own && present) {
       row.append(button("Remove signature", () => confirmCreator(lockr, entry, details, false), "plain"));
     } else if (lockr.own) {
@@ -3213,14 +3258,21 @@
     $("welcome").hidden = true;
     $("library").hidden = $("toolbar").hidden = false;
     if (Files.fileId.test(linked)) {
-      const file = await library.findFile(linked);
+      const id = linked;
       linked = null;
-      if (!file) throw new Error("This file is no longer listed.");
-      if (file.envelope && !library.usingXid) {
-        show("Encrypted file", node("p", "This link does not grant access. Use the xID chosen by the sender on this Lockr."),
-          button("Use xID", profile, "primary"));
-      } else await openEntry(file);
+      await openLinkedFile(id);
     }
+  }
+
+  async function openLinkedFile(id) {
+    const file = await library.findFile(id);
+    if (!file) throw new Error("This file is no longer listed.");
+    if (!file.envelope || library.usingXid) return openEntry(file);
+    show("Encrypted file", node("p", "Use your linked xID to open this file or check for a purchase."),
+      button("Use xID", async () => {
+        await chooseXid();
+        return openLinkedFile(id);
+      }, "primary"));
   }
 
   function identityChanged() {

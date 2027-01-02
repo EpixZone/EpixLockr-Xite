@@ -470,7 +470,7 @@ test("the cloneable starter uses Epix Lockr in the dashboard and browser tab", (
 test("the browser loads the xID adapter before the library without CommonJS globals", () => {
   const page = readFileSync(require.resolve("../index.html"), "utf8");
   const browser = createContext({ FileCrypto: cipher, Access, TextEncoder, TextDecoder });
-  for (const [, name] of page.matchAll(/<script defer src="(identity|public-folders|object-store|thumbnails|thumbnail-store|folder-store|folder-shares|playback|library)\.js">/g)) {
+  for (const [, name] of page.matchAll(/<script defer src="(identity|public-folders|object-store|thumbnails|thumbnail-store|folder-store|folder-shares|playback|sales|library)\.js">/g)) {
     const filename = require.resolve("../" + name + ".js");
     runInContext(readFileSync(filename, "utf8"), browser, { filename });
   }
@@ -1336,7 +1336,7 @@ async function libraryView(library, bindFilePicker, resumable = false, extras = 
   host.bindFilePicker = bindFilePicker;
   const browser = createContext({
     Access, AbortController, document, performance, setTimeout, clearTimeout, URL, URLSearchParams, location: {}, window: {}, addEventListener: noop,
-    FilePreview: { close: noop }, LockrIdentity: require("../identity.js"),
+    FilePreview: { close: noop }, LockrIdentity: require("../identity.js"), LockrSales: require("../sales.js"),
     BulkFiles: require("../bulk.js"), UploadQueue: require("../upload-queue.js"),
     Files: { ...require("../library.js"), Library: function () { return library; } },
     requireXid: require("../frame.js").requireXid,
@@ -2445,4 +2445,88 @@ test("the creator dialog requires a choice and only shows the verified signer", 
     await click("Remove signature");
     assert.deepEqual(approvals, [linked ? "xid" : "wallet", null]);
   }
+});
+
+test("sale prices round-trip exactly and reject invalid terms before wallet approval", () => {
+  const { terms, format } = require("../sales.js");
+  const price = "100000000000000000001.000000000000000009";
+  assert.equal(format(terms(price, "single", "").price), price + " EPIX");
+  assert.equal(format(terms("01.10", "unlimited", "").price), "1.1 EPIX");
+  assert.equal(format("1"), "0.000000000000000001 EPIX");
+  for (const amount of ["", "0", "0.00", "-1", "1e3", "1.0000000000000000001", "4".repeat(21)]) {
+    assert.throws(() => terms(amount, "single", ""));
+  }
+  assert.throws(() => terms("1", "unexpected", ""));
+  assert.throws(() => terms("1", "single", "0x" + "0".repeat(40)));
+  assert.throws(() => terms("1", "single", "reader.epix"));
+});
+
+async function saleDialog(own) {
+  const { entry, lib } = thumbnailLibrary();
+  const mode = own ? "seller" : "buyer";
+  const details = { name: "Private movie.mp4", type: "video/mp4", creator: { kind: "xid" } };
+  const offer = { id: "sale", count: 0, price: "1250000000000000000", payout: "recipient",
+    digest: "encrypted", creator: "seller.epix", paid: false, closed: false };
+  const approvals = [], timers = [];
+  Object.assign(entry, { layout: 4, envelope: {}, name: undefined });
+  Object.assign(lib, { own, seed: mode, catalog: { files: [] }, usingXid: true, xid: mode + ".epix",
+    directoryKey: {}, findFile: async () => entry, verifyCreator: async () => offer.creator,
+    details() {
+      if (!own) throw new Error("Private");
+      return details;
+    },
+    saleInfo: async () => own && !approvals.length ? null : { ...offer },
+    createOffer: async (file, config) => { approvals.push(config); return { hash: "creation" }; },
+    buy: async (file, listing) => { approvals.push(listing.id); return { hash: "payment" }; },
+    redeem: async () => details });
+  const { elements, buttons } = await libraryView(lib, null, true, {
+    location: { search: "?file=" + entry.id },
+    setTimeout(callback, ms) {
+      // Browser timers reject a method call with an arbitrary receiver.
+      assert.equal(this?.later, undefined);
+      if (ms === 5000 || ms === 15000) return timers.push(callback);
+      return setTimeout(callback, ms).unref();
+    }
+  });
+  const visible = () => controls(elements["panel-body"]);
+  const click = label => buttons.get(label).onclick();
+  return { elements, visible, click, approvals, timers, offer, details };
+}
+
+test("a seller reviews the exact terms and disclosure before creating an offer", async () => {
+  const { elements, visible, click, approvals } = await saleDialog(true);
+  await click("Sell access");
+  const editor = visible().find(item => item.tag === "form");
+  const [price, mode, payout] = editor.elements;
+  price.value = "1.25";
+  mode.value = "single";
+  payout.value = "";
+  editor.onsubmit({ preventDefault: noop });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(elements["panel-title"].textContent, "Review sale");
+  assert.ok(visible().some(item => item.textContent?.includes("publishes the creator signature")));
+  assert.deepEqual(approvals, []);
+  await click("Create offer");
+  assert.deepEqual(structuredClone(approvals), [{ price: "1250000000000000000", single: true, payout: "" }]);
+  await click("View sale");
+  assert.equal(elements["panel-title"].textContent, "Sale open");
+  assert.ok(visible().some(item => item.value?.startsWith("epix://" + lockr + "/?file=")));
+});
+
+test("the buyer sees private details only after delivery and polling never pays twice", async () => {
+  const { elements, visible, click, approvals, timers, offer, details } = await saleDialog(false);
+  assert.equal(elements["panel-title"].textContent, "Buy access");
+  assert.ok(!visible().some(item => item.textContent === details.name));
+  await click("Buy for 1.25 EPIX");
+  assert.equal(elements["panel-title"].textContent, "Checking access");
+  offer.paid = offer.closed = true;
+  await timers.shift()();
+  assert.ok(visible().some(item => item.textContent?.includes("Paid.")));
+  // A purchase just after a five-minute EVX tick should still open on its own.
+  for (let index = 0; index < 32; index++) await timers.shift()();
+  offer.delivery = { box: "private" };
+  await timers.shift()();
+  assert.equal(elements["panel-title"].textContent, details.name);
+  assert.deepEqual(approvals, [offer.id]);
+  assert.deepEqual(timers, []);
 });

@@ -2180,3 +2180,187 @@ test("unsupported creator selections never downgrade to unsigned uploads", async
   assert.deepEqual(paths("fileWrite"), []);
   assert.deepEqual(paths("sitePublish"), []);
 });
+
+async function saleFixture(kind = "wallet") {
+  const { library, client, files, root } = await fixture(true);
+  await announceKeys(library);
+  const folder = await privateFolder(library);
+  await library.upload(note, [], noop, { folder, creator: kind });
+  const [entry] = library.catalog.files;
+  const { library: buyer } = await client();
+  const item = await buyer.findFile(entry.id);
+  buyer.seed = cipher.newSeed();
+  buyer.activeAuthor = reader;
+  buyer.directoryKey = { encryption_key: cipher.publicKey(cipher.newSeed()) };
+  const purchases = [];
+  const chain = {
+    terms: { price: "1000000000000000001", single: kind === "wallet", payout: "" },
+    grant: { granted: true, mode: "enable" },
+    receipt: { hash: "0x" + "e".repeat(64) }
+  };
+  for (const peer of [library, buyer]) {
+    const cmd = peer.cmd;
+    peer.cmd = async (name, args) => {
+      if (name === "evxRequest") return chain.grant;
+      if (name === "wrapperPurchase") {
+        purchases.push(args);
+        return chain.receipt;
+      }
+      if (name === "purchaseInfo") {
+        assert.equal(args.item, item.id);
+        assert.equal(args.recipient, peer.directoryKey?.encryption_key);
+        return structuredClone(chain.offer);
+      }
+      if (name === "creatorVerify" && chain.unlinked) return false;
+      if (name === "ecdsaVerify") {
+        const { subject, proof } = purchases[0];
+        const payload = ["EpixNet creator proof v2", "Source: " + address, "Scope: epix-lockr-file-v1",
+          "Item: " + item.id, "Revision SHA-256: " + subject.revision, "xID: owner.epix", "Signer: " + owner].join("\n");
+        return args[0] === payload && args[1] === owner && args[2] === proof.signature;
+      }
+      if (name === "xidBoxOpen") {
+        assert.equal(args.signer, reader);
+        assert.equal(args.address, address);
+        return args.boxes.map(value => value.context === "delivery" ? chain.value : null);
+      }
+      return cmd(name, args);
+    };
+  }
+  async function sell() {
+    assert.deepEqual(await library.createOffer(entry, chain.terms), chain.receipt);
+    const { action, secret, ...offer } = purchases[0];
+    assert.equal(action, "create");
+    assert.equal(offer.digest, entry.sha512);
+    assert.equal(secret, Buffer.from(library.fileKey(entry)).toString("base64"));
+    chain.value = secret;
+    chain.offer = { ...offer, id: "0x" + "7".repeat(64), seller: account, contract: "0x" + "d".repeat(40),
+      paid: false, payout: account, closed: false, count: 0, delivery: null };
+  }
+  return { library, buyer, entry, item, chain, purchases, sell, files, root };
+}
+
+for (const kind of ["xid", "wallet"]) {
+  test("paid " + kind + " file delivery opens only this signed revision for the current xID", async () => {
+    const { library, buyer, entry, item, chain, purchases, sell, files } = await saleFixture(kind);
+    await sell();
+    assert.equal(chain.offer.single, kind === "wallet");
+    assert.equal(chain.offer.price, chain.terms.price);
+    const listing = JSON.stringify(chain.offer);
+    assert.ok(!listing.includes(note.name) && !listing.includes(chain.value));
+    await buyer.prepareKeys([item]);
+    assert.throws(() => buyer.details(item), /not shared/);
+    const offer = await buyer.saleInfo(item);
+    assert.equal(offer.creator, kind === "xid" ? "owner.epix" : account);
+    await buyer.buy(item, offer);
+    assert.deepEqual(purchases[1], { action: "buy", item: item.id, id: offer.id,
+      recipient: buyer.directoryKey.encryption_key });
+    chain.offer.paid = true;
+    const pending = await buyer.saleInfo(item);
+    await assert.rejects(buyer.buy(item, pending), /paid/);
+    await assert.rejects(buyer.redeem(item, pending), /Waiting/);
+    const expected = await library.saleInfo(entry);
+    await library.closeOffer(entry, expected);
+    assert.deepEqual(purchases[2], { action: "close", item: item.id, id: offer.id });
+    chain.offer.closed = true;
+    chain.offer.delivery = { context: "delivery", box: "opaque" };
+    const confirmed = await buyer.saleInfo(item);
+    const details = await buyer.redeem(item, confirmed);
+    assert.equal(details.name, note.name);
+    assert.equal(await buyer.verifyCreator(item), offer.creator);
+    const stream = buyer.openReader(item);
+    assert.equal(new TextDecoder().decode(await stream.read(1, 5)), "est ");
+    stream.close();
+    for (const bytes of files.values()) assert.ok(!bytes.includes(chain.value));
+    buyer.lock();
+    assert.throws(() => buyer.details(item), /Unlock/);
+    await assert.rejects(buyer.redeem(item, confirmed), /xID changed/);
+  });
+}
+
+test("declined EVX and one-time approvals do not register sale secrets", async () => {
+  const { library, entry, chain, purchases } = await saleFixture();
+  for (const grant of [{ granted: true, mode: "once" }, { granted: false, mode: "enable" }]) {
+    chain.grant = grant;
+    await assert.rejects(library.createOffer(entry, chain.terms), /automatic delivery/);
+  }
+  assert.equal(purchases.length, 0);
+});
+
+test("invalid offer, receipt and session changes never authorize the buyer", async () => {
+  const { buyer, item, chain, purchases, sell } = await saleFixture();
+  await sell();
+  const original = chain.offer;
+  for (const patch of [{ digest: "f".repeat(64) }, { subject: { ...original.subject, id: Access.id() } },
+    { proof: { ...original.proof, signature: "0x" + "e".repeat(130) } }, { seller: original.contract },
+    { price: "0" }, { paid: "no" }]) {
+    chain.offer = { ...original, ...patch };
+    await assert.rejects(buyer.saleInfo(item));
+  }
+  chain.offer = { ...original, paid: true, delivery: { context: "delivery", box: "opaque" } };
+  const delivered = await buyer.saleInfo(item);
+  chain.value = Buffer.alloc(32, 1).toString("base64");
+  await assert.rejects(buyer.redeem(item, delivered));
+  assert.throws(() => buyer.details(item));
+  chain.offer = original;
+  const offer = await buyer.saleInfo(item);
+  await assert.rejects(buyer.buy(item, { ...offer }), /Reopen/);
+  buyer.lock();
+  await assert.rejects(buyer.buy(item, offer));
+  assert.equal(purchases.length, 1);
+});
+
+test("an unlinked seller cannot take a new sale but a signed paid receipt remains usable", async () => {
+  const { buyer, item, chain, sell } = await saleFixture("xid");
+  await sell();
+  const open = await buyer.saleInfo(item);
+  chain.unlinked = true;
+  await assert.rejects(buyer.saleInfo(item), /did not match/);
+  await assert.rejects(buyer.buy(item, open), /did not match/);
+  chain.offer.paid = true;
+  chain.offer.delivery = { context: "delivery", box: "opaque" };
+  const receipt = await buyer.saleInfo(item);
+  assert.equal(receipt.creator, undefined);
+  assert.equal((await buyer.redeem(item, receipt)).name, note.name);
+  await assert.rejects(buyer.verifyCreator(item));
+  chain.offer.subject = { ...chain.offer.subject, revision: "d".repeat(64) };
+  await assert.rejects(buyer.saleInfo(item));
+});
+
+test("open sales and outstanding deliveries block removal before a catalog change", async () => {
+  const { library, entry, chain, sell, files, root } = await saleFixture();
+  await sell();
+  root.includes["data/purchases/content.json"] = {};
+  const prefix = createHash("sha512").update(entry.id).digest("hex")[0];
+  const ledger = { [entry.id]: { offer: chain.offer, next: 0 } };
+  const writeLedger = () => {
+    const bytes = Buffer.from(JSON.stringify(ledger));
+    const offers = { [prefix]: { ...declaration(bytes), b3: "b".repeat(64) } };
+    files.set("data/purchases/ledger.json", Buffer.from(JSON.stringify({ version: 3, offers })));
+    files.set("data/purchases/pages/o-" + prefix + ".json", bytes);
+  };
+  const remove = () => library.save({ ...library.catalog, files: [] }, entry);
+  await assert.rejects(remove(), /Refresh the sales directory/);
+  writeLedger();
+  await assert.rejects(remove(), /Close the sale/);
+  assert.ok(library.catalog.files.includes(entry));
+  chain.offer.closed = true;
+  chain.offer.count = 1;
+  await assert.rejects(remove(), /Wait for delivery/);
+  ledger[entry.id].next = 1;
+  writeLedger();
+  await remove();
+  assert.equal(library.catalog.files.length, 0);
+});
+
+test("a personal clone requires only the sale directory and permits optional offers and grants", () => {
+  const source = require("node:fs");
+  const read = name => JSON.parse(source.readFileSync(require("node:path").join(__dirname, "..", name)));
+  const rules = read("content.json-default").includes["data/purchases/content.json"];
+  const child = read("data-default/purchases/content.json-default");
+  assert.deepEqual(read("data-default/purchases/ledger.json"), { version: 3, offers: {} });
+  assert.equal(child.optional_tree, 1);
+  assert.equal(rules.files_allowed, String.raw`^ledger\.json$`);
+  assert.equal(child.optional, String.raw`^pages/[og]-[0-9a-f]{1,64}\.json$`);
+  assert.equal(rules.files_allowed_optional, child.optional);
+  assert.equal(rules.includes_allowed, false);
+});

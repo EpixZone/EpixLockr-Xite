@@ -8,7 +8,48 @@
   "autodownloadoptional_default": false,
   "prerequisites": [{"address": "epix1xauthduuyn63k6kj54jzgp4l8nnjlhrsyaku8c", "title": "xID", "required": true}],
   "shared_assets": ["pdf-viewer.js", "vendor/pdf.js", "vendor/pdf-worker.js"],
+  "evx": {
+    "version": 1,
+    "programs": {
+      "fulfill": {
+        "runtime_profile": "wasm-core-v1",
+        "entry": "evx/fulfill.wasm",
+        "capabilities": [
+          {
+            "api": "purchases.fulfill"
+          }
+        ],
+        "allow_run_once": false,
+        "limits": {
+          "memory_bytes": 65536,
+          "fuel": 10000,
+          "host_calls": 1,
+          "storage_bytes": 0,
+          "wall_seconds": 30
+        }
+      }
+    },
+    "jobs": {
+      "fulfill": {
+        "program": "fulfill",
+        "schedule": {
+          "type": "interval",
+          "seconds": 300,
+          "anchor": "unix_epoch",
+          "missed": "coalesce"
+        },
+        "max_concurrency": 1
+      }
+    }
+  },
   "includes": {
+    "data/purchases/content.json": {
+      "signers_required": 1,
+      "hybrid_owner": true,
+      "includes_allowed": false,
+      "files_allowed": "^ledger\\.json$",
+      "files_allowed_optional": "^pages/[og]-[0-9a-f]{1,64}\\.json$"
+    },
     "data/users/content.json": { "signers_required": 1, "hybrid_owner": true }
   },
   "ignore": "^data/(?:staging|public)/.*$|(?:^(data/users/.*|tests/.*|scripts/.*|docs/.*|src/.*|node_modules/.*|dist/.*|package.*\\.json|README\\.md)$)",

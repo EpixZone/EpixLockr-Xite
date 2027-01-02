@@ -16,6 +16,7 @@ const Spaces = (() => {
   const DIRECTORY = "EpixLockrIndex";
   const SETTING = "fileKey";
   const USER_FILE = /^data\/users\/([a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?\.epix)\/(data|content)\.json$/;
+  const SALES = /^data\/purchases\/(?:ledger|pages\/o-[0-9a-f]{1,64})\.json$/;
   const CHUNK = /^data\/objects\/[0-9a-f]{32}\/\d+\.bin$/;
   const encoder = new TextEncoder();
 
@@ -61,6 +62,7 @@ const Spaces = (() => {
   function scopedParams(address, command, params, xid) {
     const path = Array.isArray(params) ? params[0] : params?.inner_path;
     const chunk = typeof path === "string" && (CHUNK.test(path) || storage.indexFile.test(path));
+    const sales = typeof path === "string" && SALES.test(path);
     const catalog = path === "data/catalog.json";
     const root = path === "content.json";
     const page = objects.validPath(path, true);
@@ -70,7 +72,7 @@ const Spaces = (() => {
     const allowed = {
       dirList: path === "data/users" && params.stats === true,
       fileRules: manifest,
-      fileGet: root || catalog || chunk || ((page || data || manifest) && params.required === false),
+      fileGet: root || catalog || chunk || ((page || data || manifest || sales) && params.required === false),
       fileNeed: chunk || page || named,
       fileReadRange: named,
       fileImport: validImport(path, params),

@@ -320,13 +320,28 @@ const LockrIdentity = (() => {
     return proof.xid;
   }
 
+  async function verifySubject(cmd, subject, proof) {
+    const label = creatorLabel(proof);
+    check(await cmd("creatorVerify", { subject, proof }) === true, invalidProof);
+    return label;
+  }
+
+  // A paid delivery is already bound to the finalized order and the buyer's
+  // own linked key. Verify the historical signer without requiring that the
+  // creator still uses it. Never present this as a current xID badge.
+  async function verifyReceipt(cmd, subject, proof) {
+    const { source, scope, id, revision } = subject;
+    creatorLabel(proof);
+    const { xid, author, signature } = proof;
+    const message = ["EpixNet creator proof v2", "Source: " + source, "Scope: " + scope,
+      "Item: " + id, "Revision SHA-256: " + revision, "xID: " + xid, "Signer: " + author].join("\n");
+    check(await cmd("ecdsaVerify", [message, author, signature]) === true, invalidProof);
+  }
+
   async function verifyCreator(cmd, address, file) {
     const proof = file.creator;
     if (proof?.v === 1) return verifyLegacyCreator(cmd, address, file, proof);
-    const label = creatorLabel(proof);
-    const subject = creatorSubject(address, file);
-    check(await cmd("creatorVerify", { subject, proof }) === true, invalidProof);
-    return label;
+    return verifySubject(cmd, creatorSubject(address, file), proof);
   }
 
   async function signCreator(cmd, address, site, file, kind) {
@@ -351,7 +366,7 @@ const LockrIdentity = (() => {
     return proof;
   }
 
-  return { read, post, isName, lookup, directory, creatorScope, verifyCreator, signCreator };
+  return { read, post, isName, lookup, directory, creatorScope, creatorSubject, verifySubject, verifyReceipt, verifyCreator, signCreator };
 })();
 
 if (typeof module !== "undefined") module.exports = LockrIdentity;
