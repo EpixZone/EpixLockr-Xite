@@ -107,13 +107,13 @@ def manager_page(source, address):
 
 
 def stage_files(xite, sources, manifests):
-    """Stage the live manifests and copy the personal clone template unchanged."""
+    """Rewrite the home link only for a new manager. Copy signed pages unchanged."""
     for name, src in sources.items():
         dest = xite / name
         dest.parent.mkdir(parents=True, exist_ok=True)
         if name in manifests:
             dest.write_text(json.dumps(manifests[name], indent=1) + "\n", encoding="utf-8")
-        elif name == "index.html":
+        elif name == "index.html" and manifests.get(MANIFEST, {}).get("lockr_manager") is True:
             dest.write_text(manager_page(src, xite.name), encoding="utf-8")
         else:
             shutil.copyfile(src, dest)
