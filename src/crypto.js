@@ -2,6 +2,7 @@
 // recipients open their boxes through EpixNet, which retains the private key.
 import { ml_kem768_x25519 as xwing } from "@noble/post-quantum/hybrid.js";
 import { xchacha20poly1305 as aead } from "@noble/ciphers/chacha.js";
+import { blake3 as hashBlake3 } from "@noble/hashes/blake3.js";
 import { hkdf } from "@noble/hashes/hkdf.js";
 import { scryptAsync } from "@noble/hashes/scrypt.js";
 import { sha256, sha512 as hash512 } from "@noble/hashes/sha2.js";
@@ -73,6 +74,11 @@ export function digest(text) {
 // EpixNet's manifest format uses the first 32 bytes of SHA-512.
 export function sha512(bytes) {
   return bytesToHex(hash512(bytes).subarray(0, 32));
+}
+
+// EpixNet optional pages carry the BLAKE3 object ID alongside SHA-512.
+export function blake3(bytes) {
+  return bytesToHex(hashBlake3(bytes));
 }
 
 // The same file must be addressable after a restart. A keyed locator keeps

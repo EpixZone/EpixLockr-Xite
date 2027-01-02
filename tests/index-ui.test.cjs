@@ -594,3 +594,35 @@ test("a peer policy update closes a stale vote and restores voting after re-enab
   await notify(content.lockr_directory, null, on);
   assert.match(text("body"), /Community voting is on/);
 });
+
+test("Explore fetches further signed windows on demand and counts only visible rows", async t => {
+  const { index, catalog, text, click, find, browse } = await publicPage(t);
+  const rows = Array.from({length: 321}, (_, i) => ({
+    ...unfiled, id: (i + 1).toString(16).padStart(32, "0"), name: "Entry " + i, folder: folder.id
+  }));
+  catalog.folders = [folder];
+  catalog.count = id => id ? rows.length : 0;
+  catalog.files = async (id, start, length) => {
+    if (!id) return [];
+    catalog.reads.push([start, length]);
+    return rows.slice(start, start + length);
+  };
+  index.counts.set(IndexPolicy.fileKey(hybrid, rows[0].id), removed);
+  await browse();
+  await click("Photos");
+  assert.deepEqual(catalog.reads, [[0, 160]]);
+  assert.match(text("body"), /1 to 40 of 159 loaded items/);
+  assert.doesNotMatch(text("body"), /Entry 0|Entry 160/);
+  for (let i = 0; i < 3; i++) await click("Next");
+  assert.deepEqual(catalog.reads, [[0, 160]]);
+  await click("Next");
+  assert.match(text("body"), /Entry 160/);
+  assert.deepEqual(catalog.reads, [[0, 160], [160, 160]]);
+  const [search] = find("body", "input");
+  search.value = "Entry 320";
+  search.oninput();
+  assert.match(text("body"), /No matching public listings on the loaded pages/);
+  await click("Search more");
+  assert.match(text("body"), /Entry 320/);
+  assert.deepEqual(catalog.reads.at(-1), [320, 160]);
+});

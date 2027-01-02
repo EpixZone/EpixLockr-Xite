@@ -8,8 +8,8 @@ use epix_xite::{Xite, XiteStorage};
 use serde_json::{json, Value};
 use std::{env, fs, time::Instant};
 
-const FOLDERS: usize = 25;
-const FILES: usize = 4_000;
+const FOLDERS: usize = 1;
+const FILES: usize = 100_001;
 const OPTIONAL: &str = "^[^/]+$";
 const MANIFEST_LIMIT: usize = 8 << 20;
 
@@ -95,10 +95,16 @@ async fn populate(
     sign_root(state, address, key, &pinned).await;
 }
 
-async fn verify_folder(state: &AppState, address: &str, folder: usize, child: &Value) {
+async fn verify_folder(
+    state: &AppState,
+    address: &str,
+    folder: usize,
+    child: &Value,
+    entries: epix_xite::optional_tree::Rows,
+) {
     assert_eq!(child["files"], json!({}));
     assert_eq!(child["optional"], OPTIONAL);
-    let entries = child["files_optional"].as_object().unwrap();
+    assert_eq!(child["file_tree"], 1);
     assert_eq!(entries.len(), FILES);
     for item in 0..FILES {
         let (name, body) = fixture(folder, item);
@@ -165,9 +171,18 @@ async fn main() {
         let verified = xite
             .verify_child_content(&path, &bytes, &Default::default())
             .unwrap();
-        assert_eq!(verified.len(), FILES);
+        assert!(verified.len() <= 16);
         let child: Value = serde_json::from_slice(&bytes).unwrap();
-        verify_folder(&state, &address, folder, &child).await;
+        let entries = epix_xite::file_tree::list(grant, &child, |name, info| {
+            let path = format!("{}/{name}", directory(folder));
+            let raw = storage
+                .read_bounded(&path, info.size)
+                .map_err(|e| e.to_string())?;
+            total += raw.len();
+            Ok(raw)
+        })
+        .unwrap();
+        verify_folder(&state, &address, folder, &child, entries).await;
     }
     assert!(total > MANIFEST_LIMIT);
     println!("Verified {} files in {FOLDERS} folders. Root {root_bytes} bytes, largest child {largest} bytes, all children {total} bytes. Elapsed {:.2?}", FOLDERS * FILES, start.elapsed());

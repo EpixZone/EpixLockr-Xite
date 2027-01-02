@@ -178,11 +178,18 @@ test("a batch resolves 4096 rules without scanning the policy for each file", ()
   for (const [i, change] of changes.entries()) {
     assert.deepEqual(change, { id: hex(10 + i * 2), added: [eva], removed: [alice], pathChanged: false });
   }
-  files.push(rule(hex(5000), null));
+});
+
+test("one folder can inherit grants across more than 100,000 rules", () => {
+  const policy = sample();
+  policy.files = Array.from({ length: 100001 }, (_, i) => rule(hex(10 + i), leaf));
+  policy.files.at(-1).people.push(dan);
   assert.equal(Access.validate(policy, owner), policy);
-  for (let i = 0; i < 2048; i++) files.push(rule(hex(5001 + i), null));
-  assert.throws(() => Access.validate(policy, owner), /4,096/);
-  assert.throws(() => Access.resolve(policy), /4,096/);
+  const view = Access.resolve(policy);
+  assert.deepEqual(view.people(policy.files[4096]), [alice, bob, carol]);
+  assert.deepEqual(view.people(policy.files.at(-1)), [alice, bob, carol, dan]);
+  policy.files.at(-1).id = policy.files[0].id;
+  assert.throws(() => Access.validate(policy, owner), /duplicate/);
 });
 
 test("pinning prunes obsolete contacts, preserves offline keys and rejects substitution", () => {

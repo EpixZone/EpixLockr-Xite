@@ -3,6 +3,7 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const { createHash } = require("node:crypto");
+const cipher = require("../vendor/crypto.js");
 const { Store, page, tokenFor } = require("../folder-store.js");
 const template = require("../data-default/catalog.json");
 
@@ -13,6 +14,7 @@ const fileCount = 100_000;
 // Match the size and truncated SHA-512 declarations in a signed manifest.
 function declaration(text) {
   return {
+    b3: cipher.blake3(Buffer.from(text)),
     size: Buffer.byteLength(text),
     sha512: createHash("sha512").update(text).digest("hex").slice(0, 64)
   };
@@ -39,7 +41,7 @@ function client(directory, docs, declarations) {
   async function command(cmd, { inner_path: path, max_bytes, required }) {
     calls.push([cmd, path]);
     assert.ok(docs.has(path), "A listing should never request a file payload");
-    assert.equal(max_bytes, declarations[path].size);
+    assert.equal(max_bytes, Buffer.byteLength(docs.get(path)));
     if (cmd === "fileNeed") return "ok";
     assert.equal(cmd, "fileGet");
     assert.equal(required, false);
@@ -48,40 +50,32 @@ function client(directory, docs, declarations) {
   return { store: new Store(command, directory, declarations), calls };
 }
 
-test("100,000 named public files reopen locally and a visitor needs only two indexes for the last file", async () => {
+test("100,000 named files reopen and a direct link reads only two branches", async () => {
   const { directory, docs, last } = catalogPages();
   assert.deepEqual(directory.files, []);
   assert.equal(directory.pages.length, 25);
+  assert.equal(directory.total, fileCount);
   assert.ok(Buffer.byteLength(JSON.stringify(directory)) < limit);
   const declarations = {};
   for (const [path, raw] of docs) {
-    declarations[path] = declaration(raw);
-    assert.ok(declarations[path].size <= limit, path);
+    assert.ok(Buffer.byteLength(raw) <= 512 * 1024, path);
+    if (/^pages\/lockr-[0-9a-f]\.json$/.test(path)) declarations[path] = declaration(raw);
   }
-  assert.equal([...docs.keys()].filter(path => path.startsWith("data/lookup/")).length, 256);
-  assert.equal(docs.size, 25 + 256);
-
+  assert.equal(Object.keys(declarations).length, 16);
+  const visitor = client(directory, docs, declarations);
+  assert.deepEqual(visitor.calls, []);
+  assert.deepEqual(await visitor.store.find(last.id), [last]);
+  assert.ok(visitor.calls.length < 40);
   const owner = client(directory, docs, declarations);
   const catalog = await owner.store.openOwner();
   assert.equal(catalog.files.length, fileCount);
-  assert.deepEqual(catalog.files.at(-1), last);
-  assert.equal(owner.calls.length, docs.size);
+  assert.deepEqual(catalog.files.find(entry => entry.id === last.id), last);
   assert.ok(owner.calls.every(([cmd]) => cmd === "fileGet"));
   assert.deepEqual(new Set(owner.calls.map(([, path]) => path)), new Set(docs.keys()));
-
-  const visitor = client(directory, docs, declarations);
-  assert.deepEqual(visitor.calls, []);
-  const token = await visitor.store.locate(last.id);
-  assert.equal(token, tokenFor(last.folder, "public"));
-  const entries = await visitor.store.load(token);
-  assert.equal(entries.length, folderSize);
-  assert.deepEqual(entries.at(-1), last);
-  const lookup = "data/lookup/" + last.id.slice(0, 2) + ".json";
-  assert.deepEqual(visitor.calls, [
-    ["fileNeed", lookup], ["fileGet", lookup], ["fileNeed", page(token)], ["fileGet", page(token)]
-  ]);
-  assert.equal(await visitor.store.locate(last.id), token);
-  assert.equal(visitor.calls.length, 4, "A loaded folder answers repeat lookups locally");
+  await owner.store.checkDrafts(declarations);
+  const leaf = visitor.calls.at(-1)[1];
+  docs.set(leaf, "{}");
+  await assert.rejects(client(directory, docs, declarations).store.find(last.id));
 });
 
 test("cached folder tokens still distinguish encrypted pages and validate later rows", async () => {

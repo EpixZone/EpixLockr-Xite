@@ -242,11 +242,12 @@ still have the old key, file and metadata.
 
 ## Private folder and group policy
 
-The optional `data/permissions/owner.json` uses version 1 for small policies.
-Its `access` field holds a single encrypted box. Each box contains at most
-512 KiB of UTF-8 JSON before encryption. Indexed Lockrs use version 2 for
-larger policies or more than 4,096 file rules. Only the owner loads these
-documents, from local storage. Readers receive file and folder grants separately.
+Only the owner loads the private policy, from local storage. Readers receive
+file and folder grants separately. In indexed Lockrs, the optional
+`data/permissions/owner.json` uses version 1 for up to 2,048 file rules
+when the whole policy fits in one encrypted `access` box. Each box accepts
+at most 512 KiB of UTF-8 JSON before encryption. Larger policies use pages.
+The number of pages grows with the rules, including those in a single folder.
 
 Files imported from a local inbox have an optional `source` in the
 encrypted owner rule. It contains the original `name`, an opaque local
@@ -276,21 +277,42 @@ An unconfirmed publication leaves the plaintext outside the Xite. A
 peer confirms the manifest, while the payload remains optional. Removal
 is a normal filesystem deletion and does not guarantee secure erasure.
 
-Version 2 holds a page count and encrypted header. The header authenticates
-the ordered list of SHA-256 hashes of the pages’ base64 ciphertext strings.
-The header scope is the JSON serialization of `["owner-policy-index",scope]`.
-Each page uses `["owner-policy-page",scope,i]` with its zero-based position.
-The owner checks the signed declaration, count, hashes, authenticated boxes,
-assembled rules and key pins. A missing or mismatched page stops the edit.
+Versions 2 and 3 hold a leaf count and encrypted header. Each leaf uses the
+JSON scope `["owner-policy-page",scope,i]` with its zero-based position.
+For up to 128 leaves, version 2 authenticates the ordered list of SHA-256
+hashes of their base64 ciphertext strings directly in the header. Its scope
+is `["owner-policy-index",scope]`. Existing version 2 headers with more
+hashes remain readable.
+
+Version 3 groups the same hashes into encrypted branches of up to 128
+entries. Each higher level authenticates the preceding level's ciphertexts
+in the same way. The header covers the final list of at most 128 hashes
+and binds the leaf count through `["owner-policy-root",scope,count]`.
+Branches use `["owner-policy-branch",scope,level,i]`, with level zero
+immediately above the leaves and positions starting at zero at each level.
+The owner checks the signed declarations, tree shape, hashes, authenticated
+boxes, assembled rules and key pins. A missing or mismatched page stops
+the edit.
 
 The first section contains the policy excluding file rules. Following
 sections contain arrays of up to 2,048 rules. A page encrypts a `text`
 fragment of at most 131,072 UTF-16 code units and a boolean `end` marking
-the final fragment of its section. Up to 512 pages occupy reserved optional
-folder index paths. Their tokens are the first 32 hex characters of SHA-256
-of `lockr-owner-index-v2/` followed by the decimal page number. They are
-absent from the visitor folder list and file lookup tables. The page count,
-sizes and which pages change are visible. Unchanged ciphertext is reused.
+the final fragment of its section. The logical folder index tokens use
+the first 32 hex characters of SHA-256 of `lockr-owner-index-v2/` followed
+by the decimal leaf number. Branches use `lockr-owner-branch-v3/<depth>/<i>`
+instead, where depth is one plus the branch level. These tokens are absent
+from the visitor folder list and file lookup tables. Page counts, sizes
+and which pages change are visible. Unchanged ciphertext is reused.
+
+When a catalog needs more than 1,024 index documents, Lockr sets `tree: 1`
+in the directory. Permission files stay in `data/permissions/`. Other index
+documents use EpixNet's `optional_tree` under `pages/lockr-<prefix>.json`.
+The prefix grows one hex digit per level along the SHA-256 of the logical
+path. Each leaf contains a single text fragment. For additional fragments,
+append `#1`, `#2` and so on to the logical path before hashing. EpixNet
+signs up to 16 first-level descriptors, each linking to nested descriptors
+through BLAKE3, truncated SHA-512 and byte size. Every physical page fits
+in 512 KiB. Loading one document only requires its own branches and leaves.
 
 When a rotation retires over 512 entries, `cleanupPages` records the count
 of temporary signed optional indexes with 512 rows each except the last.

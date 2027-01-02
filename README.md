@@ -188,15 +188,21 @@ copies can retain earlier results.
    local EpixNet node with `fileImport` support.
 2. Add, replace or remove individual files in that directory. Create
    subfolders in Lockr. Use **Upload** for public formats that Lockr
-   stores under opaque names. Each folder holds up to 4,096 files.
-3. Return to **Folders** or the open folder. **Open folder** takes you to
-   pending changes. Choose **Review changes**, check the names and select
-   **Sign & Publish**. To check even files with preserved timestamps and
-   sizes, choose **Explorer folder** and **Check now**.
+   stores under opaque names. Large folders are listed in pages.
+3. Return to **Folders** or the open folder. Lockr automatically shows the
+   folder path and changed filenames. Check the list and select **Sign & Publish**.
+   **Cancel** keeps the changes pending. The same list stays dismissed in
+   this Lockr until another change or a page reload. To reopen it yourself,
+   choose **Review changes** in the folder. To check files with preserved
+   timestamps and sizes, choose **Explorer folder** and **Check now**.
 4. Confirm public removals separately. An absent optional file might only have
    been evicted from this device. A missing directory or a partial preview
    does not remove anything. A rename in the file manager appears as a
    removal and an addition. Use Lockr to move files and preserve links.
+
+When you refresh the main Xite while managing a Lockr, the tab reopens
+that Lockr if you still own it. The overview checks one folder at a time.
+Encrypted folders need to be unlocked before their filenames can appear.
 
 **Public folders** use the real `data/public/<folder>` directory under
 your Lockr. Only put files intended for public access here. Lockr hashes
@@ -219,8 +225,8 @@ When delivery is queued, EpixNet retries automatically, even across
 restarts. Leave Lockr open and unlocked to remove the reviewed inbox
 copy as soon as a peer confirms. If you close the tab or lock the
 session, publishing continues and the original stays in the inbox.
-Open **Review changes** and select **Sign & Publish** to check the
-stored file again. A **Retry** row reuses the existing encrypted
+Select **Sign & Publish** when prompted to check the stored file again.
+A **Retry** row reuses the existing encrypted
 object. If you replaced the original, review the new version instead.
 Cleanup never removes a changed file. Once an inbox copy is
 consumed, an empty inbox is normal. Remove the published file in Lockr.
@@ -643,10 +649,10 @@ skip that file. A coach who received a separate direct grant keeps that
 access after leaving the group.
 
 There is no fixed number of readers per group or file. Each additional
-signer adds about 1.6 KB per file to the signed folder index. Each folder
-index and each set of group or folder notices must fit in 8 MiB. One
-Lockr can hold up to 4,096 distinct folder and signer pairs. For a large
-audience, split a full folder into smaller folders before sharing.
+signer adds about 1.6 KB per file to the signed listing. Large listings
+split automatically. Each individual entry and each set of group or
+folder notices must fit in 8 MiB. The separate budget of 4,096 distinct
+folder and signer pairs still applies to folder notices.
 
 When a reader joins, the xite wraps the file key for the expanded list.
 When a reader loses their last grant, the xite re-encrypts affected files
@@ -772,11 +778,14 @@ again. Changing a backup label alone will not migrate it.
 1. Back up the Lockr, private node profile and encrypted file key.
 2. Copy the new `index.html`, `favicon.svg`, `style.css`, `app.js`,
    `access.js`, `identity.js`, `attachment-picker.js`, `recipient-picker.js`, `folder-shares.js`,
-   `folder-store.js`, `public-folders.js`, `object-store.js`, `collection.js`, `library.js`,
-   `bulk.js`, `bulk-zip.js`, `upload-queue.js`, `playback.js`,
+   `catalog-tree.js`, `folder-store.js`, `public-folders.js`, `object-store.js`, `collection.js`, `library.js`,
+   `bulk.js`, `bulk-zip.js`, `upload-queue.js`, `playback.js`, `sales.js`,
+   `thumbnails.js`, `thumbnail-store.js`,
    `spaces.js`, `index-policy.js`, `public-catalog.js`, `frame.js`, `preview.js`,
    `preview-worker.js`, `pdf-viewer.js` and `vendor/` to the personal Xite.
 3. Edit its **own** root `content.json` to set `"merged_type": "EpixLockr"`.
+   Set `optional_tree` to `1` and include the `pages/lockr-` pattern from
+   the current template in the existing optional file rules.
    Keep its address, signing policy, include rules, `data/`, defaults
    and keys intact. Leave `lockr_manager` unset. Do not copy the manager's
    `content.json` or `content.json-default` onto the personal Xite.
@@ -823,10 +832,20 @@ Lockr does not migrate them. The small `version.bin` marker gives empty
 clones a fresh optional file list.
 
 New Lockrs start with a small signed `data/catalog.json` directory.
-Visitors see the folder tree before downloading file listings. Opening
-a folder requests its optional `data/folders/<token>.json` index. A
-direct file link first requests one `data/lookup/<prefix>.json` to
-locate its folder. These indexes are verified against the signed root.
+Visitors see the folder tree before downloading file listings. Small
+catalogs use optional `data/folders/<token>.json` and `data/lookup/` files.
+Large folders use blocks of up to 160 listings, counted from the oldest
+end so new uploads leave older blocks intact. The browser shows 40 rows
+at a time. An owner can jump to a page in All files. Direct links use a
+file ID index to find the correct block even after a move.
+
+Above 1,024 metadata documents, Lockr stores these indexes in a recursive
+tree under `pages/lockr-<hex>.json`. The signed root has at most 16
+descriptors for this tree. Each descendant has a verified digest and
+size and stays within 512 KiB. On updated EpixNet nodes, large physical
+directories also split their signed declarations under `pages/files-`.
+The payload files keep their normal names and paths.
+
 Opening a layout 3 or 4 file requests its parent’s signed page. Each range
 request pins the file digest and asks EDX for the missing verification
 groups. Peers advertise which groups they hold. A remote claim can guide
@@ -837,24 +856,25 @@ shares verified data from the object store during streaming. Other systems
 install the named file on completion. Owners read their indexes from local
 storage when managing a Lockr.
 
-Each folder holds up to 4,096 direct files. Subfolders have their own
-limit. The owner’s private access rules span up to 512 authenticated
-pages. Each page stays within 512 KiB before encryption. Opening a
-Lockr as a visitor does not fetch those pages. Each folder index and
-the directory must fit in 8 MiB. Multiple reader keys per file can fill an index
-before the file count limit. Split files into smaller folders when an
-index fills up. The catalog limit is 100,000 files. The native scale test
-uses 25 folders of 4,000 public files. Legacy numbered chunks still
-consume root manifest space and can reach their limits sooner.
+There is no fixed file count per folder or per indexed Lockr. Opening
+a large folder or direct link reads only the relevant blocks. The owner
+still needs a complete local snapshot to sign an edit, check links or
+change grants. Full searches and edits take more time and memory. The
+folder directory, individual entries and each signed manifest must fit
+in 8 MiB. Legacy numbered chunks still consume root manifest space.
+
+Run `node --max-old-space-size=3072 tests/catalog-scale.cjs` for a
+million-record catalog with ten 100,000-file folders. This tests
+metadata and cold reads without creating a million payloads.
 
 Run the native checks against a local EpixNet checkout with cached Cargo
-dependencies. The first command creates 100,000 files. The second tests
+dependencies. The first command creates 100,001 files in one folder. The second tests
 both upload modes across a node restart, verifies the signed page and
 seeks near the end of each file. Omit `LOCKR_LARGE_TEST=1` for smaller
 samples. The third checks batch uploads, playback options, pinning and
 ZIP downloads using Playwright and Chromium. Set `EPIX_BROWSER_TEST_TOOLS`
 to the directory containing the Playwright package if installed elsewhere.
-The fourth creates 100,000 owner-encrypted files in 50 folders, signs their
+The fourth creates 100,000 owner-encrypted files in one folder, signs their
 indexes, reopens the full policy after a node restart and reads sample files.
 All four use a temporary profile and require a scratch directory.
 

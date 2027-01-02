@@ -1713,7 +1713,11 @@ function explorer(node, encrypted = false) {
         rows.push({ name: path.slice(prefix.length), size: data.length, revision: declaration(data).sha512,
           modified: 2, partial: state.partial });
       }
-      return { ...state, files: rows, manifest_modified: 1 };
+      const visible = state.exists ? rows : [];
+      const offset = params.cursor ? Number.parseInt(params.cursor, 16) : 0;
+      const end = offset + params.page_size;
+      const next = end < visible.length ? end.toString(16).padStart(64, "0") : null;
+      return { ...state, files: visible.slice(offset, end), manifest_modified: 1, total: visible.length, offset, next };
     }
     const data = originals.get(prefix + params.name);
     assert.equal(revision, declaration(data).sha512);
@@ -1948,6 +1952,16 @@ async function queuedInbox() {
     receipt = { ...receipt, queued: false, published: true, peers: 1 };
   } };
 }
+
+test("a pending inbox receipt stays quiet until new files need approval", async () => {
+  const { source } = await queuedInbox();
+  const watch = source.open();
+  assert.deepEqual((await watch.preview(true)).changes, []);
+  source.put("second.txt", "more private content");
+  const preview = await watch.preview(true);
+  assert.deepEqual(preview.changes.map(item => item.kind).sort(), ["New", "Retry"]);
+  assert.deepEqual((await preview.prepare()).changes, preview.changes);
+});
 
 test("a delayed receipt finishes cleanup in the same unlocked session without another publish", async () => {
   const { library, source, calls, confirm } = await queuedInbox();

@@ -102,6 +102,8 @@ function connectLockr(onOpen, onClose, frame = window, onIdentity = () => {}, on
       });
     });
   }
+  // The wrapper updates this tab's history without sending a response.
+  cmd.replaceState = state => send({ cmd: "wrapperReplaceState", params: [state, "", null] });
   if (!nonce || parent === frame || !origins.length) {
     onClose("Open this xite through your EpixNet node.");
     return;

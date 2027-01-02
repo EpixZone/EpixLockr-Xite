@@ -9,6 +9,7 @@ const PublicCatalog = (() => {
   const media = (typeof Files !== "undefined" ? Files : require("./library.js")).media;
   const directory = "data/catalog.json";
   const limit = 8 * 1024 * 1024;
+  const unknownFolder = "Unknown public folder.";
   const encoder = new TextEncoder();
   const id = value => typeof value === "string" && /^[0-9a-f]{32}$/.test(value);
   const record = value => value && typeof value === "object" && !Array.isArray(value);
@@ -64,7 +65,7 @@ const PublicCatalog = (() => {
     const bytes = encoder.encode(raw);
     check(bytes.length === info.size && cipher.sha512(bytes) === info.sha512, "The public directory changed. Reopen it.");
     const data = parse(raw);
-    check(data?.version === 1 && Array.isArray(data.files) && data.files.length <= 100000);
+    check(data?.version === 1 && Array.isArray(data.files));
     check(!Object.hasOwn(data, "indexed") || typeof data.indexed === "boolean");
     return data;
   }
@@ -110,14 +111,59 @@ const PublicCatalog = (() => {
     return {
       hasUnfiled: rows.some(row => row.folder === null),
       async files(folder = null) {
-        check(folder === null || folders.has(folder), "Unknown public folder.");
+        check(folder === null || folders.has(folder), unknownFolder);
         return rows.filter(row => row.folder === folder).map(row => ({ ...row }));
       }
     };
   }
 
+  // Only physical folder blocks or the sixteen signed tree roots can
+  // supply a public listing. Never pass a direct logical path to tree.read.
+  function folderDeclarations(root, recursive) {
+    const declarations = Object.create(null);
+    if (recursive) check(root.optional_tree === 1 && !Object.keys(root.files).some(path => storage.indexFile.test(path)));
+    for (const [path, info] of Object.entries(root.files_optional || {})) {
+      if (!storage.indexFile.test(path) || path.startsWith("data/permissions/")) continue;
+      check(!Object.hasOwn(root.files, path));
+      if (recursive) {
+        check(/^pages\/lockr-[0-9a-f]\.json$/.test(path) && typeof info?.b3 === "string" &&
+          /^[0-9a-f]{64}$/.test(info.b3));
+        declarations[path] = { ...declaration(info), b3: info.b3 };
+      } else if (path.startsWith("data/folders/")) declarations[path] = declaration(info);
+    }
+    return declarations;
+  }
+
+  function paged(data, folders, root, read, local) {
+    const store = new storage.Store(read, data, folderDeclarations(root, data.tree === 1));
+    const token = folder => {
+      check(folder === null || folders.has(folder), unknownFolder);
+      return storage.tokenFor(folder, "public");
+    };
+    const positions = new Map();
+    return {
+      hasUnfiled: store.unfiled,
+      count: data.windows ? (folder = null) => data.windows[token(folder)]?.count || 0 : undefined,
+      async files(folder = null, start = 0, length = 160) {
+        const key = token(folder);
+        if (!store.pages.has(key)) return [];
+        const rows = data.windows ? await store.window(key, start, length, local) : await store.readBlock(key, 0, local);
+        const visible = publicRows(rows, folders, folder);
+        // Re-reading a window is valid. A second position for an ID is not.
+        for (const [index, row] of rows.entries()) {
+          const position = key + "/" + (start + index);
+          check(!positions.has(row.id) || positions.get(row.id) === position);
+          positions.set(row.id, position);
+        }
+        return visible;
+      }
+    };
+  }
+
   function indexed(data, folders, root, read, local) {
-    check(!data.files.length && !data.access && !data.memberships && Array.isArray(data.pages) && data.pages.length <= 100000);
+    check(!data.files.length && !data.access && !data.memberships && Array.isArray(data.pages));
+    if (Object.hasOwn(data, "windows")) check(record(data.windows));
+    if (data.windows || Object.hasOwn(data, "tree")) return paged(data, folders, root, read, local);
     const declarations = Object.create(null);
     for (const token of data.pages) {
       check(id(token));
@@ -128,7 +174,7 @@ const PublicCatalog = (() => {
     return {
       hasUnfiled: Object.hasOwn(declarations, storage.page(storage.tokenFor(null, "public"))),
       async files(folder = null) {
-        check(folder === null || folders.has(folder), "Unknown public folder.");
+        check(folder === null || folders.has(folder), unknownFolder);
         // A caller can select a public folder ID, never a signed page token.
         const path = storage.page(storage.tokenFor(folder, "public"));
         if (!Object.hasOwn(declarations, path)) return [];
@@ -147,7 +193,7 @@ const PublicCatalog = (() => {
     const read = (command, options) => call(command, { ...options, inner_path: "cors-" + address + "/" + options.inner_path });
     const data = await readDirectory(read, declaration(root.files[directory]), !requestGrant);
     const folders = Object.hasOwn(data, "folders") ? data.folders : [];
-    check(Array.isArray(folders) && folders.length <= 100000);
+    check(Array.isArray(folders));
     tree.index({ folders, files: [] });
     const ids = new Set();
     for (const folder of folders) {

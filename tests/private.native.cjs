@@ -11,7 +11,7 @@ const objects = require("../object-store.js");
 const cipher = require("../vendor/crypto.js");
 
 const count = 100000;
-const perFolder = 2000;
+const perFolder = count;
 const bucket = i => (i % 32).toString(16).padStart(2, "0");
 const payload = i => Buffer.from("Private document " + i + "\n");
 
@@ -55,7 +55,7 @@ async function populate(library) {
     if (files.length % 10000 === 0) console.log("Encrypted", files.length, "files");
   }
   const access = library.sealPolicy(acl.validate(policy, library.activeAuthor));
-  assert.equal(access.v, 2);
+  assert.ok([2, 3].includes(access.v));
   const catalog = { ...library.catalog, files, access };
   await library.writeCatalog(catalog);
   await library.sign(catalog, false, samples);
@@ -72,9 +72,11 @@ async function run() {
     node = await start(address);
     const { library } = node;
     assert.deepEqual(library.policy(), policy);
-    assert.equal(library.catalog.files.length, count);
+    assert.ok(library.partial);
+    assert.equal(library.catalog.files.length, 0);
     for (const i of [0, Math.floor(count / 2), count - 1]) {
-      const entry = library.catalog.files[i];
+      const entry = await library.findFile(policy.files[i].id);
+      await library.prepareKeys([entry]);
       assert.equal(library.details(entry).name, i + ".txt");
       assert.equal(await (await library.download(entry, () => {})).text(), payload(i).toString());
     }
