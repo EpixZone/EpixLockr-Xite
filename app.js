@@ -1306,8 +1306,9 @@
       const start = page * pageSize;
       rows.replaceChildren();
       for (const item of changes.slice(start, start + pageSize)) {
+        const file = item.row || item.entry;
         rows.append(group("row", node("small", item.kind), node("strong", item.name, "grow"),
-          node("small", size((item.row || item.entry).size))));
+          node("small", file ? size(file.size) : "")));
       }
       rows.scrollTop = 0;
       if (changes.length > pageSize) controls.replaceChildren(pager(page, pageSize, changes.length, draw, fileCount(changes.length), true));
@@ -1316,16 +1317,37 @@
     return group("explorer-review", rows, controls);
   }
 
-  function reviewExplorer(plan) {
+  const explorerReviews = new WeakMap();
+
+  function reviewExplorer(plan, automatic = false) {
     if (!plan) throw new Error("The local folder is unavailable.");
     const { folder, changes } = plan;
-    if (!changes.length) return "No local changes found.";
+    folder.active();
+    if (folder.lockr !== library) throw new Error("Open the folder again.");
+    const seen = explorerReviews.get(library) || new Map();
+    const key = JSON.stringify([library.signer, folder.folder, folder.path]);
+    if (!changes.length) {
+      seen.delete(key);
+      return "No local changes found.";
+    }
+    const revision = plan.revision ?? UploadQueue.FolderImport.fingerprint(changes);
+    if (automatic && seen.get(key) === revision) return;
+    showExplorerReview(plan);
+    seen.set(key, revision);
+    explorerReviews.set(library, seen);
+  }
+
+  function showExplorerReview(plan) {
+    const { folder, changes } = plan;
     const missing = changes.filter(item => !item.row).length;
     const title = folder.encrypted ? "Encrypt, sign and publish" : "Sign and publish public files";
-    const details = [node("strong", fileCount(changes.length) + " to review"), explorerChanges(changes)];
-    if (folder.encrypted) {
-      const policy = library.policy();
-      const readers = Access.resolve(policy).people(policy.folders.find(f => f.id === folder.folder));
+    const policy = folder.encrypted ? library.policy() : null;
+    const index = policy ? Access.resolve(policy) : library.publicFolders();
+    const trail = index.path(folder.folder).map(item => item.name).join(" / ");
+    const details = [node("p", lockrName(library) + " / " + trail, "explorer-path"),
+      node("strong", fileCount(changes.length) + " to review"), explorerChanges(changes)];
+    if (policy) {
+      const readers = index.people(policy.folders.find(f => f.id === folder.folder));
       details.push(node("p", "New files inherit folder access. " + grantSummary(readers) +
         ". Replacements keep their individual permissions."),
         node("p", "Lockr checks that it can decrypt these files and waits for a peer to confirm publication. Only then does it delete the plaintext originals from this inbox. If a check fails, review the files here to retry."));
@@ -1339,7 +1361,9 @@
       approve.disabled = true;
       confirm.disabled = true;
       try {
-        const message = await lockr.importFolder(plan, transferMeter(), confirm.checked);
+        const report = transferMeter();
+        const reviewed = plan.prepare ? await plan.prepare() : plan;
+        const message = await lockr.importFolder(reviewed, report, confirm.checked);
         watchPublication(lockr);
         return message;
       } finally {
@@ -1377,6 +1401,17 @@
     catch { return false; }
   }
 
+  function canPromptExplorer(area, lockr) {
+    return area.isConnected && library === lockr && !busy && !panel.open && !document.hidden;
+  }
+
+  async function scanExplorer(area, folder, overview, update) {
+    const plan = await folder.preview(overview);
+    if (!canPromptExplorer(area, folder.lockr)) return;
+    update(plan?.changes.length || 0);
+    if (plan) reviewExplorer(plan, true);
+  }
+
   function localChangeLabel(count) {
     return countText(count) + " local change" + (count === 1 ? "" : "s");
   }
@@ -1405,16 +1440,16 @@
       folder = new UploadQueue.FolderImport(lockr, id, encrypted, policy);
     } catch { return; }
     strip.append(button("Explorer folder", () => explorerPath(folder), "plain", "folder"), banner);
-    const review = button("Review changes", async () => reviewExplorer(await folder.scan()), "primary");
+    const review = button("Review changes", async () => reviewExplorer(await folder.preview()), "primary");
     let last;
     async function scan() {
       if (!strip.isConnected || library !== lockr) return;
-      if (!busy && !panel.open && !document.hidden) {
+      if (canPromptExplorer(strip, lockr)) {
         try {
-          const count = await folder.poll();
-          if (!strip.isConnected || library !== lockr) return;
-          const pending = lockr.waitingInbox === folder.path;
-          last = updateExplorerBanner(banner, review, count, pending, last);
+          await scanExplorer(strip, folder, false, count => {
+            const pending = lockr.waitingInbox === folder.path;
+            last = updateExplorerBanner(banner, review, count, pending, last);
+          });
         } catch (error) {
           last = null;
           banner.replaceChildren(node("small", error.message));
@@ -1455,13 +1490,12 @@
     let i = 0;
     async function scan() {
       if (!area.isConnected || library !== lockr) return;
-      if (!busy && !panel.open && !document.hidden) {
+      if (canPromptExplorer(area, lockr)) {
         const current = folders[i];
         i = (i + 1) % folders.length;
         // A failed scan cannot establish that a file went missing.
-        const count = await current.watch.poll(true).catch(() => 0);
-        if (!area.isConnected || library !== lockr) return;
-        updateOverviewNotice(area, notices, current, count);
+        const update = count => updateOverviewNotice(area, notices, current, count);
+        await scanExplorer(area, current.watch, true, update).catch(() => update(0));
       }
       if (area.isConnected) setTimeout(scan, i ? 200 : 4500);
     }
@@ -2674,6 +2708,7 @@
   }
 
   function managerPage(active, title, ...actions) {
+    if (library && !picker) host.replaceState?.(null);
     clearSpace();
     picker?.draw();
     exploring = active === "explore";
@@ -2706,7 +2741,20 @@
     }, field("Epix Lockr link", value), node("small", "Paste the link only. Keep the password separate.")));
   }
 
-  async function myLockrs() {
+  async function restoreManagedLockr(sites) {
+    if (picker || !host.replaceState) return false;
+    const state = await host("wrapperGetState").catch(() => null);
+    if (!state?.managedLockr || !sites.some(site => site.address === state.managedLockr)) return false;
+    try {
+      await openSpace(state.managedLockr);
+      return true;
+    } catch {
+      host.replaceState(null);
+      return false;
+    }
+  }
+
+  async function myLockrs(restore = false) {
     const actions = picker ? [] : [button("Open file link", openFileLink)];
     const body = managerPage("mine", "My Lockrs", ...actions, button("Refresh", myLockrs));
     const sites = await manager.mine();
@@ -2718,6 +2766,7 @@
     if (!sites.length) return empty(body, "Create your first Lockr",
       "Each Lockr has its own address, files and sharing settings. Creating one keeps it out of the public index.",
       "Create Lockr", createLockr);
+    if (restore && await restoreManagedLockr(sites)) return;
     $("actions").append(button("Browse folders", browseFolders, "", "folder"),
       button("Create Lockr", createLockr, "primary", "plus"));
     body.append(node("p", "Only Lockrs you own on this node appear here."));
@@ -2808,6 +2857,7 @@
     cmd = library.cmd;
     $("toolbar").hidden = false;
     render();
+    if (!picker) host.replaceState?.({ managedLockr: address });
   }
 
   function indexChanged(info) {
@@ -3328,7 +3378,7 @@
       accountXid = Files.selectedXid(site);
       if (site.content?.lockr_manager === true) {
         manager = new Spaces.Manager(host, site);
-        await myLockrs();
+        await myLockrs(true);
         return;
       }
       if (picker) throw new Error("Open the attachment picker from the main Epix Lockr Xite.");

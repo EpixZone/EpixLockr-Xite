@@ -73,6 +73,15 @@ test("the first wrapper reply pins its origin for commands and responses", async
   assert.equal(await pending, "ok");
 });
 
+test("remembering the managed Lockr keeps its address out of the URL and needs no reply", () => {
+  const session = wrapper(alias);
+  session.receive(alias, { cmd: "wrapperOpenedWebsocket" });
+  session.cmd.replaceState({ managedLockr: hybrid });
+  const { message } = session.sent.at(-1);
+  assert.equal(message.cmd, "wrapperReplaceState");
+  assert.deepEqual(message.params, [{ managedLockr: hybrid }, "", null]);
+});
+
 test("disconnect rejects outstanding commands without replaying a write", async () => {
   const session = wrapper(alias);
   session.receive(alias, { cmd: "wrapperOpenedWebsocket" });

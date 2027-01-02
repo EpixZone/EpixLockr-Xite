@@ -38,11 +38,17 @@ function fixture() {
   return { library, pins };
 }
 
-function surface(library, bulk = BulkFiles) {
+function surface(library, bulk = BulkFiles, call = async () => ({})) {
   const nodes = new Map();
+  const scans = [];
   function element(tag) {
     return {
       tag, value: "", textContent: "", parentElement: {}, children: [],
+      get isConnected() { return all(get("body")).includes(this); },
+      remove() {
+        const parent = all(get("body")).find(item => item.children.includes(this));
+        if (parent) parent.children.splice(parent.children.indexOf(this), 1);
+      },
       append(...children) { this.children.push(...children); },
       replaceChildren(...children) { this.children = children; },
       setAttribute(key, value) { this[key] = value; },
@@ -58,12 +64,13 @@ function surface(library, bulk = BulkFiles) {
   function all(item) {
     return [item, ...item.children.flatMap(all)];
   }
-  const call = async () => ({});
+  const document = { getElementById: get, createElement: element, createElementNS: (_, name) => element(name), body: element("body") };
   runInNewContext(readFileSync(require.resolve("../app.js"), "utf8"), {
-    document: { getElementById: get, createElement: element, createElementNS: (_, name) => element(name), body: element("body") },
+    document, UploadQueue: require("../upload-queue.js"), Spaces: call.spaces,
     Files: { ...Files, Library: function () { return library; } }, BulkFiles: bulk, Option: class {},
     window: {}, location: {}, URL, URLSearchParams, AbortController,
-    setTimeout() {}, clearTimeout() {}, addEventListener() {}, requireXid: async () => {},
+    setTimeout(fn) { if (fn.name === "scan") scans.push(fn); },
+    clearTimeout() {}, addEventListener() {}, requireXid: async () => {},
     FilePreview: { close() {} }, connectLockr(ready) { ready(call, "https://localhost"); }
   });
   const button = (label, root = "body") => {
@@ -79,8 +86,127 @@ function surface(library, bulk = BulkFiles) {
     input.checked = true;
     input.onchange();
   }
-  return { button, box, check, get };
+  const tick = async () => {
+    await new Promise(resolve => setImmediate(resolve));
+    assert.ok(scans.length, "Missing scan: " + get("notice").textContent + get("hint").textContent);
+    for (const fn of scans.splice(0)) await fn();
+  };
+  const text = id => all(get(id)).map(item => item.textContent).join(" ");
+  return { button, box, check, get, tick, text, document };
 }
+
+function explorer() {
+  const { library } = fixture();
+  const cmd = library.cmd;
+  const files = Array.from({ length: 321 }, (_, i) => ({
+    name: i + ".png", size: i + 1, modified: 1, partial: false, revision: "a".repeat(64)
+  }));
+  files.push({ ...files[0], name: "new.png" });
+  const disk = { files, writes: [], read: async () => {} };
+  library.cmd = async (name, params) => {
+    if (name === "serverInfo") return { file_import: true };
+    if (name !== "fileImport") return cmd(name, params);
+    assert.equal(params.action, "list");
+    await disk.read();
+    return { exists: true, directory_id: "b".repeat(64), manifest_modified: 2, offset: 0,
+      next: null, total: files.length, files: structuredClone(files) };
+  };
+  library.importFolder = async plan => {
+    await plan.verify();
+    disk.writes.push(plan.changes.map(item => item.name));
+  };
+  return { library, disk };
+}
+
+test("the owner sees changes on opening Folders without loading the entire catalog or publishing", async () => {
+  const { library, disk } = explorer();
+  const { get, tick, text, button } = surface(library);
+  await tick();
+  assert.ok(get("panel").open);
+  assert.match(text("panel-body"), /Photos.*New.*new\.png.*Sign & Publish/);
+  assert.equal(library.partial, true);
+  await button("Cancel", "panel-body");
+  await tick();
+  assert.equal(get("panel").open, false);
+  await button("Open folder");
+  await tick();
+  assert.equal(get("panel").open, false);
+  assert.deepEqual(disk.writes, []);
+  await button("Review changes");
+  assert.ok(get("panel").open);
+  get("close").onclick();
+  disk.files.at(-1).revision = "c".repeat(64);
+  await tick();
+  assert.ok(get("panel").open);
+  await button("Sign & Publish", "panel-body");
+  assert.deepEqual(disk.writes, [["new.png"]]);
+});
+
+test("a clean scan clears dismissal and a missing optional file still needs explicit removal", async () => {
+  const { library, disk } = explorer();
+  const { get, tick, text, button } = surface(library);
+  await tick();
+  const incoming = disk.files.pop();
+  await button("Cancel", "panel-body");
+  await tick();
+  disk.files.push(incoming);
+  await tick();
+  assert.ok(get("panel").open);
+  get("close").onclick();
+  disk.files.splice(-2);
+  await tick();
+  assert.match(text("panel-body"), /Missing.*320\.png.*Confirm removal/);
+  const controls = get("panel-body").children;
+  const approve = controls.at(-1).children[0];
+  assert.equal(approve.disabled, true);
+  const confirm = controls.at(-2).children[0].children[0];
+  confirm.checked = true;
+  confirm.onchange();
+  assert.equal(approve.disabled, false);
+  assert.deepEqual(disk.writes, []);
+});
+
+test("an Explorer scan waits for the active dialog and rejects a changed file before signing", async () => {
+  const { library, disk } = explorer();
+  const { get, tick, document, button } = surface(library);
+  disk.read = async () => { get("panel").showModal(); };
+  await tick();
+  assert.equal(get("panel-title").textContent, "");
+  disk.read = async () => {};
+  get("panel").close();
+  document.hidden = true;
+  await tick();
+  assert.equal(get("panel").open, false);
+  document.hidden = false;
+  await tick();
+  assert.ok(get("panel").open);
+  disk.files.at(-1).revision = "c".repeat(64);
+  await button("Sign & Publish", "panel-body");
+  assert.match(get("notice").textContent, /changed during review/);
+  assert.deepEqual(disk.writes, []);
+});
+
+test("refresh only restores a managed Lockr that still belongs to the owner", async () => {
+  const { library } = explorer();
+  const site = { address: hybrid, content: { title: "Personal" } };
+  let state = { managedLockr: hybrid };
+  const call = async command => command === "wrapperGetState" ? state : { content: { lockr_manager: true } };
+  call.replaceState = next => { state = next; };
+  call.spaces = { Manager: class {
+    async mine() { return [site]; }
+    forOwner(address) { assert.equal(address, hybrid); return library.cmd; }
+  } };
+  const { tick, get, button } = surface(library, BulkFiles, call);
+  await tick();
+  assert.ok(get("panel").open);
+  get("close").onclick();
+  await button("My Lockrs", "navigation");
+  assert.equal(state, null);
+  state = { managedLockr: "gone" };
+  const fresh = surface(library, BulkFiles, call);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(fresh.get("title").textContent, "My Lockrs");
+});
 
 test("All files keeps reviewed objects across signed windows and pins both pages without reading payloads", async () => {
   const { library, pins } = fixture();

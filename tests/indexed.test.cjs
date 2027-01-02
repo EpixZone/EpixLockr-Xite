@@ -1953,6 +1953,16 @@ async function queuedInbox() {
   } };
 }
 
+test("a pending inbox receipt stays quiet until new files need approval", async () => {
+  const { source } = await queuedInbox();
+  const watch = source.open();
+  assert.deepEqual((await watch.preview(true)).changes, []);
+  source.put("second.txt", "more private content");
+  const preview = await watch.preview(true);
+  assert.deepEqual(preview.changes.map(item => item.kind).sort(), ["New", "Retry"]);
+  assert.deepEqual((await preview.prepare()).changes, preview.changes);
+});
+
 test("a delayed receipt finishes cleanup in the same unlocked session without another publish", async () => {
   const { library, source, calls, confirm } = await queuedInbox();
   assert.equal(library.waitingInbox, source.open().path);

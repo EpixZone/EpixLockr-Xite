@@ -135,19 +135,20 @@ test("polling checks just the active signed folder and hydrates all files only o
     lockr.catalog = { files };
   };
   const watch = new FolderImport(lockr, folder, false);
-  assert.equal(await watch.poll(true), 0);
+  assert.equal((await watch.preview(true)).changes.length, 0);
   assert.deepEqual(reads, []);
-  assert.equal(await watch.poll(), 0);
+  assert.equal((await watch.preview()).changes.length, 0);
   assert.deepEqual(reads, [0, 160, 320]);
   lockr.cmd = owner([], pages(320)).cmd;
-  assert.equal(await watch.poll(), 1);
+  const preview = await watch.preview();
+  assert.equal(preview.changes.length, 1);
   assert.deepEqual(reads, [0, 160, 320]);
   assert.equal(hydrated, 0);
-  const plan = await watch.scan();
+  const plan = await preview.prepare();
   assert.equal(hydrated, 1);
   assert.deepEqual(plan.changes.map(item => item.name), [files[320].name]);
   await plan.verify();
-  assert.equal(await watch.poll(), 1);
+  assert.equal((await watch.preview()).changes.length, 1);
 });
 
 test("owner changes cannot attach a partial folder review to a different catalog", async () => {

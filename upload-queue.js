@@ -5,8 +5,10 @@
 const UploadQueue = (() => {
   const storage = typeof FolderStore !== "undefined" ? FolderStore : require("./folder-store.js");
   const objects = typeof ObjectStore !== "undefined" ? ObjectStore : require("./object-store.js");
+  const cipher = typeof FileCrypto !== "undefined" ? FileCrypto : require("./vendor/crypto.js");
   const key = name => name.normalize("NFC").toLowerCase();
   const changed = "The Lockr, folder or xID changed. Choose the files again.";
+  const reviewChanged = "Files changed during review. Check the folder again.";
 
   function publicNames(catalog, folder) {
     const names = new Set();
@@ -347,15 +349,47 @@ const UploadQueue = (() => {
       return files;
     }
 
-    async poll(overview = false) {
-      const list = await this.#listing();
-      if (!list) return 0;
+    async #pending(list, overview) {
       if (this.encrypted) {
+        const changes = this.privateChanges(list);
         const pending = this.lockr.waitingInbox === this.path;
-        return this.privateChanges(list).filter(item => !pending || item.kind !== "Retry").length;
+        // A pending receipt needs no further approval. If new files arrive,
+        // show all the originals the next publication would verify and consume.
+        return pending && changes.every(item => item.kind === "Retry") ? [] : changes;
       }
       const files = await this.#references(list, overview);
-      return files ? (await this.publicChanges(list, false, files)).length : 0;
+      return files ? this.publicChanges(list, false, files) : [];
+    }
+
+    // A dismissed prompt remembers a digest, never the file list. A rewrite
+    // at the same path must be able to prompt again even if its size is unchanged.
+    static fingerprint(changes) {
+      const digest = cipher.fileDigest();
+      const encoder = new TextEncoder();
+      try {
+        for (const { kind, name, row, source } of changes) {
+          digest.update(encoder.encode(JSON.stringify([kind, name, row?.revision, source?.directory])));
+        }
+        return digest.finish();
+      } finally {
+        digest.destroy();
+      }
+    }
+
+    // Preview just this directory, even on the overview. The complete
+    // edit snapshot is only needed if the owner chooses Sign & Publish.
+    async preview(overview = false) {
+      const list = await this.#listing();
+      if (!list) return null;
+      const changes = await this.#pending(list, overview);
+      this.active();
+      const revision = changes.length ? FolderImport.fingerprint(changes) : null;
+      const prepare = async () => {
+        const plan = await this.scan(false, list);
+        if (FolderImport.fingerprint(plan.changes) !== revision) throw new Error(reviewChanged);
+        return plan;
+      };
+      return { folder: this, changes, revision, prepare };
     }
 
     // Only an explicit review can hydrate the edit snapshot. Rebind this
@@ -383,18 +417,20 @@ const UploadQueue = (() => {
         row.size === other.size && row.partial === other.partial && row.modified === other.modified;
     }
 
-    async scan(verifyAll = false) {
+    static #checkListing(list, current) {
+      if (current?.directory_id !== list.directory_id || current.files.length !== list.files.length ||
+        !current.files.every((row, index) => FolderImport.#sameRow(row, list.files[index]))) {
+        throw new Error(reviewChanged);
+      }
+    }
+
+    async scan(verifyAll = false, reviewed = null) {
       await this.#complete();
       const list = await this.#listing();
+      if (reviewed) FolderImport.#checkListing(reviewed, list);
       if (!list) return null;
       const changes = this.encrypted ? this.privateChanges(list) : await this.publicChanges(list, verifyAll);
-      const verify = async () => {
-        const current = await this.#listing();
-        if (current?.directory_id !== list.directory_id || current.files.length !== list.files.length ||
-          !current.files.every((row, index) => FolderImport.#sameRow(row, list.files[index]))) {
-          throw new Error("Files changed during review. Check the folder again.");
-        }
-      };
+      const verify = async () => FolderImport.#checkListing(list, await this.#listing());
       return { folder: this, changes, verify };
     }
   }

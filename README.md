@@ -189,14 +189,20 @@ copies can retain earlier results.
 2. Add, replace or remove individual files in that directory. Create
    subfolders in Lockr. Use **Upload** for public formats that Lockr
    stores under opaque names. Large folders are listed in pages.
-3. Return to **Folders** or the open folder. **Open folder** takes you to
-   pending changes. Choose **Review changes**, check the names and select
-   **Sign & Publish**. To check even files with preserved timestamps and
-   sizes, choose **Explorer folder** and **Check now**.
+3. Return to **Folders** or the open folder. Lockr automatically shows the
+   folder path and changed filenames. Check the list and select **Sign & Publish**.
+   **Cancel** keeps the changes pending. The same list stays dismissed in
+   this Lockr until another change or a page reload. To reopen it yourself,
+   choose **Review changes** in the folder. To check files with preserved
+   timestamps and sizes, choose **Explorer folder** and **Check now**.
 4. Confirm public removals separately. An absent optional file might only have
    been evicted from this device. A missing directory or a partial preview
    does not remove anything. A rename in the file manager appears as a
    removal and an addition. Use Lockr to move files and preserve links.
+
+When you refresh the main Xite while managing a Lockr, the tab reopens
+that Lockr if you still own it. The overview checks one folder at a time.
+Encrypted folders need to be unlocked before their filenames can appear.
 
 **Public folders** use the real `data/public/<folder>` directory under
 your Lockr. Only put files intended for public access here. Lockr hashes
@@ -219,8 +225,8 @@ When delivery is queued, EpixNet retries automatically, even across
 restarts. Leave Lockr open and unlocked to remove the reviewed inbox
 copy as soon as a peer confirms. If you close the tab or lock the
 session, publishing continues and the original stays in the inbox.
-Open **Review changes** and select **Sign & Publish** to check the
-stored file again. A **Retry** row reuses the existing encrypted
+Select **Sign & Publish** when prompted to check the stored file again.
+A **Retry** row reuses the existing encrypted
 object. If you replaced the original, review the new version instead.
 Cleanup never removes a changed file. Once an inbox copy is
 consumed, an empty inbox is normal. Remove the published file in Lockr.
