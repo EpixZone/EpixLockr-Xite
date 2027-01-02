@@ -1053,6 +1053,7 @@ const Files = (() => {
       const site = await this.cmd("siteInfo");
       check(this.own && site.settings?.own === true && site.privatekey === true &&
         (site.content?.address || site.address) === this.address, "Lockr owner required.");
+      return site;
     }
 
     async publish(report = skipReport) {
@@ -1467,6 +1468,8 @@ const Files = (() => {
         let { object, envelope } = entry;
         let storage = isObject(entry) ? { layout: entry.layout, sha512: entry.sha512 } : {};
         if (mode === "rotate") {
+          // A fresh ciphertext has a new digest and needs a new signature.
+          delete details.creator;
           const readers = this.recipients(policy, rule, fresh, view);
           ({ envelope, key } = cipher.sealV2({ hub: this.address, id, size, author: this.activeAuthor }, readers));
           object = batch.replacements.get(id);
@@ -1748,8 +1751,6 @@ const Files = (() => {
         await progress(index + 1, total, resume ? "checking" : "uploading");
         active();
       });
-      await progress(total, total, "finishing");
-      active();
     }
 
     async #discardThumbnail(path) {
@@ -1782,6 +1783,62 @@ const Files = (() => {
         check(catalog === this.catalog, "This listing changed. Reopen the file.");
         check(attempt === this.#unlockAttempt && seed === this.seed, changedIdentity);
       };
+    }
+
+    #creatorFile(entry) {
+      check(isObject(entry), "Choose a file with a signed revision.");
+      if (!entry.envelope) return entry;
+      const { name, type, creator } = this.details(entry);
+      return { ...entry, name, type, creator };
+    }
+
+    async verifyCreator(entry) {
+      const active = this.#entrySession(entry);
+      const creator = await identities.verifyCreator(this.cmd, this.address, this.#creatorFile(entry));
+      await objects.open(this.cmd, objects.path(this.publicFolders(), entry), entry);
+      const current = this.own ? await this.readCatalog() === this.raw :
+        JSON.stringify(await this.#currentFile(entry.id)) === JSON.stringify(entry);
+      check(current, "Reopen the current version of this file.");
+      active();
+      return creator;
+    }
+
+    #withCreator(entry, creator) {
+      const key = this.fileKey(entry);
+      try {
+        const next = entry.envelope ? this.metadata(entry, key) : { ...entry };
+        if (creator) next.creator = creator;
+        else delete next.creator;
+        return entry.envelope ? thumbnailFields(entry, next, key, next.thumbnail) : next;
+      } finally { key?.fill(0); }
+    }
+
+    async setCreator(entry, kind) {
+      this.requireClean();
+      const active = this.#entrySession(entry);
+      const site = this.site;
+      const guard = async () => {
+        const now = await this.owner();
+        check(now.auth_address === site.auth_address && selectedXid(now) === this.xid, changedIdentity);
+        active();
+      };
+      await guard();
+      const file = this.#creatorFile(entry);
+      check(kind === null ? file.creator !== undefined : file.creator === undefined,
+        "Reopen the current version of this file.");
+      let proof;
+      if (kind !== null) {
+        const path = objects.path(this.publicFolders(), entry);
+        await objects.open(this.cmd, path, entry);
+        await guard();
+        proof = await identities.signCreator(this.cmd, this.address, site, file, kind);
+        await objects.open(this.cmd, path, entry);
+      }
+      active();
+      const catalog = { ...this.catalog, files: [...this.catalog.files] };
+      catalog.files[catalog.files.indexOf(entry)] = this.#withCreator(entry, proof);
+      await this.writeCatalog(catalog, guard);
+      return this.sign(catalog);
     }
 
     async setPlayback(entry, tracks) {
@@ -1836,7 +1893,40 @@ const Files = (() => {
       return this.sign(catalog, true, item ? [pictures.path(item)] : []);
     }
 
-    async #uploadObject(catalog, entry, file, progress, options, access) {
+    #uploadSigner(kind) {
+      if (kind === undefined) return null;
+      check(kind === "wallet" || kind === "xid", "Choose a signing method.");
+      if (kind === "xid") check(this.usingXid, "Select a linked xID first.");
+      return { kind, site: this.site };
+    }
+
+    async #checkUploadOwner(creator) {
+      const current = await this.owner();
+      if (!creator) return;
+      const { site } = creator;
+      check(current.auth_address === site.auth_address && selectedXid(current) === selectedXid(site),
+        changedIdentity);
+    }
+
+    async #signUpload(creator, entry, sha512, access, key) {
+      const details = access?.details || entry;
+      const file = { ...entry, sha512, name: details.name, type: details.type };
+      let proof;
+      try {
+        proof = await identities.signCreator(this.cmd, this.address, creator.site, file, creator.kind);
+      } catch (error) {
+        const timedOut = error.message?.startsWith("Signing timed out");
+        if (!timedOut && error.message !== "cancelled") throw error;
+        const reason = timedOut ? "Signing timed out." : "Signing cancelled.";
+        throw new Error(reason + " This file wasn't published. Retry the upload or choose another signing option.");
+      }
+      // The thumbnail step also uses these details. Keep the proof inside
+      // the encrypted metadata whether thumbnail creation succeeds or fails.
+      details.creator = proof;
+      if (access) entry.sealed = thumbnailFields(entry, details, key).sealed;
+    }
+
+    async #uploadObject(catalog, entry, file, progress, options, access, creator) {
       check(catalog.files.length <= MAX_FILES, capacityError);
       if (!access) acl.checkFolderCounts(catalog.files.filter(file => !file.envelope));
       const draft = this.#uploadDraft(entry, file, options, access);
@@ -1858,14 +1948,24 @@ const Files = (() => {
         active();
         key = this.#transferKey(draft, saved, entry, catalog, access);
         await this.#transferFile(transfer, file, progress, entry, key, active);
-        await this.owner();
-        if (access) {
-          const { policy, rule } = access;
-          this.recipients(policy, rule, await this.freshContacts(policy));
-        }
-        check(await this.readCatalog() === draft.raw, "This Lockr changed. Refresh before retrying.");
-        active();
-        entry.sha512 = await transfer.finish();
+        const total = chunks(file.size);
+        entry.sha512 = await transfer.finish(async digest => {
+          if (creator) {
+            await progress(total, total, "signing");
+            active();
+            await this.#signUpload(creator, entry, digest, access, key);
+            active();
+          }
+          await progress(total, total, "finishing");
+          active();
+          await this.#checkUploadOwner(creator);
+          if (access) {
+            const { policy, rule } = access;
+            this.recipients(policy, rule, await this.freshContacts(policy));
+          }
+          check(await this.readCatalog() === draft.raw, "This Lockr changed. Refresh before retrying.");
+          active();
+        });
         if (options.thumbnail) {
           active();
           await this.#uploadThumbnail(entry, access?.details || entry, key, options.thumbnail, edits);
@@ -1878,7 +1978,10 @@ const Files = (() => {
       // final reply can be retried without sending any payload again.
       try {
         active();
-        await this.writeCatalog(catalog, active);
+        await this.writeCatalog(catalog, async () => {
+          if (creator) await this.#checkUploadOwner(creator);
+          active();
+        });
       } catch (error) {
         await this.#discardThumbnail(edits[1]);
         throw error;
@@ -2142,12 +2245,13 @@ const Files = (() => {
 
     async #checkUpload(file, recipients, options) {
       this.requireClean();
-      await this.owner();
+      const creator = this.#uploadSigner(options.creator);
+      await this.#checkUploadOwner(creator);
       check(!this.store || options.folder, "Choose a folder before uploading.");
       check(Number.isSafeInteger(file?.size) && file.size > 0, "Choose a nonempty file.");
       options.signal?.throwIfAborted();
       const resumable = await this.#supportsUpload();
-      if (!resumable) check(chunks(file.size) <= LEGACY_PARTS, upgrade);
+      if (!resumable) check(!creator && chunks(file.size) <= LEGACY_PARTS, upgrade);
       const snapshot = {};
       check(await this.readCatalog(snapshot) === this.raw, "This Lockr changed. Refresh before uploading.");
       // The older uploader exposes only passive formats under their real names.
@@ -2155,11 +2259,11 @@ const Files = (() => {
       const named = this.indexed && recipients === null && objects.supportsName(file.name);
       if (this.indexed && recipients === null) check(objects.validName(file.name), "Choose a portable file name.");
       if (!named && !resumable) this.checkManifest(snapshot, chunks(file.size));
-      return { resumable, named };
+      return { resumable, named, creator };
     }
 
     async upload(file, recipients, progress, options = {}) {
-      const { resumable, named } = await this.#checkUpload(file, recipients, options);
+      const { resumable, named, creator } = await this.#checkUpload(file, recipients, options);
       const id = acl.id();
       const entry = { id, created: Date.now(), size: file.size };
       const details = metadata(file);
@@ -2184,7 +2288,7 @@ const Files = (() => {
           entry.envelope = sealed.envelope;
           entry.sealed = encode(cipher.encrypt(entry.envelope, key, -1, encoder.encode(JSON.stringify(details))));
         }
-        if (resumable) return await this.#uploadObject(catalog, entry, file, progress, options, access);
+        if (resumable) return await this.#uploadObject(catalog, entry, file, progress, options, access, creator);
         if (named) return await this.uploadPublic(catalog, entry, file, progress);
         if (this.store) validateCatalog(catalog, this.address);
         else parseCatalog(JSON.stringify(catalog), this.address);
@@ -2249,6 +2353,7 @@ const Files = (() => {
       }
       const raw = JSON.parse(decoder.decode(cipher.decrypt(entry.envelope, key, -1, decode(entry.sealed))));
       const details = metadata(raw);
+      if (Object.hasOwn(raw, "creator")) details.creator = raw.creator;
       if (raw.thumbnail && entry.auxiliary) {
         details.thumbnail = pictures.descriptor(raw.thumbnail, true);
         check(details.thumbnail.id === entry.auxiliary);

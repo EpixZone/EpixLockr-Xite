@@ -5,6 +5,7 @@
 // reads still finishing when the user switches Lockrs.
 const Spaces = (() => {
   const cipher = typeof FileCrypto !== "undefined" ? FileCrypto : require("./vendor/crypto.js");
+  const identities = typeof LockrIdentity !== "undefined" ? LockrIdentity : require("./identity.js");
   const acl = typeof Access !== "undefined" ? Access : require("./access.js");
   const storage = typeof FolderStore !== "undefined" ? FolderStore : require("./folder-store.js");
   const objects = typeof ObjectStore !== "undefined" ? ObjectStore : require("./object-store.js");
@@ -88,6 +89,26 @@ const Spaces = (() => {
     check(allowed[command] === true, "Unsupported Lockr command or path.");
     const inner_path = mergedPath(PERSONAL, address, path);
     return Array.isArray(params) ? [inner_path, ...params.slice(1)] : { ...params, inner_path };
+  }
+
+  function creatorParams(site, address, command, params) {
+    const { subject, kind, xid, author } = params;
+    check(subject?.source === address && subject.scope === identities.creatorScope &&
+      Object.keys(subject).length === 4 && typeof subject.id === "string" && /^[a-f0-9]{32}$/.test(subject.id) &&
+      typeof subject.revision === "string" && /^[a-f0-9]{64}$/.test(subject.revision), "Choose a file in this Lockr.");
+    const count = Object.keys(params).length;
+    if (command === "creatorVerify") {
+      check(count === 2 && Object.hasOwn(params, "proof"));
+      return { subject, proof: params.proof };
+    }
+    if (kind === "wallet") {
+      check(count === 2);
+      return { kind, subject };
+    }
+    check(count === 4 && kind === "xid" && identities.isName(xid) && xid === site.xid_directory &&
+      cipher.isLockrAddress(author) && author.length === 43 && author === site.auth_address,
+      "Choose the matching linked identity first.");
+    return { kind, subject, xid, author };
   }
 
   function identityParams(site, address, params) {
@@ -237,6 +258,9 @@ const Spaces = (() => {
               current.auth_address === params.signer, "Choose the matching linked identity first.");
             return this.call(command, params);
           case "xidBoxLock": return this.call(command, {});
+          case "wrapperCreatorSign":
+          case "creatorVerify":
+            return this.call(command, creatorParams(current, address, command, params));
           case "serverInfo":
           case "xidKeyLookup":
           case "xidResolveName":
@@ -341,7 +365,7 @@ const Spaces = (() => {
         if (filter && snapshot.counts.get(policy.fileKey(address, row.id))?.removed) continue;
         const file = Object.freeze({ address, xid, id: row.id, name: row.name,
           size: row.size, type: row.type, folder: row.folder });
-        this.#fileSources.set(file, { source, preview: row.preview });
+        this.#fileSources.set(file, { source, preview: row.preview, claim: row.claim });
         visible.push(file);
       }
       return visible;
@@ -360,6 +384,14 @@ const Spaces = (() => {
       await this.#verifySource(source);
       check(!this.fileBallot(file)?.removed, unavailable);
       return current;
+    }
+
+    async fileCreator(file) {
+      const claim = this.#fileSources.get(file)?.claim;
+      if (!claim) return null;
+      const creator = await identities.verifyCreator(this.call, file.address, claim);
+      await this.checkFile(file);
+      return creator;
     }
 
     canPreview(file) {

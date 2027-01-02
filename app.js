@@ -155,7 +155,7 @@
     notice.scrollIntoView?.({ block: "nearest" });
     return (done, total, phase, caption = "") => {
       const prefix = caption ? caption + " · " : "";
-      control.hidden = !stop || phase === "finishing";
+      control.hidden = !stop || phase === "finishing" || phase === "signing";
       if (phase === "publishing") {
         bar.removeAttribute("value");
         text.textContent = "Waiting for a peer to confirm publication…";
@@ -172,6 +172,12 @@
         bar.max = total;
         bar.value = done;
         text.textContent = prefix + countText(done) + " of " + fileCount(total);
+        return;
+      }
+      if (phase === "signing") {
+        bar.removeAttribute("value");
+        text.replaceChildren(node("bdi", caption), node("span", " · Approve creator signature in EpixNet…"));
+        notice.scrollIntoView?.({ block: "nearest" });
         return;
       }
       if (phase === "finishing") {
@@ -1835,7 +1841,9 @@
     }
     const files = lockr.catalog.files.map(entry => {
       if (entry.envelope || !chosen.has(entry.id)) return entry;
-      return { ...entry, folder, name: name ?? entry.name };
+      const moved = { ...entry, folder, name: name ?? entry.name };
+      if (moved.name !== entry.name) delete moved.creator;
+      return moved;
     });
     return updatePublicLocation(lockr, { files }, folder);
   }
@@ -1846,6 +1854,7 @@
     const save = () => savePublicFiles(lockr, new Set([entry.id]), destination, name.value.trim());
     show("Move or rename public file", form("Save changes", save,
       field("File name", name), field("Public folder", destination),
+      ...(entry.creator ? [node("small", "Renaming clears the creator signature. Moving keeps it.")] : []),
       node("small", "This file stays public. To restrict future access, choose Encrypt file instead.")));
   }
 
@@ -1967,11 +1976,44 @@
     catch { return false; }
   }
 
-  async function uploadSelected(lockr, file, recipients, options, requested, report) {
+  function uploadCreator(lockr, isPublic) {
+    const { xid, signer, usingXid } = lockr;
+    const choice = Object.assign(node("select"), { name: "creator", autocomplete: "off" });
+    const add = (label, value) => choice.append(Object.assign(node("option", label), { value }));
+    add("No creator signature", "");
+    if (usingXid) add("xID · " + xid, "xid");
+    add("Wallet address", "wallet");
+    choice.value = "";
+    const help = node("small", "Optional. You can also sign a file after uploading it.");
+    help.id = "upload-creator-help";
+    help.setAttribute("aria-live", "polite");
+    choice.setAttribute("aria-describedby", help.id);
+    choice.onchange = () => {
+      if (!choice.value) {
+        help.textContent = "Queued files will have no creator signature.";
+        return;
+      }
+      const identity = choice.value === "xid" ? "xID" : "wallet address";
+      const visibility = isPublic ? "Your " + identity + " and signature will be public."
+        : "Your " + identity + " and signature stay encrypted with the file details. Readers can see them.";
+      help.textContent = visibility + " Approve each queued file in EpixNet. No gas fees.";
+    };
+    function check(kind) {
+      const valid = kind === "wallet" || (kind === "xid" && usingXid && lockr.usingXid);
+      if (!valid || lockr.signer !== signer || lockr.xid !== xid) {
+        throw new Error("The signing identity changed. Reopen the folder and choose a signer again.");
+      }
+    }
+    return { content: group("upload-zone", field("Sign as creator", choice), help), choice, check };
+  }
+
+  async function uploadSelected(context, file, recipients, options, requested, report) {
+    const { lockr, creator } = context;
     if (requested) {
       report(0, file.size, "thumbnail");
       await generateThumbnail(file, options);
     }
+    if (options.creator) creator.check(options.creator);
     const message = await lockr.upload(file, recipients, (count, total, phase) => {
       report(Math.min(count * 1048576, file.size), file.size, phase || "uploading");
     }, options);
@@ -1981,7 +2023,9 @@
   }
 
   function queueReport(report, queue, file) {
-    if (queue.files.length === 1) return report;
+    if (queue.files.length === 1) {
+      return (done, total, phase) => report(done, total, phase, phase === "signing" ? file.name : "");
+    }
     const caption = file.name + " · " + (queue.completed + 1) + " of " + queue.files.length;
     return (done, _, phase) => report(queue.bytes + done, queue.total, phase, caption);
   }
@@ -2008,7 +2052,7 @@
       const recipients = grants ? choices.people.map(author => lockr.contacts.find(user => user.author === author)) : null;
       const progress = queueReport(report, queue, file);
       progress(0, file.size, "uploading");
-      return uploadSelected(lockr, file, recipients, options, thumbnails && supportedThumbnail(file), progress);
+      return uploadSelected(context, file, recipients, options, thumbnails && supportedThumbnail(file), progress);
     });
   }
 
@@ -2026,6 +2070,7 @@
     const ready = () => library === lockr && canUpload(lockr) && folderId === queue.folder && folderType === type;
     if (!ready()) throw new Error("Reopen the destination folder.");
     const choices = grants ? grants.value() : { folder: queue.folder };
+    if (context.creator?.choice.value) choices.creator = context.creator.choice.value;
     const discard = restart.checked === true;
     const thumbnails = !thumbnail.label.hidden && thumbnail.input.checked;
     const controls = Array.from(editor.elements).filter(control => !control.disabled);
@@ -2069,16 +2114,18 @@
     const note = isPublic ? "Anyone can see these names and download the files. Use unique names in this folder." :
       "Each queued file uses the readers below. File size, sender and recipient count are public.";
     const fields = [list.section, node("small", note), thumbnail.label];
+    const creator = resumable ? uploadCreator(lockr, isPublic) : null;
+    if (creator) fields.push(creator.content);
     if (grants) fields.push(grants.content);
     const restart = Object.assign(node("input"), { type: "checkbox" });
     if (resumable) {
       const label = node("label", null, "choice");
       label.append(restart, node("span", "Start over and discard saved progress for queued files"));
-      fields.push(node("small", "Resume with the same files, folder and sharing settings within 7 days. " +
-        "Each completed file stays signed if you pause or close the queue."), label);
+      fields.push(node("small", "Completed files stay uploaded. Resume within 7 days with the same " +
+        "files, folder and sharing settings. If you reopen this dialog, choose a signer again."), label);
     } else fields.push(node("small", "Update EpixNet for resumable uploads and files over 256 MiB."));
     const editor = form(isPublic ? "Upload public files" : "Upload encrypted files", () =>
-      submitQueue({ lockr, queue, grants, editor, list, thumbnail, restart, resumable, type }), ...fields);
+      submitQueue({ lockr, queue, grants, editor, list, thumbnail, restart, resumable, type, creator }), ...fields);
     show("Upload to " + name, editor);
     dropQueue = files => {
       if (queue.completed) throw new Error("Finish this queue before adding more files.");
@@ -2346,6 +2393,64 @@
       button("Remove", () => removeFile(lockr, entry), "danger"));
   }
 
+  function creatorStatus(verify) {
+    const status = node("small", "Checking creator signature…", "creator-status");
+    status.setAttribute("role", "status");
+    verify().then(creator => {
+      if (!creator) {
+        status.textContent = "No creator signature";
+        return;
+      }
+      status.replaceChildren(icon("moderation"), node("strong", "Verified creator · " + creator));
+      const signer = creator.includes(".") ? "xID" : "wallet";
+      status.title = "This " + signer + " signed this file revision. Check usage rights separately.";
+    }).catch(() => { status.textContent = "Creator unverified. Reopen the file to check again."; });
+    return status;
+  }
+
+  function confirmCreator(lockr, entry, details, sign) {
+    const audience = entry.envelope
+      ? "Your xID or wallet address and signature stay encrypted with the file details. Readers can see them."
+      : "Your xID or wallet address and signature will be public. Anyone can check them against this revision.";
+    const description = sign ? audience : "This removes the signature from the current listing. Earlier copies may still show it.";
+    const { xid, signer } = lockr;
+    const submit = async kind => {
+      if (library !== lockr || xid !== lockr.xid || signer !== lockr.signer) {
+        throw new Error("Reopen the file in your Lockr.");
+      }
+      const result = await lockr.setCreator(entry, kind);
+      if (library === lockr) {
+        close();
+        render();
+      }
+      return result;
+    };
+    const actions = group("actions");
+    if (sign) {
+      actions.append(lockr.usingXid ? button("Sign as " + xid, () => submit("xid"), "primary")
+        : button("Select xID to sign", profile));
+      actions.append(button("Sign with wallet", () => submit("wallet")));
+    } else actions.append(button("Remove signature", () => submit(null), "danger"));
+    actions.append(button("Cancel", () => filePanel(lockr, entry)));
+    show(sign ? "Sign as creator?" : "Remove creator signature?", node("strong", details.name),
+      node("small", size(entry.size) + " · File digest"), node("code", entry.sha512),
+      node("p", description), ...(sign ? [node("small", "Signing a message costs no gas. Check the signer in EpixNet.")] : []),
+      actions);
+  }
+
+  function creatorPanel(lockr, entry, details) {
+    if (picker || ![3, 4].includes(entry.layout)) return [];
+    const present = (entry.envelope ? details : entry).creator !== undefined;
+    const status = present ? creatorStatus(() => lockr.verifyCreator(entry)) : node("small", "No creator signature");
+    const row = group("actions creator", status);
+    if (lockr.own && present) {
+      row.append(button("Remove signature", () => confirmCreator(lockr, entry, details, false), "plain"));
+    } else if (lockr.own) {
+      row.append(button("Sign as creator", () => confirmCreator(lockr, entry, details, true), "plain"));
+    }
+    return [row];
+  }
+
   function viewFile(lockr, entry, details) {
     const title = details.name;
     const peers = lockr !== guest && [3, 4].includes(entry.layout) ? peerPanel(lockr, entry) : null;
@@ -2363,7 +2468,7 @@
     else actions.append(button("Share", () => share(lockr, entry)));
     if (!picker && lockr.own) appendOwnerActions(actions, lockr, entry, details);
     show(title, node("p", lockrName(lockr) + " · " + size(entry.size) + (entry.envelope ? " · Encrypted" : " · Public")),
-      node("code", lockr.address), ...(details.path?.length ? [button(details.path.map(f => f.name).join(" / "), () => {
+      node("code", lockr.address), ...creatorPanel(lockr, entry, details), ...(details.path?.length ? [button(details.path.map(f => f.name).join(" / "), () => {
         if (entry.envelope) rememberName(entry, details);
         close();
         return select("folder", details.path.at(-1).id, entry.envelope ? "encrypted" : "public");
@@ -2927,7 +3032,7 @@
       close();
       return chooseXid();
     }));
-    show("Open public file", details, node("p", warning +
+    show("Open public file", details, creatorStatus(() => manager.fileCreator(file)), node("p", warning +
       "Only continue if you trust this source. Open in Lockr visits the source in a new tab.", "note"), content, actions);
   }
 

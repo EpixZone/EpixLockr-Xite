@@ -11,6 +11,7 @@ const Access = require("../access.js");
 const template = require("../data-default/catalog.json");
 const { legacy: address } = require("./lockrs.cjs");
 
+const account = "0x" + "bc".repeat(20);
 const owner = "epix1qyqszqgpqyqszqgpqyqszqgpqyqszqgp8c0t28";
 const reader = "epix1qgpqyqszqgpqyqszqgpqyqszqgpqyqszkufwp3";
 const secondReader = "epix1qvpsxqcrqvpsxqcrqvpsxqcrqvpsxqcrhvg0ts";
@@ -105,6 +106,7 @@ function uploadNode(files) {
 async function fixture(resumable = false, members = []) {
   const photos = folder("Photos"), archives = folder("Archives");
   const directory = { ...template, indexed: true, pages: [], folders: [photos, archives] };
+  const signatures = new Map();
   const files = new Map([[catalogPath, Buffer.from(JSON.stringify(directory))]]);
   const root = { address, files: {}, files_optional: {}, includes: {} };
   const uploads = uploadNode(files);
@@ -135,19 +137,39 @@ async function fixture(resumable = false, members = []) {
   }
   sign();
 
-  async function client(author = reader) {
+  function approve({ subject, kind, xid, author }) {
+    const bytes = Buffer.alloc(65, signatures.size + 1);
+    const proof = kind === "wallet" ? { v: 2, kind, account, signature: "0x" + bytes.toString("hex") }
+      : { v: 2, kind, xid, author, signature: bytes.toString("base64") };
+    signatures.set(proof.signature, JSON.stringify({ subject, proof }));
+    return proof;
+  }
+
+  async function client(author = reader, linked = true) {
     const own = author === owner;
     const site = {
       address, content: { address }, settings: { own, permissions: [] }, privatekey: own,
       auth_address: author, xid_directory: names.get(author),
       cert_user_id: names.get(author).replace(".epix", "@xid.epix")
     };
+    if (!linked) {
+      delete site.xid_directory;
+      delete site.cert_user_id;
+    }
     const calls = [];
     async function command(cmd, args) {
       const path = args?.inner_path ?? args?.[0];
       calls.push({ cmd, path });
       switch (cmd) {
         case "serverInfo": return { file_upload: resumable };
+        case "xidResolveName":
+          return { name: "owner", tld: "epix", identities: [
+            { address: owner, active: true, revoked_at: 0, revoked_at_time: 0 }] };
+        case "wrapperCreatorSign":
+          assert.ok(own);
+          calls.at(-1).subject = args.subject;
+          return approve(args);
+        case "creatorVerify": return signatures.get(args.proof.signature) === JSON.stringify(args);
         case "fileUpload": {
           assert.ok(resumable && own && published.has(disk.pageFor(path)));
           return uploads.request(args);
@@ -199,6 +221,83 @@ async function fixture(resumable = false, members = []) {
   }
   return { ...await client(owner), uploads, files, root, sign, client, photos: photos.id, archives: archives.id };
 }
+
+test("creator signatures persist across owner and visitor sessions without fetching the payload", async () => {
+  const { library, client, photos, uploads } = await fixture(true);
+  await library.upload(note, null, noop, { folder: photos });
+  const [original] = library.catalog.files;
+  uploads.events.length = 0;
+  await library.setCreator(original, "xid");
+  assert.deepEqual(uploads.events, []);
+  await assert.rejects(library.setCreator(original, "xid"), /changed/);
+  const visitor = await client();
+  const file = await visitor.library.findFile(original.id);
+  assert.equal(await visitor.library.verifyCreator(file), "owner.epix");
+  assert.deepEqual(visitor.paths("fileReadRange"), []);
+  await assert.rejects(visitor.library.setCreator(file, null), /owner/);
+  const reopened = (await client(owner)).library;
+  const entry = await reopened.findFile(file.id);
+  assert.equal(await reopened.verifyCreator(entry), "owner.epix");
+  await reopened.setCreator(entry, null);
+  assert.equal(reopened.catalog.files[0].creator, undefined);
+  await assert.rejects(visitor.library.verifyCreator(file), /current version/);
+});
+
+test("an owner without an xID can publish and withdraw a wallet creator signature", async () => {
+  const { client, photos } = await fixture(true);
+  const { library, paths } = await client(owner, false);
+  assert.equal(library.usingXid, false);
+  await library.upload(note, null, noop, { folder: photos });
+  const [entry] = library.catalog.files;
+  await assert.rejects(library.setCreator(entry, "xid"), /linked/);
+  assert.deepEqual(paths("wrapperCreatorSign"), []);
+  await library.setCreator(entry, "wallet");
+  const [signed] = library.catalog.files;
+  await assert.rejects(library.setCreator(signed, "wallet"), /current version/);
+  assert.equal(await library.verifyCreator(signed), account);
+  const visitor = await client(reader, false);
+  const shared = await visitor.library.findFile(entry.id);
+  assert.equal(await visitor.library.verifyCreator(shared), account);
+  assert.deepEqual(visitor.paths("fileReadRange"), []);
+  await library.setCreator(signed, null);
+  assert.equal(library.catalog.files[0].creator, undefined);
+  await assert.rejects(visitor.library.verifyCreator(shared), /current version/);
+  assert.deepEqual(paths("xidResolveName"), []);
+});
+
+async function privateCreator(kind, expected) {
+  const { library, client, files, calls } = await fixture(true);
+  const visitor = await client();
+  await announceKeys(visitor.library, library);
+  const secret = await privateFolder(library, [reader]);
+  await library.upload(note, [], noop, { folder: secret });
+  const [entry] = library.catalog.files;
+  await library.setCreator(entry, kind);
+  const [signed] = library.catalog.files;
+  assert.equal(signed.sha512, entry.sha512);
+  const proof = library.details(signed).creator;
+  assert.equal(proof.kind, kind);
+  assert.equal(proof.xid ?? proof.account, expected);
+  for (const bytes of files.values()) {
+    assert.ok(!bytes.includes(expected) && !bytes.includes(proof.signature));
+  }
+  const payload = JSON.stringify(calls.find(call => call.cmd === "wrapperCreatorSign").subject);
+  assert.ok(!payload.includes(note.name) && !payload.includes(note.type));
+  await visitor.library.refresh();
+  const shared = await visitor.library.findFile(entry.id);
+  assert.equal(await visitor.library.verifyCreator(shared), expected);
+  const policy = library.policy();
+  policy.folders[0].people = [];
+  await library.applyAccess(library.previewAccess(policy));
+  const [rotated] = library.catalog.files;
+  assert.notEqual(rotated.sha512, entry.sha512);
+  assert.equal(library.details(rotated).creator, undefined);
+}
+
+test("private creator signatures stay encrypted and expire with the ciphertext", async () => {
+  await privateCreator("xid", "owner.epix");
+  await privateCreator("wallet", account);
+});
 
 test("opening a Lockr, browsing a folder and following a link read only their own indexes", async () => {
   const { library, client, photos, archives, files, root } = await fixture();
@@ -1946,4 +2045,138 @@ test("a failed inbox cleanup is retryable and does not affect earlier persistent
   await run();
   assert.equal(source.originals.size, 0);
   assert.equal(library.catalog.files.length, 2);
+});
+
+test("a changed file during creator approval cancels the catalog write", async () => {
+  const { library, photos, calls } = await fixture(true);
+  await library.upload(note, null, noop, { folder: photos });
+  const [entry] = library.catalog.files;
+  const host = library.cmd;
+  let signed = false;
+  library.cmd = async (command, params) => {
+    const result = await host(command, params);
+    if (command === "wrapperCreatorSign") signed = true;
+    if (signed && command === "optionalFileInfo") return { ...result, sha512: "ff".repeat(32) };
+    return result;
+  };
+  calls.length = 0;
+  await assert.rejects(library.setCreator(entry, "wallet"), /file changed/);
+  assert.equal(signed, true);
+  assert.ok(!calls.some(({ cmd }) => ["siteSign", "sitePublish", "fileWrite"].includes(cmd)));
+  assert.equal(entry.creator, undefined);
+});
+
+for (const kind of ["xid", "wallet"]) {
+  const expected = kind === "xid" ? "owner.epix" : account;
+
+  test("a public upload publishes its verified " + kind + " creator in the first revision", async () => {
+    const { client, photos, uploads } = await fixture(true);
+    const { library, paths, calls } = await client(owner, kind === "xid");
+    const phases = [];
+    await library.upload(note, null, (_, __, phase) => phases.push(phase), { folder: photos, creator: kind });
+    assert.deepEqual(phases, ["uploading", "signing", "finishing"]);
+    assert.equal(paths("sitePublish").length, 1);
+    assert.equal(paths("wrapperCreatorSign").length, 1);
+    assert.equal(uploads.sessions.size, 0);
+    const [entry] = library.catalog.files;
+    const review = calls.find(call => call.cmd === "wrapperCreatorSign").subject;
+    assert.equal(review.id, entry.id);
+    assert.equal(review.source, address);
+    assert.equal(entry.creator.kind, kind);
+    const { library: visitor } = await client(reader, false);
+    assert.equal(await visitor.verifyCreator(await visitor.findFile(entry.id)), expected);
+  });
+
+  test("an encrypted upload preserves inherited readers and hides the " + kind + " proof with the thumbnail", async () => {
+    const { library, client, calls, files } = await fixture(true);
+    const visitor = await client();
+    await announceKeys(visitor.library, library);
+    const secret = await privateFolder(library, [reader]);
+    const movie = virtualVideo(0);
+    await library.upload(movie, [], noop, { folder: secret, creator: kind, thumbnail: makePicture() });
+    const [entry] = library.catalog.files;
+    assert.equal(entry.creator, undefined);
+    const proof = library.details(entry).creator;
+    assert.equal(proof.kind, kind);
+    const request = JSON.stringify(calls.find(call => call.cmd === "wrapperCreatorSign").subject);
+    assert.ok(!request.includes(movie.name) && !request.includes(movie.type));
+    for (const bytes of files.values()) {
+      assert.ok(!bytes.includes(expected) && !bytes.includes(proof.signature));
+    }
+    await visitor.library.refresh();
+    const shared = await visitor.library.findFile(entry.id);
+    assert.equal(await visitor.library.verifyCreator(shared), expected);
+    assert.deepEqual(await visitor.library.readThumbnail(shared), makePicture());
+  });
+}
+
+test("cancelling or timing out a wallet approval leaves only resumable bytes until approval", async () => {
+  const { library, photos, files, paths, uploads } = await fixture(true);
+  const saved = files.get(catalogPath);
+  const options = { folder: photos, creator: "wallet" };
+  const host = library.cmd;
+  for (const reason of ["cancelled", "Signing timed out. Start again."]) {
+    library.cmd = async (name, args) => {
+      if (name === "wrapperCreatorSign") throw new Error(reason);
+      return host(name, args);
+    };
+    await assert.rejects(library.upload(note, null, noop, options), /wasn't published.*Retry/);
+    assert.equal(uploads.sessions.size, 1);
+    assert.ok(!uploads.events.some(event => event.action === "finish"));
+    assert.deepEqual(paths("sitePublish"), []);
+    assert.equal(files.get(catalogPath), saved);
+    assert.equal(library.catalog.files.length, 0);
+  }
+  library.cmd = host;
+  uploads.events.length = 0;
+  await library.upload(note, null, noop, options);
+  assert.deepEqual(uploads.events.map(event => event.action), ["begin", "read", "finish", "cancel"]);
+  assert.equal(await library.verifyCreator(library.catalog.files[0]), account);
+});
+
+test("a resumed encrypted upload signs the original staged revision with a fresh approval", async () => {
+  const { library, client, calls, uploads } = await fixture(true);
+  await announceKeys(library);
+  const options = { folder: await privateFolder(library), creator: "xid" };
+  const host = library.cmd;
+  library.cmd = (name, args) => name === "creatorVerify" ? false : host(name, args);
+  await assert.rejects(library.upload(note, [], noop, options), /did not match/);
+  const original = calls.find(call => call.cmd === "wrapperCreatorSign").subject;
+  assert.equal(library.catalog.files.length, 0);
+  const reopened = await client(owner);
+  reopened.library.seed = library.seed;
+  reopened.library.activeAuthor = owner;
+  uploads.events.length = 0;
+  await reopened.library.upload(note, [], noop, options);
+  const second = reopened.calls.find(call => call.cmd === "wrapperCreatorSign").subject;
+  assert.deepEqual(original, second);
+  assert.deepEqual(uploads.events.map(event => event.action), ["begin", "read", "finish", "cancel"]);
+  const [entry] = reopened.library.catalog.files;
+  assert.equal(entry.creator, undefined);
+  assert.equal(await reopened.library.verifyCreator(entry), "owner.epix");
+});
+
+test("upload approval fails closed on an identity switch without installing or publishing the file", async () => {
+  const { library, photos, uploads, paths } = await fixture(true);
+  const host = library.cmd;
+  let approved = false;
+  library.cmd = async (name, args) => {
+    const reply = await host(name, args);
+    if (name === "wrapperCreatorSign") approved = true;
+    if (approved && name === "siteInfo") reply.auth_address = reader;
+    return reply;
+  };
+  await assert.rejects(library.upload(note, null, noop, { folder: photos, creator: "xid" }), /changed/);
+  assert.equal(approved, true);
+  assert.ok(!uploads.events.some(event => event.action === "finish"));
+  assert.deepEqual(paths("sitePublish"), []);
+  assert.equal(library.catalog.files.length, 0);
+});
+
+test("unsupported creator selections never downgrade to unsigned uploads", async () => {
+  const { library, paths, photos } = await fixture();
+  await assert.rejects(library.upload(note, null, noop, { folder: photos, creator: "wallet" }), /Update EpixNet/);
+  await assert.rejects(library.upload(note, null, noop, { folder: photos, creator: "unknown" }), /signing method/);
+  assert.deepEqual(paths("fileWrite"), []);
+  assert.deepEqual(paths("sitePublish"), []);
 });

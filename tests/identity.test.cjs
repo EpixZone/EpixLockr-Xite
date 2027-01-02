@@ -2,7 +2,7 @@
 
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
-const { randomBytes } = require("node:crypto");
+const { createHash, randomBytes } = require("node:crypto");
 const identity = require("../identity.js");
 const cipher = require("../vendor/crypto.js");
 const { legacy: first, hybrid: address } = require("./lockrs.cjs");
@@ -209,4 +209,111 @@ test("a concurrent replacement is preserved and never published by a stale page"
   await assert.rejects(identity.post(cmd, address, site, comment), /Concurrent/);
   assert.equal(node.raw, "newer");
   assert.equal(node.calls.includes("sitePublish"), false);
+});
+
+const revision = { id: "ab".repeat(16), layout: 3, sha512: "cd".repeat(32), size: 89,
+  name: "My drawing.png", type: "image/png" };
+
+test("existing version 1 creator proofs still require the signed file and an active xID", async () => {
+  const node = wrapper();
+  const { id, sha512, size, type } = revision;
+  const payload = JSON.stringify(["Epix Lockr file creator", 1, address, id, sha512, size, revision.name, type, name, first]);
+  const creator = { v: 1, xid: name, author: first, signature: await node.cmd("ecdsaSign", [payload]) };
+  const file = { ...revision, creator };
+  const verify = (row, source = address) => identity.verifyCreator(node.cmd, source, row);
+  assert.equal(await verify(file), name);
+  await assert.rejects(verify(file, first));
+  for (const change of [{ id: "12".repeat(16) }, { sha512: "34".repeat(32) }, { size: 90 },
+    { name: "Copy.png" }, { type: "text/plain" }, { layout: 2 }, { envelope: {} }]) {
+    await assert.rejects(verify({ ...file, ...change }));
+  }
+  for (const change of [{ v: 2 }, { author: second }, { xid: "other.epix" }, { signature: "" }, { extra: true }]) {
+    await assert.rejects(verify({ ...file, creator: { ...creator, ...change } }));
+  }
+  const key = node.snapshot.identities[0];
+  for (const change of [{ active: false }, { revoked_at: 1 }, { revoked_at_time: 1 }, { active: undefined }]) {
+    node.snapshot.identities = [{ ...key, ...change }];
+    await assert.rejects(verify(file));
+  }
+  node.snapshot.identities = [key, key];
+  await assert.rejects(verify(file));
+});
+
+test("a switched xID cannot authorize a creator signature", async () => {
+  const node = wrapper();
+  node.current = other;
+  await assert.rejects(identity.signCreator(node.cmd, address, site, revision, "xid"), /changed/);
+  assert.ok(!node.calls.includes("wrapperCreatorSign"));
+});
+
+const wallet = { v: 2, kind: "wallet", account: "0x" + "ad".repeat(20), signature: "0x" + "dc".repeat(65) };
+const xid = { v: 2, kind: "xid", xid: name, author: first, signature: randomBytes(65).toString("base64") };
+
+test("both creator methods use the same subject and reject signatures copied to another file", async () => {
+  const { id, sha512, size, type } = revision;
+  const bytes = JSON.stringify(["public", sha512, size, revision.name, type]);
+  const subject = { source: address, scope: "epix-lockr-file-v1", id,
+    revision: createHash("sha256").update(bytes).digest("hex") };
+  for (const proof of [xid, wallet]) {
+    const request = proof === wallet ? { kind: "wallet", subject } : { kind: "xid", subject, xid: name, author: first };
+    const current = proof === wallet ? { address } : site;
+    const cmd = async (command, params) => {
+      if (command === "siteInfo") return current;
+      if (command === "wrapperCreatorSign") {
+        assert.deepEqual(params, request);
+        return proof;
+      }
+      assert.equal(command, "creatorVerify");
+      assert.deepEqual(params.proof, proof);
+      return JSON.stringify(subject) === JSON.stringify(params.subject);
+    };
+    const creator = await identity.signCreator(cmd, address, current, revision, proof.kind);
+    const file = { ...revision, creator };
+    const verify = (row, source = address) => identity.verifyCreator(cmd, source, row);
+    assert.equal(await verify(file), proof.account ?? proof.xid);
+    await assert.rejects(verify(file, first), /did not match/);
+    for (const change of [{ id: "12".repeat(16) }, { sha512: "34".repeat(32) }, { size: 90 },
+      { name: "Copy.png" }, { type: "text/plain" }, { layout: 2 }, { envelope: {} }]) {
+      await assert.rejects(verify({ ...file, ...change }));
+    }
+  }
+});
+
+test("creator labels require canonical proofs and a positive response without falling back to raw signing", async () => {
+  const calls = [];
+  const allow = async command => { calls.push(command); return true; };
+  for (const creator of [null, { ...wallet, v: 1 }, { ...xid, v: 3 }, { ...wallet, kind: "other" },
+    { ...wallet, xid: name }, { ...wallet, account: "0x" + "0".repeat(40) },
+    { ...wallet, account: "0x" + "AB".repeat(20) }, { ...wallet, signature: wallet.signature.slice(2) },
+    { ...xid, account: wallet.account }, { ...xid, signature: "B".repeat(87) + "=" }, { ...xid, author: address }]) {
+    await assert.rejects(identity.verifyCreator(allow, address, { ...revision, creator }), /did not match/);
+  }
+  assert.deepEqual(calls, []);
+  for (const invalid of [false, "true", undefined, { error: "unknown command" }]) {
+    const cmd = async command => { calls.push(command); return invalid; };
+    await assert.rejects(identity.verifyCreator(cmd, address, { ...revision, creator: xid }), /did not match/);
+  }
+  assert.deepEqual(calls, Array(4).fill("creatorVerify"));
+});
+
+test("creator signing rejects a different approval, a changed identity and a cancelled prompt", async () => {
+  const node = wrapper();
+  const approve = proof => async (command, params) => {
+    if (command === "wrapperCreatorSign") return proof;
+    if (command === "creatorVerify") {
+      node.current = other;
+      return true;
+    }
+    return node.cmd(command, params);
+  };
+  const sign = (proof, kind, scope = site) => identity.signCreator(approve(proof), address, scope, revision, kind);
+  await assert.rejects(sign(wallet, undefined), /method/);
+  await assert.rejects(sign(xid, "xid", { address }), /linked/);
+  await assert.rejects(sign({ error: "cancelled" }, "wallet"), /cancelled/);
+  await assert.rejects(sign(xid, "wallet"), /unavailable/);
+  await assert.rejects(sign(wallet, "xid"), /unavailable/);
+  await assert.rejects(sign({ ...xid, author: second }, "xid"), /changed/);
+  await assert.rejects(sign({ ...xid, xid: "eve.epix" }, "xid"), /changed/);
+  await assert.rejects(sign(xid, "xid"), /changed/);
+  assert.ok(!node.calls.includes("ecdsaSign"));
 });

@@ -94,6 +94,10 @@ const PublicCatalog = (() => {
       check(!Object.hasOwn(entry, "path") && title(entry.name, 255));
       check(Number.isSafeInteger(entry.size) && entry.size > 0);
       const row = { id: entry.id, name: entry.name, size: entry.size, type: media(entry.type, entry.name), folder };
+      if (Object.hasOwn(entry, "creator")) {
+        row.claim = { id: row.id, name: row.name, size: row.size, type: entry.type, layout: entry.layout,
+          sha512: entry.sha512, creator: entry.creator };
+      }
       const preview = previewStorage(entry, row.type);
       if (preview) row.preview = Object.freeze(preview);
       result.push(row);

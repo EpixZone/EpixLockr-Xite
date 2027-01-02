@@ -366,3 +366,30 @@ test("consuming an original is restricted to a managed inbox and the local encry
     await assert.rejects(run("fileImport", { ...args, stored_path }));
   }
 });
+
+test("creator approvals stay scoped to the managed Lockr and its selected signer", async () => {
+  const { manager, paramsFor, sites } = fixture();
+  const run = manager.forOwner(await manager.create());
+  await run("siteInfo");
+  const subject = { source: hybrid, scope: "epix-lockr-file-v1", id: "ab".repeat(16), revision: "cd".repeat(32) };
+  const request = { subject, kind: "xid", xid: "owner.epix", author: legacy };
+  for (const change of [{ source: legacy }, { scope: "other" }, { id: "invalid" },
+    { revision: "invalid" }, { title: "private" }]) {
+    const altered = { ...subject, ...change };
+    await assert.rejects(run("wrapperCreatorSign", { kind: "wallet", subject: altered }));
+    await assert.rejects(run("creatorVerify", { subject: altered, proof: {} }));
+  }
+  for (const change of [{ kind: "other" }, { kind: "wallet" }, { author: hybrid }, { xid: "reader.epix" }]) {
+    await assert.rejects(run("wrapperCreatorSign", { ...request, ...change }));
+  }
+  await run("wrapperCreatorSign", request);
+  delete sites[hybrid].xid_directory;
+  await run("siteInfo");
+  await assert.rejects(run("wrapperCreatorSign", request));
+  const wallet = { kind: "wallet", subject };
+  const verify = { subject, proof: { v: 2, kind: "wallet" } };
+  await run("wrapperCreatorSign", wallet);
+  await run("creatorVerify", verify);
+  assert.deepEqual(paramsFor("wrapperCreatorSign"), [request, wallet]);
+  assert.deepEqual(paramsFor("creatorVerify"), [verify]);
+});

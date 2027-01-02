@@ -338,3 +338,33 @@ test("paused voting still filters earlier removals and supports browsing and lis
   result.counts[key] = removed;
   assert.deepEqual(await manager.explore(), []);
 });
+
+test("Explore verifies the creator against the current public file independently of the submitter", async () => {
+  for (const creator of [
+    { v: 2, kind: "wallet", account: "0x" + "cd".repeat(20), signature: "0x" + "ef".repeat(65) },
+    { v: 2, kind: "xid", xid: "author.epix", author: legacy, signature: Buffer.alloc(65).toString("base64") }
+  ]) {
+    const { source, manager, rows } = await fixture();
+    const sha512 = "ab".repeat(32);
+    source.files[0] = { ...file, layout: 3, sha512, creator };
+    const [entry, unsigned] = await rows();
+    assert.equal(entry.xid, target.xid);
+    assert.equal(entry.creator, undefined);
+    const host = manager.call;
+    let confirmed = false;
+    manager.call = (command, params) => {
+      if (command !== "creatorVerify") return host(command, params);
+      const bytes = JSON.stringify(["public", sha512, file.size, file.name, file.type]);
+      const subject = { source: hybrid, scope: "epix-lockr-file-v1", id: file.id,
+        revision: createHash("sha256").update(bytes).digest("hex") };
+      assert.deepEqual(params, { subject, proof: creator });
+      return confirmed;
+    };
+    assert.equal(await manager.fileCreator(unsigned), null);
+    await assert.rejects(manager.fileCreator(entry), /did not match/);
+    confirmed = true;
+    assert.equal(await manager.fileCreator(entry), creator.xid ?? creator.account);
+    source.files[0] = file;
+    await assert.rejects(manager.fileCreator(entry), /no longer available/);
+  }
+});

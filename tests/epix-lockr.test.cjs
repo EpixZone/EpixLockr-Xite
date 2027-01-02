@@ -1663,6 +1663,7 @@ test("a wrapper-picked file inherits its encrypted folder group unless unchecked
     await elements.upload.onclick();
     const [form] = elements["panel-body"].children;
     const fields = controls(form);
+    assert.equal(fields.some(item => item.name === "creator"), false);
     fields.find(item => item.textContent === "Choose file").onclick();
     const box = fields.find(item => item.type === "checkbox" && item.value === group);
     assert.equal(box.checked, true);
@@ -1706,7 +1707,7 @@ test("the selection follows pagination and clears when a search changes", async 
   assert.equal(box("0.png").checked, false);
 });
 
-test("an encrypted batch keeps group exclusions on retry and shows remaining files after a page disappears", async () => {
+test("an encrypted batch keeps its chosen creator and group exclusions on retry after a page disappears", async () => {
   const policy = Access.empty();
   const group = Access.id(), folder = Access.id();
   policy.groups.push({ id: group, name: "Editors", members: [reader] });
@@ -1714,6 +1715,7 @@ test("an encrypted batch keeps group exclusions on retry and shows remaining fil
   const files = Array.from({length:21}, (_, i) => new File(["note"], i + ".txt"));
   const uploads = [];
   const library = {
+    usingXid: true, xid: "owner.epix", signer: owner,
     own: true, seed: cipher.newSeed(), catalog: { files: [] }, contacts: [],
     policy: () => policy, refresh: noop, loadFolder: noop,
     upload(file, recipients, progress, options) {
@@ -1728,6 +1730,13 @@ test("an encrypted batch keeps group exclusions on retry and shows remaining fil
   await elements.upload.onclick();
   const [form] = elements["panel-body"].children;
   const fields = controls(form);
+  const choice = fields.find(item => item.name === "creator");
+  assert.equal(choice.value, "");
+  assert.equal(choice.children.find(item => item.value === "xid").textContent, "xID · owner.epix");
+  choice.value = "xid";
+  choice.onchange();
+  const help = fields.find(item => item.id === choice["aria-describedby"]);
+  assert.match(help.textContent, /xID and signature stay encrypted/);
   fields.find(item => item.textContent === "Choose file").onclick();
   const box = fields.find(item => item.type === "checkbox" && item.value === group);
   assert.equal(box.checked, true);
@@ -1743,10 +1752,14 @@ test("an encrypted batch keeps group exclusions on retry and shows remaining fil
   await submit();
   assert.equal(uploads.length, 2, elements.notice.textContent);
   assert.equal(remaining().length, 20);
+  assert.equal(choice.value, "xid");
+  assert.equal(choice.disabled, false);
+  assert.equal(form.lastElementChild.textContent, "Retry upload");
   assert.equal(remaining()[0]["aria-label"], "Remove 1.txt from upload");
   await submit();
   assert.deepEqual(uploads.map(item => item.file), [files[0], files[1], ...files.slice(1)]);
   for (const { options } of uploads) {
+    assert.equal(options.creator, "xid");
     assert.equal(options.folder, folder);
     assert.deepEqual(structuredClone(options.exclude), { groups: [group], people: [] });
   }
@@ -1788,10 +1801,107 @@ test("pause keeps the selected file and sharing choices available for resume", a
     assert.equal(options.folder, folder.id);
     assert.equal(recipients, null);
     assert.equal(options.restart, false);
+    assert.equal(Object.hasOwn(options, "creator"), false);
   }
   assert.equal(uploads[0].options.signal.aborted, true);
   assert.equal(uploads[1].options.signal.aborted, false);
   assert.equal(elements.panel.open, false);
+});
+
+async function creatorUpload(identity, upload) {
+  const folder = { name: "Photos", id: Access.id(), parent: null };
+  const library = { ...identity, own: true, announcements: [], catalog: { files: [], folders: [folder] },
+    refresh: noop, loadFolder: noop, upload };
+  const { buttons, elements } = await libraryView(library, null, true);
+  await buttons.get(folder.name).onclick();
+  await elements.upload.onclick();
+  const [form] = elements["panel-body"].children;
+  const input = controls(form).find(item => item.type === "file");
+  const choice = controls(form).find(item => item.name === "creator");
+  const help = controls(form).find(item => item.id === choice["aria-describedby"]);
+  const choose = (files, method) => {
+    input.files = files;
+    input.onchange();
+    choice.value = method;
+    choice.onchange();
+  };
+  const submit = async () => {
+    form.onsubmit({ preventDefault: noop });
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  return { choice, choose, submit, elements, form, help };
+}
+
+test("wallet uploads need no xID and ask for a fresh approval when resumed", async () => {
+  const attempts = [];
+  const ui = await creatorUpload({}, async (file, recipients, report, options) => {
+    attempts.push(options.creator);
+    assert.equal(ui.choice.disabled, true);
+    if (attempts.length === 1) {
+      report(0, 1, "uploading");
+      await new Promise(resolve => options.signal.addEventListener("abort", resolve, { once: true }));
+      options.signal.throwIfAborted();
+    }
+    report(1, 1, "signing");
+    const prompt = controls(ui.elements.notice);
+    assert.ok(!prompt.some(item => item.textContent === "Pause"));
+    const visible = prompt.map(item => item.textContent);
+    assert.ok(visible.includes(file.name));
+    assert.ok(visible.some(text => text?.includes("Approve creator signature")));
+  });
+  assert.deepEqual(ui.choice.children.map(item => item.value), ["", "wallet"]);
+  assert.equal(ui.choice.value, "");
+  ui.choose([note], "wallet");
+  assert.match(ui.help.textContent, /wallet address and signature will be public/);
+  assert.match(ui.help.textContent, /No gas fees/);
+  const attempt = ui.submit();
+  controls(ui.elements.notice).find(item => item.textContent === "Pause").onclick();
+  await attempt;
+  assert.equal(ui.form.lastElementChild.textContent, "Resume upload");
+  assert.equal(ui.choice.value, "wallet");
+  assert.equal(ui.choice.disabled, false);
+  await ui.submit();
+  assert.deepEqual(attempts, ["wallet", "wallet"]);
+  assert.equal(ui.elements.panel.open, false);
+});
+
+test("cancelling one creator approval keeps that file pending until an explicit retry", async () => {
+  const attempts = [];
+  const ui = await creatorUpload({}, async (file, recipients, report, options) => {
+    attempts.push([file, options.creator]);
+    if (!options.creator) return;
+    report(1, 1, "signing");
+    if (file === video) {
+      const caption = controls(ui.elements.notice).find(item => item.tag === "bdi");
+      assert.equal(caption.textContent, video.name + " · 2 of 2");
+      throw new Error("Approval cancelled");
+    }
+  });
+  ui.choose([note, video], "wallet");
+  await ui.submit();
+  assert.equal(ui.elements.notice.textContent, "Approval cancelled");
+  assert.equal(ui.form.lastElementChild.textContent, "Retry upload");
+  assert.equal(ui.choice.value, "wallet");
+  assert.deepEqual(attempts, [[note, "wallet"], [video, "wallet"]]);
+  ui.choice.value = "";
+  ui.choice.onchange();
+  assert.match(ui.help.textContent, /Queued files will have no creator signature/);
+  await ui.submit();
+  assert.deepEqual(attempts, [[note, "wallet"], [video, "wallet"], [video, undefined]]);
+});
+
+test("an xID change interrupts an upload batch even when the signing key stays the same", async () => {
+  const attempts = [];
+  const identity = { xid: "owner.epix", usingXid: true, signer: owner };
+  const ui = await creatorUpload(identity, function (file, recipients, report, options) {
+    attempts.push([file, options.creator]);
+    this.xid = "other.epix";
+  });
+  ui.choose([note, video], "xid");
+  await ui.submit();
+  assert.match(ui.elements.notice.textContent, /signing identity changed/);
+  await ui.submit();
+  assert.deepEqual(attempts, [[note, "xid"]]);
 });
 
 async function thumbnailUpload(Thumbnails, resumable = true) {
@@ -2300,4 +2410,39 @@ test("a video owner can link and unlink existing public subtitles and quality op
   reopened.onsubmit({ preventDefault:noop });
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(saved[1], { captions:[], sources:[] });
+});
+
+test("the creator dialog requires a choice and only shows the verified signer", async () => {
+  for (const linked of [false, true]) {
+    const { entry, lib } = thumbnailLibrary();
+    Object.assign(entry, { layout: 3, sha512: "c".repeat(64) });
+    const account = "0x" + "ab".repeat(20);
+    const xid = "author.epix";
+    if (linked) Object.assign(lib, { usingXid: true, xid, signer: owner });
+    const approvals = [];
+    lib.setCreator = async (file, kind) => {
+      assert.equal(file, entry);
+      approvals.push(kind);
+      if (kind) entry.creator = { kind, xid: "forged.epix" };
+      else delete entry.creator;
+    };
+    lib.verifyCreator = async () => linked ? xid : account;
+    const { buttons, elements } = await libraryView(lib, null, true);
+    const click = label => buttons.get(label).onclick();
+    const shows = text => controls(elements["panel-body"]).some(item => item.textContent === text);
+    await click(entry.name);
+    await click("Sign as creator");
+    assert.equal(shows("Sign as " + xid), linked);
+    assert.ok(shows("Sign with wallet"));
+    await click("Cancel");
+    assert.deepEqual(approvals, []);
+    await click("Sign as creator");
+    await click(linked ? "Sign as " + xid : "Sign with wallet");
+    await click(entry.name);
+    assert.ok(shows("Verified creator · " + (linked ? xid : account)));
+    assert.ok(!shows("Verified creator · forged.epix"));
+    await click("Remove signature");
+    await click("Remove signature");
+    assert.deepEqual(approvals, [linked ? "xid" : "wallet", null]);
+  }
 });
