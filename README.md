@@ -982,7 +982,7 @@ second grant and verifies that file data is unchanged.
 node tests/bulk.cjs
 ```
 
-Run the directory tests with `EPIX_SERVER` set to include offline
+Run the packaging and directory tests with `EPIX_SERVER` set to include offline
 creation and upgrade of a signed index. EpixNet's runtime tests exercise
 peer sync and automatic removal over loopback.
 The native clone test uses an
@@ -993,6 +993,6 @@ built a new address.
 
 ```sh
 node --test tests/spaces.test.cjs tests/index*.test.cjs tests/public-catalog.test.cjs tests/identity.test.cjs
-EPIX_SERVER=/path/to/epix-server python3 -m unittest discover -s tests -p 'test_*index.py'
+EPIX_SERVER=/path/to/epix-server python3 -m unittest discover -s tests -p 'test_*.py'
 python3 tests/clone.native.py dist/epix18ketw9pqv0lyu9qfclfqf3qmsvge8d9655a8lkhzqxckc0hjvd2qfnkx2a.zip --epixnet ../EpixNet
 ```
