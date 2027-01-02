@@ -1476,7 +1476,7 @@
     return RecipientPicker.create(library, selected);
   }
 
-  const verifyKeys = "Compare each signing address and key fingerprint with the reader before sharing. Up to seven readers can have access.";
+  const verifyKeys = "Compare each signing address and key fingerprint with the reader before sharing.";
   function grantPicker(policy, rule, mode = "file") {
     const folder = mode === "folder";
     const index = Access.resolve(policy);
